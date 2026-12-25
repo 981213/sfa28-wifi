@@ -10,6 +10,7 @@ local.mk
 /target/
 **/target/
 *.bin
+!blobs/*.bin
 *.elf
 
 # Linux kernel module build artifacts
