@@ -10,6 +10,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 
 enum sfa28_band {
@@ -37,10 +38,17 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	const struct sfa28_band_cfg *cfg = of_device_get_match_data(&pdev->dev);
 	struct resource *wlan_res, *dsp_res, mem_res;
 	struct device_node *mem_node;
+	struct phy *rf_phy;
 	int ipc_irq, ret;
 
 	if (!cfg)
 		return -EINVAL;
+
+	/* Acquire the Catena RF PHY registered by sfa28_rf.ko (defers until ready). */
+	rf_phy = devm_phy_get(&pdev->dev, "rf");
+	if (IS_ERR(rf_phy))
+		return dev_err_probe(&pdev->dev, PTR_ERR(rf_phy),
+				     "failed to acquire RF PHY\n");
 
 	wlan_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "wlan");
 	if (!wlan_res)
@@ -65,8 +73,9 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 		return ipc_irq;
 
 	dev_info(&pdev->dev,
-		 "probed %s: wlan=%pR dsp-ctrl=%pR dsp-mem=%pR ipc-irq=%d\n",
-		 cfg->name, wlan_res, dsp_res, &mem_res, ipc_irq);
+		 "probed %s: wlan=%pR dsp-ctrl=%pR dsp-mem=%pR ipc-irq=%d rf-phy=%s\n",
+		 cfg->name, wlan_res, dsp_res, &mem_res, ipc_irq,
+		 dev_name(&rf_phy->dev));
 
 	return 0;
 }

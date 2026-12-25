@@ -1,3 +1,29 @@
 # SPDX-License-Identifier: GPL-2.0-only
-obj-m := sfa28_wifi.o
+
+obj-m := sfa28_rf.o sfa28_wifi.o
+
+sfa28_rf-y := \
+	rf/rf_entry.o \
+	rf/rf_access.o
+
+sfa28_rf-$(CONFIG_DEBUG_FS) += rf/rf_sysfs.o
+
+# Catena Begonia RF flags for SF19A28 Fullmask (CS)
+rf-flags := \
+	-I$(src)/rf \
+	-DCONFIG_SFA28_FULLMASK \
+	-DENABLE_HK \
+	-DENABLE_DIGGAIN_TABLE \
+	-DCFG_DUAL_ANTENNA_CALIBRATE \
+	-DUPDATE_GAIN_TABLE
+
+ifeq ($(CONFIG_DEBUG_FS),y)
+rf-flags += -DCONFIG_SF16A18_RF_SYSFS_DEBUG
+endif
+
+CFLAGS_rf/rf_entry.o  := $(rf-flags)
+CFLAGS_rf/rf_access.o := $(rf-flags)
+CFLAGS_rf/rf_sysfs.o  := $(rf-flags)
+
 sfa28_wifi-y := sfa28_main.o
+CFLAGS_sfa28_main.o := -I$(src)/rf
