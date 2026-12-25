@@ -339,6 +339,8 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	SET_IEEE80211_PERM_ADDR(hw, sdev->mac_addr);
 
 	hw->queues = 4;
+	hw->max_rates = 4;
+	hw->max_rate_tries = 7;
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_MONITOR);
 	hw->wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;
 
