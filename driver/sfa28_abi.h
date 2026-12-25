@@ -130,6 +130,8 @@
 
 #define SFA28_FW_FEAT_RTICX_ASYNC (1 << 1)
 
+#define SFA28_FW_FEAT_HOST_DMA (1 << 2)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -138,6 +140,10 @@
 #define SFA28_CMD_PING 1
 
 #define SFA28_CMD_FAULT_TEST 2
+
+#define SFA28_CMD_CACHE_TEST 3
+
+#define SFA28_CMD_DMA_LOOPBACK 4
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -268,6 +274,55 @@ struct sfa28_fault_test_req {
 };
 
 /**
+ * Inline payload for [`opcode::CACHE_TEST`] requests (`8 B`).
+ *
+ * The streaming DDR buffer itself is described by `CmdDesc::dma_addr` / `CmdDesc::dma_len`
+ * (must be 64-byte aligned in both address and length).
+ */
+struct sfa28_cache_test_req {
+  uint32_t xor_mask;
+  uint32_t expected_crc32;
+};
+
+/**
+ * Inline payload for [`opcode::CACHE_TEST`] responses (`16 B`).
+ */
+struct sfa28_cache_test_resp {
+  uint32_t rx_crc32;
+  uint32_t tx_crc32;
+  uint32_t elapsed_ticks;
+  uint32_t bytes;
+};
+
+/**
+ * Inline payload for [`opcode::DMA_LOOPBACK`] requests (`16 B`).
+ *
+ * `CmdDesc::dma_addr` / `CmdDesc::dma_len` point to the host source buffer (`DMA_TO_DEVICE`);
+ * `dst_dma_addr` points to the host destination buffer (`DMA_FROM_DEVICE` in normal use, or
+ * `DMA_BIDIRECTIONAL` when preserving pre-filled poison/guard bytes across the DMA mapping).
+ */
+struct sfa28_dma_loopback_req {
+  uint32_t dst_dma_addr;
+  uint32_t chunk_size;
+  uint32_t xor_mask;
+  uint32_t expected_crc32;
+};
+
+/**
+ * Inline payload for [`opcode::DMA_LOOPBACK`] responses (`28 B`).
+ */
+struct sfa28_dma_loopback_resp {
+  uint32_t rx_crc32;
+  uint32_t tx_crc32;
+  uint16_t dl_lli_delta;
+  uint16_t ul_lli_delta;
+  uint32_t bus_err_count;
+  uint32_t dl_ticks;
+  uint32_t ul_ticks;
+  uint32_t bytes;
+};
+
+/**
  * Full IRAM control region mapped at `0x0000..0x0680` of each band's IRAM window.
  */
 struct sfa28_iram_ctrl_region {
@@ -309,6 +364,10 @@ static_assert(sizeof(struct sfa28_evt_desc) == 32);
 static_assert(sizeof(struct sfa28_ping_req) == 16);
 static_assert(sizeof(struct sfa28_ping_resp) == 32);
 static_assert(sizeof(struct sfa28_fault_test_req) == 4);
+static_assert(sizeof(struct sfa28_cache_test_req) == 8);
+static_assert(sizeof(struct sfa28_cache_test_resp) == 16);
+static_assert(sizeof(struct sfa28_dma_loopback_req) == 16);
+static_assert(sizeof(struct sfa28_dma_loopback_resp) == 28);
 static_assert(sizeof(struct sfa28_iram_ctrl_region) == 1664);
 static_assert(sizeof(struct sfa28_crash_dump) == 704);
 
