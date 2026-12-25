@@ -6,6 +6,7 @@
  *     - ping         : read triggers CMD_PING and prints PONG summary
  *     - cache_test : read runs bidirectional 64B D-Cache streaming DDR tests
  *     - rx_stats   : read prints host/IRAM/firmware RX & MAC MIB counters
+ *     - tx_stats   : read prints host/firmware per-AC TX & MAC MIB counters
  *     - fault_test : write "exc"|"0" or "panic"|"1" triggers CMD_FAULT_TEST
  *     - crash_dump : read prints captured CrashDump registers & panic string
  *     - status     : read prints IRAM header & ring counters
@@ -332,6 +333,81 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_rx_stats);
 
+static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
+{
+	static const char *const ac_names[SFA28_TX_AC_COUNT] = {
+		"ac0_bk", "ac1_be", "ac2_vi", "ac3_vo",
+	};
+	struct sfa28_dev *sdev = s->private;
+	struct sfa28_tx_state *tx = &sdev->tx;
+	struct sfa28_resp_desc resp;
+	struct sfa28_get_tx_stats_resp st;
+	struct sfa28_iram_header hdr;
+	u32 ac;
+	int ret;
+
+	memcpy_fromio(&hdr, sdev->iram_base, sizeof(hdr));
+	rmb();
+
+	seq_printf(s, "band=%s phy_ready=%d tx_running=%d tx_active=%u freq=%u/%u bw=%u rf_feat=0x%x\n",
+		   sdev->cfg->name, sdev->phy_ready, READ_ONCE(tx->running),
+		   le32_to_cpu(hdr.tx_active), sdev->cur_prim20,
+		   sdev->cur_center1, sdev->cur_bw, sdev->rf_features);
+	seq_printf(s, "host_tx_drops full=%d invalid=%d map=%d\n",
+		   atomic_read(&tx->host_tx_drops_full),
+		   atomic_read(&tx->host_tx_drops_invalid),
+		   atomic_read(&tx->host_tx_drops_map));
+
+	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
+		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
+		unsigned long flags;
+		u32 prod, reap;
+		bool stopped;
+		u64 sub, comp, ack, noack, fail, bytes;
+
+		spin_lock_irqsave(&ring->lock, flags);
+		prod = ring->prod_idx;
+		reap = ring->reap_idx;
+		stopped = ring->stopped;
+		sub = ring->submitted;
+		comp = ring->completed;
+		ack = ring->acked;
+		noack = ring->no_ack_ok;
+		fail = ring->failed;
+		bytes = ring->bytes;
+		spin_unlock_irqrestore(&ring->lock, flags);
+
+		seq_printf(s,
+			   "host_%s prod=%u reap=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu bytes=%llu\n",
+			   ac_names[ac], prod, reap, stopped, sub, comp, ack,
+			   noack, fail, bytes);
+	}
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_TX_STATS, NULL, 0, &resp,
+			     SFA28_RPC_TIMEOUT_MS);
+	if (ret || (s16)le16_to_cpu(resp.status) != 0 ||
+	    le16_to_cpu(resp.inline_len) < sizeof(st)) {
+		seq_printf(s, "fw_stats_err=%d\n", ret);
+		return 0;
+	}
+
+	memcpy(&st, resp.payload, sizeof(st));
+	seq_printf(s,
+		   "fw_tx ok=%u acked=%u retry_fail=%u aborted=%u timeout=%u invalid=%u retries=%u hw_err=%u dma_err=%u\n",
+		   le32_to_cpu(st.tx_frames_ok), le32_to_cpu(st.tx_frames_acked),
+		   le32_to_cpu(st.tx_frames_retry_fail),
+		   le32_to_cpu(st.tx_frames_aborted),
+		   le32_to_cpu(st.tx_frames_timeout),
+		   le32_to_cpu(st.tx_frames_invalid),
+		   le32_to_cpu(st.tx_retries_total),
+		   le32_to_cpu(st.tx_hw_errors), le32_to_cpu(st.tx_dma_errors));
+	seq_printf(s, "mib_tx tx_underrun=%u dma_st1=0x%08x dma_st2=0x%08x\n",
+		   le32_to_cpu(st.mib_tx_underrun),
+		   le32_to_cpu(st.dma_status_1), le32_to_cpu(st.dma_status_2));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_tx_stats);
+
 static ssize_t sfa28_dbg_fault_write(struct file *file,
 				     const char __user *ubuf,
 				     size_t count, loff_t *ppos)
@@ -487,6 +563,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_cache_test_fops);
 	debugfs_create_file("rx_stats", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_rx_stats_fops);
+	debugfs_create_file("tx_stats", 0444, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_tx_stats_fops);
 	debugfs_create_file("fault_test", 0200, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_fault_fops);
 	debugfs_create_file("crash_dump", 0444, sdev->dbg_dir, sdev,

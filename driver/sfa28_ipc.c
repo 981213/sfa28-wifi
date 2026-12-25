@@ -293,6 +293,13 @@ static irqreturn_t sfa28_ipc_irq_handler(int irq, void *dev_id)
 		sfa28_rx_irq_notify(sdev);
 	}
 
+	if (status & SFA28_E2A_BIT_TX_DONE) {
+		/* Mask TX completion doorbell until TX NAPI drains all ACs. */
+		writel(SFA28_E2A_BIT_TX_DONE,
+		       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+		sfa28_tx_irq_notify(sdev);
+	}
+
 	return IRQ_HANDLED;
 }
 
@@ -321,6 +328,34 @@ void sfa28_ipc_trigger_rx_refill(struct sfa28_dev *sdev)
 		return;
 	wmb();
 	writel(SFA28_A2E_BIT_RX_REFILL,
+	       sdev->wlan_base + SFA28_IPC_APP2EMB_TRIGGER);
+}
+
+void sfa28_ipc_tx_irq_enable(struct sfa28_dev *sdev)
+{
+	if (!sdev->hw_enabled)
+		return;
+	writel(SFA28_E2A_BIT_TX_DONE,
+	       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_SET);
+	wmb();
+}
+
+void sfa28_ipc_tx_irq_disable(struct sfa28_dev *sdev)
+{
+	if (!sdev->hw_enabled)
+		return;
+	writel(SFA28_E2A_BIT_TX_DONE,
+	       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+	writel(SFA28_E2A_BIT_TX_DONE, sdev->wlan_base + SFA28_IPC_EMB2APP_ACK);
+	wmb();
+}
+
+void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev)
+{
+	if (!sdev->hw_enabled)
+		return;
+	wmb();
+	writel(SFA28_A2E_BIT_TX,
 	       sdev->wlan_base + SFA28_IPC_APP2EMB_TRIGGER);
 }
 
@@ -423,8 +458,8 @@ int sfa28_ipc_init(struct sfa28_dev *sdev)
 	}
 	sdev->irq_requested = true;
 
-	/* Keep SFA28_E2A_BIT_RX masked until mac80211 start() enables NAPI. */
-	writel(SFA28_E2A_MASK_ALL & ~SFA28_E2A_BIT_RX,
+	/* Keep RX & TX data-plane doorbells masked until mac80211 start() enables NAPI. */
+	writel(SFA28_E2A_MASK_ALL & ~(SFA28_E2A_BIT_RX | SFA28_E2A_BIT_TX_DONE),
 	       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_SET);
 	wmb();
 	return 0;

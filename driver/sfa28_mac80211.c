@@ -145,8 +145,9 @@ static void sfa28_ops_tx(struct ieee80211_hw *hw,
 			 struct ieee80211_tx_control *control,
 			 struct sk_buff *skb)
 {
-	/* Slice 3 is RX-only monitor; Slice 4 implements raw management TX. */
-	ieee80211_free_txskb(hw, skb);
+	struct sfa28_mac_priv *priv = hw->priv;
+
+	sfa28_tx_submit(priv->sdev, skb);
 }
 
 static int sfa28_ops_start(struct ieee80211_hw *hw)
@@ -167,12 +168,34 @@ static int sfa28_ops_start(struct ieee80211_hw *hw)
 		return ret;
 	}
 
+	ret = sfa28_tx_start(sdev);
+	if (ret) {
+		sfa28_rx_stop(sdev, true);
+		mutex_unlock(&sdev->mac_lock);
+		return ret;
+	}
+
 	ret = sfa28_phy_set_rx_config(sdev, true, sdev->cur_filter_flags);
 	if (ret) {
-		bool quiesced = !READ_ONCE(sdev->crashed) &&
-				(sfa28_phy_set_rx_config(sdev, false,
-							 sdev->cur_filter_flags) == 0);
-		sfa28_rx_stop(sdev, quiesced);
+		bool rx_q = !READ_ONCE(sdev->crashed) &&
+			    (sfa28_phy_set_rx_config(sdev, false,
+						     sdev->cur_filter_flags) == 0);
+		sfa28_tx_stop(sdev, true);
+		sfa28_rx_stop(sdev, rx_q);
+		mutex_unlock(&sdev->mac_lock);
+		return ret;
+	}
+
+	ret = sfa28_phy_set_tx_config(sdev, true, 0,
+				      SFA28_TX_DEFAULT_WATCHDOG_US);
+	if (ret) {
+		bool tx_q = !READ_ONCE(sdev->crashed) &&
+			    (sfa28_phy_set_tx_config(sdev, false, 0, 0) == 0);
+		bool rx_q = !READ_ONCE(sdev->crashed) &&
+			    (sfa28_phy_set_rx_config(sdev, false,
+						     sdev->cur_filter_flags) == 0);
+		sfa28_tx_stop(sdev, tx_q);
+		sfa28_rx_stop(sdev, rx_q);
 	}
 	mutex_unlock(&sdev->mac_lock);
 	return ret;
@@ -184,6 +207,14 @@ static void sfa28_ops_stop(struct ieee80211_hw *hw, bool suspend)
 	struct sfa28_dev *sdev = priv->sdev;
 
 	mutex_lock(&sdev->mac_lock);
+	if (READ_ONCE(sdev->tx.running)) {
+		bool quiesced = false;
+
+		sfa28_tx_quiesce_submit(sdev);
+		if (READ_ONCE(sdev->dsp_running) && !READ_ONCE(sdev->crashed))
+			quiesced = (sfa28_phy_set_tx_config(sdev, false, 0, 0) == 0);
+		sfa28_tx_stop(sdev, quiesced);
+	}
 	if (READ_ONCE(sdev->rx.running)) {
 		bool quiesced = false;
 
@@ -313,6 +344,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, RX_INCLUDES_FCS);
+	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
 	ieee80211_hw_set(hw, SUPPORTS_PER_STA_GTK);
 
 	sband = devm_kzalloc(sdev->dev, sizeof(*sband), GFP_KERNEL);

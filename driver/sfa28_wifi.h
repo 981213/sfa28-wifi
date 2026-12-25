@@ -112,6 +112,52 @@ struct sfa28_rx_ring {
 	u32 host_rx_bad_id;
 };
 
+struct sfa28_tx_slot {
+	struct sk_buff *skb;
+	struct sfa28_tx_meta_desc *meta_va;
+	dma_addr_t meta_dma;
+	dma_addr_t seg_dmas[SFA28_TX_MAX_SEGS];
+	u16 seg_lens[SFA28_TX_MAX_SEGS];
+	u32 seg_page_mask;
+	u8 nr_segs;
+	void *ext_segs_raw;
+	dma_addr_t ext_segs_dma;
+	size_t ext_segs_map_len;
+};
+
+struct sfa28_tx_ac_ring {
+	spinlock_t lock;
+	struct sfa28_tx_slot slots[SFA28_TX_RING_SIZE];
+	u32 prod_idx;
+	u32 reap_idx;
+	bool stopped;
+
+	/* Per-AC host TX counters */
+	u64 submitted;
+	u64 completed;
+	u64 acked;
+	u64 no_ack_ok;
+	u64 failed;
+	u64 bytes;
+};
+
+struct sfa28_tx_state {
+	struct net_device *napi_dev;
+	struct napi_struct napi;
+	void *meta_pool_raw;
+	struct sfa28_tx_meta_desc *meta_pool;
+	dma_addr_t meta_pool_dma;
+	size_t meta_pool_size;
+	struct sfa28_tx_ac_ring ac[SFA28_TX_AC_COUNT];
+	bool running;
+	bool accepting;
+	bool deferred_cleanup;
+
+	atomic_t host_tx_drops_full;
+	atomic_t host_tx_drops_invalid;
+	atomic_t host_tx_drops_map;
+};
+
 /*
  * Reference-counted waitqueue/stream state shared between sfa28_dev and open
  * debugfs `defmt` file descriptors so epoll registrations remain valid across
@@ -203,6 +249,7 @@ struct sfa28_dev {
 	u32 cur_filter_flags;
 	struct sfa28_phy_mac_init_resp hw_info;
 	struct sfa28_rx_ring rx;
+	struct sfa28_tx_state tx;
 
 	/* debugfs */
 	struct dentry *dbg_dir;
@@ -219,6 +266,9 @@ int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms);
 void sfa28_ipc_rx_irq_enable(struct sfa28_dev *sdev);
 void sfa28_ipc_rx_irq_disable(struct sfa28_dev *sdev);
 void sfa28_ipc_trigger_rx_refill(struct sfa28_dev *sdev);
+void sfa28_ipc_tx_irq_enable(struct sfa28_dev *sdev);
+void sfa28_ipc_tx_irq_disable(struct sfa28_dev *sdev);
+void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev);
 int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 		   const void *req_payload, u16 req_len,
 		   struct sfa28_resp_desc *resp_out, unsigned int timeout_ms);
@@ -245,6 +295,8 @@ int sfa28_phy_init(struct sfa28_dev *sdev);
 void sfa28_phy_fini(struct sfa28_dev *sdev);
 int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
 			    u32 filter_flags);
+int sfa28_phy_set_tx_config(struct sfa28_dev *sdev, bool enable,
+			    u32 default_power_idx, u32 watchdog_timeout_us);
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 			  u16 center2, u8 bw);
 
@@ -255,6 +307,16 @@ void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev);
 int sfa28_rx_start(struct sfa28_dev *sdev);
 void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_rx_irq_notify(struct sfa28_dev *sdev);
+
+/* sfa28_tx.c */
+int sfa28_tx_init(struct sfa28_dev *sdev);
+void sfa28_tx_fini_pre_reset(struct sfa28_dev *sdev);
+void sfa28_tx_fini_post_reset(struct sfa28_dev *sdev);
+int sfa28_tx_start(struct sfa28_dev *sdev);
+void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev);
+void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
+void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb);
+void sfa28_tx_irq_notify(struct sfa28_dev *sdev);
 
 /* sfa28_mac80211.c */
 int sfa28_mac80211_register(struct sfa28_dev *sdev);

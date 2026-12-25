@@ -249,6 +249,26 @@ int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
 	return st ? -EIO : 0;
 }
 
+int sfa28_phy_set_tx_config(struct sfa28_dev *sdev, bool enable,
+			    u32 default_power_idx, u32 watchdog_timeout_us)
+{
+	struct sfa28_set_tx_config_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	req.enable = cpu_to_le32(enable ? 1U : 0U);
+	req.default_power_idx = cpu_to_le32(default_power_idx);
+	req.watchdog_timeout_us = cpu_to_le32(watchdog_timeout_us);
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_TX_CONFIG, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? -EIO : 0;
+}
+
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 			  u16 center2, u8 bw)
 {

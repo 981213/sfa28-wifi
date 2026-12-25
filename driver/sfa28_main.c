@@ -413,13 +413,19 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_phy_fini;
 
-	ret = sfa28_mac80211_register(sdev);
+	ret = sfa28_tx_init(sdev);
 	if (ret)
 		goto err_rx_fini;
+
+	ret = sfa28_mac80211_register(sdev);
+	if (ret)
+		goto err_tx_fini;
 
 	sfa28_debugfs_init(sdev);
 	return 0;
 
+err_tx_fini:
+	sfa28_tx_fini_pre_reset(sdev);
 err_rx_fini:
 	sfa28_rx_fini_pre_reset(sdev);
 err_phy_fini:
@@ -430,6 +436,7 @@ err_ipc_fini:
 	sfa28_ipc_fini(sdev);
 err_hw_disable:
 	sfa28_hw_disable(sdev);
+	sfa28_tx_fini_post_reset(sdev);
 	sfa28_rx_fini_post_reset(sdev);
 	sfa28_dma_release_quarantine(sdev);
 	return ret;
@@ -440,6 +447,7 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	struct sfa28_dev *sdev = platform_get_drvdata(pdev);
 
 	sfa28_mac80211_unregister(sdev);
+	sfa28_tx_fini_pre_reset(sdev);
 	sfa28_rx_fini_pre_reset(sdev);
 	sfa28_phy_fini(sdev);
 
@@ -457,6 +465,7 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	sfa28_ipc_fini(sdev);
 	sfa28_hw_disable(sdev);
 	/* Both M6251 (POR_RESETN=0) and Host DMA (wlan_reset) are now quiesced. */
+	sfa28_tx_fini_post_reset(sdev);
 	sfa28_rx_fini_post_reset(sdev);
 	sfa28_dma_release_quarantine(sdev);
 
