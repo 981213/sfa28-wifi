@@ -1,0 +1,35 @@
+# Local machine-specific configuration (never commit)
+local.mk
+*.local.mk
+.env.local
+*.local.toml
+*.local.json
+.cargo/config.local.toml
+
+# Rust build artifacts
+/target/
+**/target/
+*.bin
+*.elf
+
+# Linux kernel module build artifacts
+*.o
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+*.symvers
+*.order
+.tmp_versions/
+.cache.mk
+Module.symvers
+modules.order
+
+# Python / editor / temporary files
+__pycache__/
+*.pyc
+*.log
+*.swp
+*~
