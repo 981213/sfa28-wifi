@@ -16,12 +16,13 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0002_0000` unifies control and RX data-plane ring state inside [`IramHeader`], adds Slice 3
- * PHY/MAC bring-up RPCs, uses a compact 8-byte ownership-bit [`RxRingDesc`] ring in IRAM (`1 KiB`
- * for 128 slots), and places the 32-byte pre-decoded [`RxDoneDesc`] in the first 64-byte cache
- * line of each RX DDR page ahead of the Host DMA payload (`dma_addr + SFA28_RX_HEADROOM`).
+ * `0x0003_0000` adds Slice 4 Raw Management TX: 4 per-AC compact 8-byte ownership-bit
+ * [`TxRingDesc`] rings in IRAM (`0x0B00..0x0D00`, `512 B` total) backed by pre-allocated
+ * 64-byte cached DDR [`TxMetaDesc`] records with scatter-gather (`1..=4` inline + chained
+ * `ext_segs_dma_addr` up to 20 segments), zero-DDR-writeback inline TX completion status, and
+ * `SET_TX_CONFIG` / `GET_TX_STATS` control RPCs (no per-packet MIB writes to uncached IRAM).
  */
-#define SFA28_ABI_VERSION 131072
+#define SFA28_ABI_VERSION 196608
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -76,6 +77,84 @@
 
 #define SFA28_RX_RING_SIZE 128
 
+#define SFA28_TX_AC_COUNT 4
+
+#define SFA28_TX_RING_SIZE 16
+
+/**
+ * Scatter-gather segment limits for [`TxMetaDesc`].
+ */
+#define SFA28_TX_INLINE_SEGS 4
+
+#define SFA28_TX_MAX_SEGS 20
+
+/**
+ * Maximum 802.11 MPDU payload bytes (excluding 4-byte hardware FCS) accepted for single-MPDU TX.
+ */
+#define SFA28_TX_MAX_MPDU_LEN 2346
+
+/**
+ * Compact [`TxRingDesc::ctrl_status`] ownership, status, and retry bitfields.
+ *
+ * Host -> FW: `SFA28_TX_RING_OWN_FW | (total_len & 0xFFFF)`.
+ * FW -> Host: `OWN_FW = 0`, status/result/retries packed directly into `[30:0]` so completion
+ * requires zero DDR cache writeback.
+ */
+#define SFA28_TX_RING_OWN_FW (1 << 31)
+
+#define SFA28_TX_RING_LEN_MASK 65535
+
+#define SFA28_TX_DONE_ACKED (1 << 30)
+
+#define SFA28_TX_DONE_RETRY_LIMIT (1 << 29)
+
+#define SFA28_TX_DONE_LIFETIME_EXP (1 << 28)
+
+#define SFA28_TX_DONE_BW_SHIFT 26
+
+#define SFA28_TX_DONE_BW_MASK (3 << SFA28_TX_DONE_BW_SHIFT)
+
+#define SFA28_TX_DONE_RESULT_SHIFT 22
+
+#define SFA28_TX_DONE_RESULT_MASK (15 << SFA28_TX_DONE_RESULT_SHIFT)
+
+#define SFA28_TX_DONE_MPDU_RETRIES_SHIFT 8
+
+#define SFA28_TX_DONE_MPDU_RETRIES_MASK (255 << SFA28_TX_DONE_MPDU_RETRIES_SHIFT)
+
+#define SFA28_TX_DONE_RTS_RETRIES_MASK 255
+
+/**
+ * TX completion result codes encoded in `TxRingDesc::ctrl_status[25:22]`.
+ */
+#define SFA28_TX_RES_OK 0
+
+#define SFA28_TX_RES_NO_ACK_OK 1
+
+#define SFA28_TX_RES_RETRY_FAIL 2
+
+#define SFA28_TX_RES_ABORTED 3
+
+#define SFA28_TX_RES_TIMEOUT 4
+
+#define SFA28_TX_RES_INVALID 5
+
+#define SFA28_TX_RES_DMA_ERR 6
+
+/**
+ * Per-frame TX request flags (`TxMetaDesc::tx_flags`).
+ */
+#define SFA28_TX_FLAG_NO_ACK (1 << 0)
+
+#define SFA28_TX_FLAG_DONT_TOUCH_DUR (1 << 1)
+
+#define SFA28_TX_FLAG_POWER_OVERRIDE (1 << 2)
+
+/**
+ * Default hardware TX queue watchdog timeout in microseconds (`200 ms`).
+ */
+#define SFA28_TX_DEFAULT_WATCHDOG_US 200000
+
 /**
  * Byte offset from each 64-byte-aligned RX page base (`RxRingDesc::dma_addr`) to the 802.11
  * MPDU payload written by Host DMA `CH1`/LLI5.
@@ -126,7 +205,9 @@
 
 #define SFA28_A2E_BIT_RX_REFILL (1 << 1)
 
-#define SFA28_A2E_MASK_ALL (SFA28_A2E_BIT_CMD | SFA28_A2E_BIT_RX_REFILL)
+#define SFA28_A2E_BIT_TX (1 << 2)
+
+#define SFA28_A2E_MASK_ALL ((SFA28_A2E_BIT_CMD | SFA28_A2E_BIT_RX_REFILL) | SFA28_A2E_BIT_TX)
 
 /**
  * `EMB2APP` hardware doorbell bitmasks (`IPC +0x100`).
@@ -143,7 +224,9 @@
 
 #define SFA28_E2A_BIT_RX (1 << 5)
 
-#define SFA28_E2A_MASK_ALL (((((SFA28_E2A_BIT_READY | SFA28_E2A_BIT_RESP) | SFA28_E2A_BIT_EVT) | SFA28_E2A_BIT_LOG) | SFA28_E2A_BIT_CRASH) | SFA28_E2A_BIT_RX)
+#define SFA28_E2A_BIT_TX_DONE (1 << 6)
+
+#define SFA28_E2A_MASK_ALL ((((((SFA28_E2A_BIT_READY | SFA28_E2A_BIT_RESP) | SFA28_E2A_BIT_EVT) | SFA28_E2A_BIT_LOG) | SFA28_E2A_BIT_CRASH) | SFA28_E2A_BIT_RX) | SFA28_E2A_BIT_TX_DONE)
 
 /**
  * Firmware lifecycle states (`IramHeader::fw_state`).
@@ -167,6 +250,8 @@
 
 #define SFA28_FW_FEAT_MONITOR_RX (1 << 3)
 
+#define SFA28_FW_FEAT_RAW_TX (1 << 4)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -189,6 +274,10 @@
 #define SFA28_CMD_RF_EVENT 9
 
 #define SFA28_CMD_GET_RX_STATS 10
+
+#define SFA28_CMD_SET_TX_CONFIG 11
+
+#define SFA28_CMD_GET_TX_STATS 12
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -351,7 +440,8 @@ struct sfa28_iram_header {
   uint32_t crash_valid;
   uint32_t crash_reason;
   uint32_t reserved3[4];
-  uint32_t reserved_tx[16];
+  uint32_t tx_active;
+  uint32_t tx_reserved[15];
 };
 
 /**
@@ -426,6 +516,54 @@ struct sfa28_rx_done_desc {
   uint8_t key_idx;
   uint8_t decr_status;
   uint32_t reserved;
+};
+
+/**
+ * Compact ownership-bit TX ring slot in uncached IRAM (`8 B`, 4 ACs × 16 slots = `512 B`).
+ *
+ * Ownership protocol:
+ * - Host pre-populates `meta_dma_addr` once per slot pointing to a 64-byte-aligned cached DDR
+ *   [`TxMetaDesc`].
+ * - To submit a frame, Host writes `TxMetaDesc` (+ optional `ext_segs` + SKB SG fragments),
+ *   syncs `DMA_TO_DEVICE`, and writes `ctrl_status = SFA28_TX_RING_OWN_FW | total_len`.
+ * - On completion, firmware clears `OWN_FW` and packs full TX status (ACK, retry counts, BW,
+ *   result code) directly into `ctrl_status[30:0]` with zero DDR writeback.
+ */
+struct sfa28_tx_ring_desc {
+  uint32_t meta_dma_addr;
+  uint32_t ctrl_status;
+};
+
+/**
+ * One scatter-gather payload segment inside [`TxMetaDesc`] or a chained `ext_segs` table (`8 B`).
+ */
+struct sfa28_tx_sg_seg {
+  uint32_t dma_addr;
+  uint16_t len;
+  uint16_t reserved;
+};
+
+/**
+ * Host -> Firmware per-frame TX metadata record (`64 B` = exact 1 MIPS32r6 D-Cache line).
+ *
+ * Lives in pre-allocated 64-byte-aligned cached DDR (`TxRingDesc::meta_dma_addr`).
+ * Up to 4 scatter-gather payload segments fit inline; when `nr_segs > 4` (up to
+ * [`SFA28_TX_MAX_SEGS`]), `ext_segs_dma_addr` points to a 64-byte-aligned DDR array of
+ * `nr_segs - 4` additional [`TxSgSeg`] entries.
+ */
+struct sfa28_tx_meta_desc {
+  uint16_t total_len;
+  uint8_t nr_segs;
+  uint8_t tx_flags;
+  uint8_t power_idx;
+  uint8_t short_retry;
+  uint8_t long_retry;
+  uint8_t key_idx;
+  uint16_t rts_thresh;
+  uint16_t reserved0;
+  uint32_t ext_segs_dma_addr;
+  uint32_t rate_steps[4];
+  struct sfa28_tx_sg_seg segs[SFA28_TX_INLINE_SEGS];
 };
 
 /**
@@ -592,7 +730,42 @@ struct sfa28_get_rx_stats_resp {
 };
 
 /**
- * Complete unified IRAM layout mapped at `0x0000..0x0B00` (`2816 B`) of each band's 32 KiB window.
+ * Inline payload for [`opcode::SET_TX_CONFIG`] requests (`12 B`).
+ */
+struct sfa28_set_tx_config_req {
+  uint32_t enable;
+  uint32_t default_power_idx;
+  uint32_t watchdog_timeout_us;
+};
+
+/**
+ * Inline payload for [`opcode::SET_TX_CONFIG`] responses (`8 B`).
+ */
+struct sfa28_set_tx_config_resp {
+  uint32_t tx_active;
+  uint32_t flushed_frames;
+};
+
+/**
+ * Inline payload for [`opcode::GET_TX_STATS`] responses (`48 B`).
+ */
+struct sfa28_get_tx_stats_resp {
+  uint32_t tx_frames_ok;
+  uint32_t tx_frames_acked;
+  uint32_t tx_frames_retry_fail;
+  uint32_t tx_frames_aborted;
+  uint32_t tx_frames_timeout;
+  uint32_t tx_frames_invalid;
+  uint32_t tx_retries_total;
+  uint32_t tx_hw_errors;
+  uint32_t tx_dma_errors;
+  uint32_t mib_tx_underrun;
+  uint32_t dma_status_1;
+  uint32_t dma_status_2;
+};
+
+/**
+ * Complete unified IRAM layout mapped at `0x0000..0x0D00` (`3328 B`) of each band's 32 KiB window.
  */
 struct sfa28_iram_layout {
   struct sfa28_iram_header hdr;
@@ -600,6 +773,7 @@ struct sfa28_iram_layout {
   struct sfa28_resp_desc resp_ring[SFA28_RESP_RING_SIZE];
   struct sfa28_evt_desc evt_ring[SFA28_EVT_RING_SIZE];
   struct sfa28_rx_ring_desc rx_ring[SFA28_RX_RING_SIZE];
+  struct sfa28_tx_ring_desc tx_rings[SFA28_TX_AC_COUNT][SFA28_TX_RING_SIZE];
 };
 
 /**
@@ -633,6 +807,9 @@ static_assert(sizeof(struct sfa28_resp_desc) == 64);
 static_assert(sizeof(struct sfa28_evt_desc) == 32);
 static_assert(sizeof(struct sfa28_rx_ring_desc) == 8);
 static_assert(sizeof(struct sfa28_rx_done_desc) == 32);
+static_assert(sizeof(struct sfa28_tx_ring_desc) == 8);
+static_assert(sizeof(struct sfa28_tx_sg_seg) == 8);
+static_assert(sizeof(struct sfa28_tx_meta_desc) == 64);
 static_assert(sizeof(struct sfa28_ping_req) == 16);
 static_assert(sizeof(struct sfa28_ping_resp) == 32);
 static_assert(sizeof(struct sfa28_fault_test_req) == 4);
@@ -649,11 +826,15 @@ static_assert(sizeof(struct sfa28_set_rx_config_resp) == 8);
 static_assert(sizeof(struct sfa28_rf_event_req) == 8);
 static_assert(sizeof(struct sfa28_rf_event_resp) == 4);
 static_assert(sizeof(struct sfa28_get_rx_stats_resp) == 48);
-static_assert(sizeof(struct sfa28_iram_layout) == 2816);
+static_assert(sizeof(struct sfa28_set_tx_config_req) == 12);
+static_assert(sizeof(struct sfa28_set_tx_config_resp) == 8);
+static_assert(sizeof(struct sfa28_get_tx_stats_resp) == 48);
+static_assert(sizeof(struct sfa28_iram_layout) == 3328);
 static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
 static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);
 static_assert(offsetof(struct sfa28_iram_layout, evt_ring) == 1280);
 static_assert(offsetof(struct sfa28_iram_layout, rx_ring) == 1792);
+static_assert(offsetof(struct sfa28_iram_layout, tx_rings) == 2816);
 static_assert(sizeof(struct sfa28_crash_dump) == 704);
 
 #endif  /* _SFA28_ABI_H */
