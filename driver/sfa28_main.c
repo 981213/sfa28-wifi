@@ -425,7 +425,9 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	return 0;
 
 err_tx_fini:
+	sfa28_rx_fini_pre_reset(sdev);
 	sfa28_tx_fini_pre_reset(sdev);
+	goto err_phy_fini;
 err_rx_fini:
 	sfa28_rx_fini_pre_reset(sdev);
 err_phy_fini:
@@ -438,6 +440,7 @@ err_hw_disable:
 	sfa28_hw_disable(sdev);
 	sfa28_tx_fini_post_reset(sdev);
 	sfa28_rx_fini_post_reset(sdev);
+	sfa28_mac80211_free(sdev);
 	sfa28_dma_release_quarantine(sdev);
 	return ret;
 }
@@ -447,8 +450,9 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	struct sfa28_dev *sdev = platform_get_drvdata(pdev);
 
 	sfa28_mac80211_unregister(sdev);
-	sfa28_tx_fini_pre_reset(sdev);
+	/* Stop shared NAPI via rx_fini_pre_reset() before tearing down TX state. */
 	sfa28_rx_fini_pre_reset(sdev);
+	sfa28_tx_fini_pre_reset(sdev);
 	sfa28_phy_fini(sdev);
 
 	/*
@@ -467,6 +471,8 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	/* Both M6251 (POR_RESETN=0) and Host DMA (wlan_reset) are now quiesced. */
 	sfa28_tx_fini_post_reset(sdev);
 	sfa28_rx_fini_post_reset(sdev);
+	/* Keep ieee80211_hw alive until deferred TX skbs are freed above. */
+	sfa28_mac80211_free(sdev);
 	sfa28_dma_release_quarantine(sdev);
 
 	dev_info(sdev->dev, "removed %s\n", sdev->cfg->name);

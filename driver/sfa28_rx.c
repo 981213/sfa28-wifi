@@ -221,18 +221,42 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
 	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
-	int work_done = 0;
+	int tx_done = 0;
+	int rx_done = 0;
+	int work_done;
 
 	if (unlikely(!budget))
 		return 0;
 
-	if (!READ_ONCE(rx->running) || READ_ONCE(sdev->closing) ||
-	    READ_ONCE(sdev->crashed)) {
+	if (READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed)) {
 		napi_complete_done(napi, 0);
 		return 0;
 	}
 
-	while (work_done < budget && rx->reap_idx != rx->refill_idx) {
+	/*
+	 * Share a single NAPI context for TX completions (ieee80211_tx_status_skb)
+	 * and RX delivery (ieee80211_rx_napi) so mac80211's BH serialization
+	 * requirement holds across SMP VPEs without a tasklet bounce.
+	 */
+	if (READ_ONCE(sdev->tx.running))
+		tx_done = sfa28_tx_poll(sdev, budget);
+
+	if (!READ_ONCE(rx->running)) {
+		if (tx_done < budget && napi_complete_done(napi, tx_done)) {
+			if (READ_ONCE(sdev->tx.running) &&
+			    !READ_ONCE(sdev->closing) &&
+			    !READ_ONCE(sdev->crashed)) {
+				sfa28_ipc_tx_irq_enable(sdev);
+				if (sfa28_tx_has_ready_slot(sdev)) {
+					sfa28_ipc_tx_irq_disable(sdev);
+					napi_schedule(napi);
+				}
+			}
+		}
+		return tx_done;
+	}
+
+	while (rx_done < budget && rx->reap_idx != rx->refill_idx) {
 		u32 idx = rx->reap_idx;
 		u32 slot_idx = idx & (SFA28_RX_RING_SIZE - 1);
 		u32 off = rx_ring_slot_off(idx);
@@ -296,10 +320,10 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			}
 		}
 
-		work_done++;
+		rx_done++;
 	}
 
-	if (work_done > 0) {
+	if (rx_done > 0) {
 		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
 			  rx->reap_idx);
 	}
@@ -316,19 +340,35 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	    !READ_ONCE(sdev->crashed))
 		schedule_delayed_work(&rx->refill_work, msecs_to_jiffies(20));
 
+	work_done = max(tx_done, rx_done);
 	if (work_done < budget && napi_complete_done(napi, work_done)) {
-		if (READ_ONCE(rx->running) && !READ_ONCE(sdev->closing) &&
-		    !READ_ONCE(sdev->crashed)) {
-			sfa28_ipc_rx_irq_enable(sdev);
+		if (!READ_ONCE(sdev->closing) && !READ_ONCE(sdev->crashed)) {
+			bool rx_active = READ_ONCE(rx->running);
+			bool tx_active = READ_ONCE(sdev->tx.running);
+			bool need_resched = false;
+
+			if (rx_active)
+				sfa28_ipc_rx_irq_enable(sdev);
+			if (tx_active)
+				sfa28_ipc_tx_irq_enable(sdev);
+
 			/* Guard against frames completed between drain and unmask. */
-			if (rx->reap_idx != rx->refill_idx) {
+			if (rx_active && rx->reap_idx != rx->refill_idx) {
 				u32 off = rx_ring_slot_off(rx->reap_idx);
 				u32 lf = iram_rd32(sdev,
 						   off + offsetof(struct sfa28_rx_ring_desc, len_flags));
-				if (!(lf & SFA28_RX_RING_OWN_FW)) {
+				if (!(lf & SFA28_RX_RING_OWN_FW))
+					need_resched = true;
+			}
+			if (tx_active && sfa28_tx_has_ready_slot(sdev))
+				need_resched = true;
+
+			if (need_resched) {
+				if (rx_active)
 					sfa28_ipc_rx_irq_disable(sdev);
-					napi_schedule(napi);
-				}
+				if (tx_active)
+					sfa28_ipc_tx_irq_disable(sdev);
+				napi_schedule(napi);
 			}
 		}
 	}

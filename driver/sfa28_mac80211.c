@@ -162,15 +162,15 @@ static int sfa28_ops_start(struct ieee80211_hw *hw)
 		return -EIO;
 	}
 
-	ret = sfa28_rx_start(sdev);
+	ret = sfa28_tx_start(sdev);
 	if (ret) {
 		mutex_unlock(&sdev->mac_lock);
 		return ret;
 	}
 
-	ret = sfa28_tx_start(sdev);
+	ret = sfa28_rx_start(sdev);
 	if (ret) {
-		sfa28_rx_stop(sdev, true);
+		sfa28_tx_stop(sdev, true);
 		mutex_unlock(&sdev->mac_lock);
 		return ret;
 	}
@@ -180,8 +180,10 @@ static int sfa28_ops_start(struct ieee80211_hw *hw)
 		bool rx_q = !READ_ONCE(sdev->crashed) &&
 			    (sfa28_phy_set_rx_config(sdev, false,
 						     sdev->cur_filter_flags) == 0);
-		sfa28_tx_stop(sdev, true);
+		sfa28_tx_quiesce_submit(sdev);
+		sfa28_ipc_tx_irq_disable(sdev);
 		sfa28_rx_stop(sdev, rx_q);
+		sfa28_tx_stop(sdev, true);
 		mutex_unlock(&sdev->mac_lock);
 		return ret;
 	}
@@ -194,8 +196,10 @@ static int sfa28_ops_start(struct ieee80211_hw *hw)
 		bool rx_q = !READ_ONCE(sdev->crashed) &&
 			    (sfa28_phy_set_rx_config(sdev, false,
 						     sdev->cur_filter_flags) == 0);
-		sfa28_tx_stop(sdev, tx_q);
+		sfa28_tx_quiesce_submit(sdev);
+		sfa28_ipc_tx_irq_disable(sdev);
 		sfa28_rx_stop(sdev, rx_q);
+		sfa28_tx_stop(sdev, tx_q);
 	}
 	mutex_unlock(&sdev->mac_lock);
 	return ret;
@@ -205,24 +209,32 @@ static void sfa28_ops_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 	struct sfa28_dev *sdev = priv->sdev;
+	bool tx_quiesced = false;
+	bool rx_quiesced = false;
+	bool tx_was_running, rx_was_running;
 
 	mutex_lock(&sdev->mac_lock);
-	if (READ_ONCE(sdev->tx.running)) {
-		bool quiesced = false;
+	tx_was_running = READ_ONCE(sdev->tx.running);
+	rx_was_running = READ_ONCE(sdev->rx.running);
 
+	if (tx_was_running) {
 		sfa28_tx_quiesce_submit(sdev);
 		if (READ_ONCE(sdev->dsp_running) && !READ_ONCE(sdev->crashed))
-			quiesced = (sfa28_phy_set_tx_config(sdev, false, 0, 0) == 0);
-		sfa28_tx_stop(sdev, quiesced);
+			tx_quiesced = (sfa28_phy_set_tx_config(sdev, false, 0, 0) == 0);
 	}
-	if (READ_ONCE(sdev->rx.running)) {
-		bool quiesced = false;
-
+	if (rx_was_running) {
 		if (READ_ONCE(sdev->dsp_running) && !READ_ONCE(sdev->crashed))
-			quiesced = (sfa28_phy_set_rx_config(sdev, false,
-							    sdev->cur_filter_flags) == 0);
-		sfa28_rx_stop(sdev, quiesced);
+			rx_quiesced = (sfa28_phy_set_rx_config(sdev, false,
+							       sdev->cur_filter_flags) == 0);
 	}
+
+	/* Disable shared NAPI via sfa28_rx_stop() BEFORE tearing down TX rings. */
+	if (tx_was_running)
+		sfa28_ipc_tx_irq_disable(sdev);
+	if (rx_was_running)
+		sfa28_rx_stop(sdev, rx_quiesced);
+	if (tx_was_running)
+		sfa28_tx_stop(sdev, tx_quiesced);
 	mutex_unlock(&sdev->mac_lock);
 }
 
@@ -272,7 +284,15 @@ static int sfa28_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 			return -EINVAL;
 		}
 
+		bool tx_quiesced = READ_ONCE(sdev->tx.running);
+
+		if (tx_quiesced)
+			sfa28_tx_quiesce_submit(sdev);
 		ret = sfa28_phy_set_channel(sdev, prim20, center1, center2, bw);
+		if (tx_quiesced && ret == 0)
+			sfa28_tx_resume_submit(sdev);
+		else if (tx_quiesced && ret == -EINVAL)
+			sfa28_tx_resume_submit(sdev);
 	}
 	mutex_unlock(&sdev->mac_lock);
 	return ret;
@@ -398,6 +418,10 @@ void sfa28_mac80211_unregister(struct sfa28_dev *sdev)
 		ieee80211_unregister_hw(sdev->hw);
 		sdev->hw_registered = false;
 	}
+}
+
+void sfa28_mac80211_free(struct sfa28_dev *sdev)
+{
 	if (sdev->hw) {
 		ieee80211_free_hw(sdev->hw);
 		sdev->hw = NULL;

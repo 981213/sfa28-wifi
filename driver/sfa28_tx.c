@@ -2,7 +2,7 @@
 /*
  * Per-AC compact ownership-bit IRAM TX rings, pre-allocated 64-byte cached DDR
  * TxMetaDesc pool, zero-copy scatter-gather mapping (4 inline + chained extra
- * segments up to 20), and dedicated TX completion NAPI for Siflower SF19A28.
+ * segments up to 20), and shared-NAPI TX status completion for Siflower SF19A28.
  */
 
 #include <linux/dma-mapping.h>
@@ -214,7 +214,12 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 		}
 		ring->prod_idx = 0;
 		ring->reap_idx = 0;
-		ring->stopped = false;
+		if (ring->stopped) {
+			ring->stopped = false;
+			if (sdev->hw)
+				ieee80211_wake_queue(sdev->hw,
+						     ceva_to_linux_ac(ac));
+		}
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
 
@@ -446,6 +451,7 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	wmb();
 	iram_wr32(sdev, off + offsetof(struct sfa28_tx_ring_desc, ctrl_status),
 		  SFA28_TX_RING_OWN_FW | ((u32)skb->len & SFA28_TX_RING_LEN_MASK));
+	wmb();
 	ring->prod_idx = idx + 1;
 
 	if ((u32)(ring->prod_idx - ring->reap_idx) >= SFA28_TX_RING_SIZE &&
@@ -479,43 +485,37 @@ drop_free:
 	ieee80211_free_txskb(sdev->hw, skb);
 }
 
-static bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
+bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
 	int ac;
 
 	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0; ac--) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
-		u32 prod = READ_ONCE(ring->prod_idx);
-		u32 reap = READ_ONCE(ring->reap_idx);
+		unsigned long flags;
+		bool ready = false;
 
-		if (reap != prod) {
-			u32 off = tx_ring_slot_off((u32)ac, reap);
+		spin_lock_irqsave(&ring->lock, flags);
+		if (ring->reap_idx != ring->prod_idx) {
+			u32 off = tx_ring_slot_off((u32)ac, ring->reap_idx);
 			u32 st = iram_rd32(sdev,
 					   off + offsetof(struct sfa28_tx_ring_desc, ctrl_status));
 
 			if (!(st & SFA28_TX_RING_OWN_FW))
-				return true;
+				ready = true;
 		}
+		spin_unlock_irqrestore(&ring->lock, flags);
+		if (ready)
+			return true;
 	}
 	return false;
 }
 
-static int sfa28_tx_napi_poll(struct napi_struct *napi, int budget)
+int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 {
-	struct sfa28_tx_state *tx = container_of(napi, struct sfa28_tx_state, napi);
-	struct sfa28_dev *sdev = container_of(tx, struct sfa28_dev, tx);
+	struct sfa28_tx_state *tx = &sdev->tx;
 	int work_done = 0;
 	int ac;
-
-	if (unlikely(!budget))
-		return 0;
-
-	if (!READ_ONCE(tx->running) || READ_ONCE(sdev->closing) ||
-	    READ_ONCE(sdev->crashed)) {
-		napi_complete_done(napi, 0);
-		return 0;
-	}
 
 	/* Drain highest-priority AC3 (VO) down to AC0 (BK). */
 	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0 && work_done < budget; ac--) {
@@ -528,20 +528,24 @@ static int sfa28_tx_napi_poll(struct napi_struct *napi, int budget)
 			unsigned long flags;
 			u32 idx, slot_idx, off, st;
 			u8 res, mpdu_retries;
-			bool acked, wake_q = false;
+			bool acked;
 
-			idx = READ_ONCE(ring->reap_idx);
-			if (idx == READ_ONCE(ring->prod_idx))
+			spin_lock_irqsave(&ring->lock, flags);
+			idx = ring->reap_idx;
+			if (idx == ring->prod_idx) {
+				spin_unlock_irqrestore(&ring->lock, flags);
 				break;
+			}
 
 			off = tx_ring_slot_off((u32)ac, idx);
 			st = iram_rd32(sdev,
 				       off + offsetof(struct sfa28_tx_ring_desc, ctrl_status));
-			if (st & SFA28_TX_RING_OWN_FW)
+			if (st & SFA28_TX_RING_OWN_FW) {
+				spin_unlock_irqrestore(&ring->lock, flags);
 				break;
+			}
 			rmb();
 
-			spin_lock_irqsave(&ring->lock, flags);
 			slot_idx = idx & (SFA28_TX_RING_SIZE - 1);
 			slot = &ring->slots[slot_idx];
 			skb = slot->skb;
@@ -553,17 +557,8 @@ static int sfa28_tx_napi_poll(struct napi_struct *napi, int budget)
 			    (u32)(ring->prod_idx - ring->reap_idx) <=
 			    SFA28_TX_RING_SIZE - 2) {
 				ring->stopped = false;
-				wake_q = true;
-			}
-			spin_unlock_irqrestore(&ring->lock, flags);
-
-			if (wake_q)
 				ieee80211_wake_queue(sdev->hw,
 						     ceva_to_linux_ac((u32)ac));
-
-			if (unlikely(!skb)) {
-				work_done++;
-				continue;
 			}
 
 			acked = !!(st & SFA28_TX_DONE_ACKED);
@@ -571,17 +566,25 @@ static int sfa28_tx_napi_poll(struct napi_struct *napi, int budget)
 				   SFA28_TX_DONE_RESULT_SHIFT);
 			mpdu_retries = (u8)((st & SFA28_TX_DONE_MPDU_RETRIES_MASK) >>
 					    SFA28_TX_DONE_MPDU_RETRIES_SHIFT);
+			if (acked)
+				ring->acked++;
+			else if (res == SFA28_TX_RES_NO_ACK_OK)
+				ring->no_ack_ok++;
+			else
+				ring->failed++;
+			spin_unlock_irqrestore(&ring->lock, flags);
+
+			if (unlikely(!skb)) {
+				work_done++;
+				continue;
+			}
 
 			info = IEEE80211_SKB_CB(skb);
 			ieee80211_tx_info_clear_status(info);
-			if (acked) {
+			if (acked)
 				info->flags |= IEEE80211_TX_STAT_ACK;
-				ring->acked++;
-			} else if (res == SFA28_TX_RES_NO_ACK_OK) {
-				ring->no_ack_ok++;
-			} else {
-				ring->failed++;
-			}
+			else if (res == SFA28_TX_RES_NO_ACK_OK)
+				info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
 
 			if (info->status.rates[0].idx >= 0) {
 				info->status.rates[0].count =
@@ -589,20 +592,8 @@ static int sfa28_tx_napi_poll(struct napi_struct *napi, int budget)
 				info->status.rates[1].idx = -1;
 			}
 
-			ieee80211_tx_status_irqsafe(sdev->hw, skb);
+			ieee80211_tx_status_skb(sdev->hw, skb);
 			work_done++;
-		}
-	}
-
-	if (work_done < budget && napi_complete_done(napi, work_done)) {
-		if (READ_ONCE(tx->running) && !READ_ONCE(sdev->closing) &&
-		    !READ_ONCE(sdev->crashed)) {
-			sfa28_ipc_tx_irq_enable(sdev);
-			/* Guard against completions written between drain and unmask. */
-			if (sfa28_tx_has_ready_slot(sdev)) {
-				sfa28_ipc_tx_irq_disable(sdev);
-				napi_schedule(napi);
-			}
 		}
 	}
 
@@ -657,17 +648,6 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 		}
 	}
 
-	tx->napi_dev = alloc_netdev_dummy(0);
-	if (!tx->napi_dev) {
-		dma_unmap_single(sdev->dev, tx->meta_pool_dma, pool_bytes,
-				 DMA_TO_DEVICE);
-		kfree(tx->meta_pool_raw);
-		tx->meta_pool_raw = NULL;
-		tx->meta_pool = NULL;
-		return -ENOMEM;
-	}
-
-	netif_napi_add_tx_weight(tx->napi_dev, &tx->napi, sfa28_tx_napi_poll, 64);
 	return 0;
 }
 
@@ -675,23 +655,16 @@ static void sfa28_tx_destroy_resources(struct sfa28_dev *sdev)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
 
-	if (!tx->napi_dev)
+	if (!tx->meta_pool_raw)
 		return;
 
 	sfa28_tx_clear_all_rings(sdev);
-	netif_napi_del(&tx->napi);
-	free_netdev(tx->napi_dev);
-	tx->napi_dev = NULL;
-
-	if (tx->meta_pool_raw) {
-		dma_unmap_single(sdev->dev, tx->meta_pool_dma,
-				 tx->meta_pool_size, DMA_TO_DEVICE);
-		kfree(tx->meta_pool_raw);
-		tx->meta_pool_raw = NULL;
-		tx->meta_pool = NULL;
-		tx->meta_pool_dma = 0;
-	}
-
+	dma_unmap_single(sdev->dev, tx->meta_pool_dma,
+			 tx->meta_pool_size, DMA_TO_DEVICE);
+	kfree(tx->meta_pool_raw);
+	tx->meta_pool_raw = NULL;
+	tx->meta_pool = NULL;
+	tx->meta_pool_dma = 0;
 	tx->deferred_cleanup = false;
 }
 
@@ -699,7 +672,7 @@ void sfa28_tx_fini_pre_reset(struct sfa28_dev *sdev)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
 
-	if (!tx->napi_dev)
+	if (!tx->meta_pool_raw)
 		return;
 
 	if (READ_ONCE(tx->running)) {
@@ -715,7 +688,7 @@ void sfa28_tx_fini_pre_reset(struct sfa28_dev *sdev)
 
 void sfa28_tx_fini_post_reset(struct sfa28_dev *sdev)
 {
-	if (!sdev->tx.napi_dev)
+	if (!sdev->tx.meta_pool_raw)
 		return;
 	sfa28_tx_destroy_resources(sdev);
 }
@@ -732,7 +705,6 @@ int sfa28_tx_start(struct sfa28_dev *sdev)
 
 	WRITE_ONCE(tx->running, true);
 	WRITE_ONCE(tx->accepting, true);
-	napi_enable(&tx->napi);
 	sfa28_ipc_tx_irq_enable(sdev);
 	return 0;
 }
@@ -752,6 +724,12 @@ void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev)
 	}
 }
 
+void sfa28_tx_resume_submit(struct sfa28_dev *sdev)
+{
+	if (READ_ONCE(sdev->tx.running) && !READ_ONCE(sdev->crashed))
+		WRITE_ONCE(sdev->tx.accepting, true);
+}
+
 void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
@@ -762,7 +740,6 @@ void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced)
 	sfa28_tx_quiesce_submit(sdev);
 	WRITE_ONCE(tx->running, false);
 	sfa28_ipc_tx_irq_disable(sdev);
-	napi_disable(&tx->napi);
 
 	if (hw_quiesced) {
 		sfa28_tx_clear_all_rings(sdev);
@@ -778,6 +755,6 @@ void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced)
 
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev)
 {
-	if (READ_ONCE(sdev->tx.running))
-		napi_schedule(&sdev->tx.napi);
+	if (READ_ONCE(sdev->tx.running) && sdev->rx.napi_dev)
+		napi_schedule(&sdev->rx.napi);
 }

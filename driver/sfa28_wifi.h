@@ -142,8 +142,6 @@ struct sfa28_tx_ac_ring {
 };
 
 struct sfa28_tx_state {
-	struct net_device *napi_dev;
-	struct napi_struct napi;
 	void *meta_pool_raw;
 	struct sfa28_tx_meta_desc *meta_pool;
 	dma_addr_t meta_pool_dma;
@@ -314,13 +312,17 @@ void sfa28_tx_fini_pre_reset(struct sfa28_dev *sdev);
 void sfa28_tx_fini_post_reset(struct sfa28_dev *sdev);
 int sfa28_tx_start(struct sfa28_dev *sdev);
 void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev);
+void sfa28_tx_resume_submit(struct sfa28_dev *sdev);
 void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb);
+int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
+bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);
 
 /* sfa28_mac80211.c */
 int sfa28_mac80211_register(struct sfa28_dev *sdev);
 void sfa28_mac80211_unregister(struct sfa28_dev *sdev);
+void sfa28_mac80211_free(struct sfa28_dev *sdev);
 
 /* sfa28_debugfs.c */
 void sfa28_debugfs_global_init(void);
