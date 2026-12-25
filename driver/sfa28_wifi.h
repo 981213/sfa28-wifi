@@ -1,0 +1,176 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Internal driver declarations for Siflower SF19A28 open-source WiFi driver.
+ */
+
+#ifndef _SFA28_WIFI_H
+#define _SFA28_WIFI_H
+
+#include <linux/atomic.h>
+#include <linux/clk.h>
+#include <linux/completion.h>
+#include <linux/debugfs.h>
+#include <linux/kref.h>
+#include <linux/mutex.h>
+#include <linux/phy/phy.h>
+#include <linux/platform_device.h>
+#include <linux/reset.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+
+#include "sfa28_abi.h"
+
+/* IPC hardware register offsets relative to WLAN base (`+0x0C0000`). */
+#define SFA28_IPC_OFFSET		0x0C0000U
+#define SFA28_IPC_APP2EMB_TRIGGER	(SFA28_IPC_OFFSET + 0x000U)
+#define SFA28_IPC_EMB2APP_RAWSTATUS	(SFA28_IPC_OFFSET + 0x004U)
+#define SFA28_IPC_EMB2APP_ACK		(SFA28_IPC_OFFSET + 0x008U)
+#define SFA28_IPC_EMB2APP_UNMASK_SET	(SFA28_IPC_OFFSET + 0x00CU)
+#define SFA28_IPC_EMB2APP_UNMASK_CLEAR	(SFA28_IPC_OFFSET + 0x010U)
+#define SFA28_IPC_EMB2APP_STATUS	(SFA28_IPC_OFFSET + 0x01CU)
+#define SFA28_IPC_APP_SIGNATURE		(SFA28_IPC_OFFSET + 0x040U)
+#define SFA28_IPC_SIGNATURE_VAL		0x49504332U /* "IPC2" */
+
+/* M_SFDSP_{0,1} control register offsets relative to `dsp-control` reg. */
+#define SFA28_DSP_POR_RESETN		0x00U
+#define SFA28_DSP_ARESETN		0x04U
+#define SFA28_DSP_EXC_BASE_12_19	0x3CU
+#define SFA28_DSP_EXC_BASE_20_27	0x40U
+#define SFA28_DSP_EXC_BASE_28		0x44U
+
+/* Syscon Shared RAM / LA mux control register (physical 0x19E08844). */
+#define SFA28_SYSM_SHARE_RAM_SEL_PHYS	0x19E08844UL
+
+#define SFA28_RPC_MAX_WAITERS		SFA28_CMD_RING_SIZE
+#define SFA28_BUILD_ID_MAX		32U
+#define SFA28_BOOT_TIMEOUT_MS		2000U
+#define SFA28_RPC_TIMEOUT_MS		2000U
+
+struct sfa28_band_cfg {
+	u32 band;
+	const char *name;
+	const char *fw_name;
+	const char *bus_clk_name;
+	phys_addr_t iram_phys;
+};
+
+enum sfa28_waiter_state {
+	SFA28_WAITER_FREE = 0,
+	SFA28_WAITER_PENDING,
+	SFA28_WAITER_DONE,
+};
+
+struct sfa28_rpc_waiter {
+	enum sfa28_waiter_state state;
+	u32 seq;
+	int err;
+	struct completion done;
+	struct sfa28_resp_desc resp;
+};
+
+/*
+ * Reference-counted waitqueue/stream state shared between sfa28_dev and open
+ * debugfs `defmt` file descriptors so epoll registrations remain valid across
+ * platform device unbind until every fd is closed.
+ */
+struct sfa28_log_stream {
+	struct kref ref;
+	struct mutex lock;
+	wait_queue_head_t wq;
+	struct sfa28_dev *sdev;
+	bool closed;
+};
+
+struct sfa28_dev {
+	struct platform_device *pdev;
+	struct device *dev;
+	const struct sfa28_band_cfg *cfg;
+
+	/* MMIO regions */
+	void __iomem *wlan_base;
+	void __iomem *dsp_ctrl;
+	void __iomem *mem_ctrl;
+	void __iomem *sysm_reset;
+	void __iomem *iram_base;
+	void __iomem *dsp_mem;
+	phys_addr_t dsp_phys;
+	resource_size_t dsp_mem_size;
+
+	/* Platform resources */
+	struct phy *rf_phy;
+	struct clk *system_clk;
+	struct clk *wlan_clk;
+	struct clk *bus_clk;
+	struct clk *axis_clk;
+	struct clk *dsp_clk;
+	struct clk_bulk_data iram_clks[4];
+	struct reset_control *wlan_reset;
+	struct reset_control *iram_reset;
+	int ipc_irq;
+	bool irq_requested;
+	bool dsp_running;
+	bool closing;
+	bool hw_enabled;
+	bool iram_enabled;
+
+	/* Parsed ELF NT_GNU_BUILD_ID (informational only) */
+	u8 build_id[SFA28_BUILD_ID_MAX];
+	size_t build_id_len;
+
+	/* Coherent DDR diagnostic buffers (always-on defmt ring + crash dump) */
+	void *log_buf;
+	dma_addr_t log_dma;
+	u32 log_size;
+
+	void *crash_buf;
+	dma_addr_t crash_dma;
+	u32 crash_size;
+
+	/* IPC & RPC synchronization */
+	struct completion ready_comp;
+	spinlock_t cmd_lock;
+	spinlock_t rpc_lock;
+	atomic_t next_seq;
+	struct sfa28_rpc_waiter waiters[SFA28_RPC_MAX_WAITERS];
+
+	/* Streaming defmt log reader synchronization (refcounted across unbind) */
+	struct sfa28_log_stream *log_stream;
+
+	/* Crash dump state (one-shot, published via smp_store_release) */
+	struct work_struct crash_work;
+	bool crashed;
+	struct sfa28_crash_dump last_crash;
+	bool has_crash_dump;
+
+	/* debugfs */
+	struct dentry *dbg_dir;
+};
+
+/* sfa28_elf.c */
+int sfa28_elf_load_firmware(struct sfa28_dev *sdev);
+
+/* sfa28_ipc.c */
+int sfa28_ipc_init(struct sfa28_dev *sdev);
+void sfa28_ipc_detach_log_stream(struct sfa28_dev *sdev);
+void sfa28_ipc_fini(struct sfa28_dev *sdev);
+int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms);
+int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
+		   const void *req_payload, u16 req_len,
+		   struct sfa28_resp_desc *resp_out, unsigned int timeout_ms);
+struct sfa28_log_stream *sfa28_log_stream_get(struct sfa28_dev *sdev);
+void sfa28_log_stream_put(struct sfa28_log_stream *stream);
+ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,
+		       size_t count, bool nonblock);
+__poll_t sfa28_log_poll(struct sfa28_log_stream *stream, struct file *file,
+			struct poll_table_struct *wait);
+u32 sfa28_log_avail(struct sfa28_dev *sdev);
+
+/* sfa28_debugfs.c */
+void sfa28_debugfs_global_init(void);
+void sfa28_debugfs_global_exit(void);
+void sfa28_debugfs_init(struct sfa28_dev *sdev);
+void sfa28_debugfs_fini(struct sfa28_dev *sdev);
+
+#endif /* _SFA28_WIFI_H */
