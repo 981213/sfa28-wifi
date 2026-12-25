@@ -16,13 +16,11 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0003_0000` adds Slice 4 Raw Management TX: 4 per-AC compact 8-byte ownership-bit
- * [`TxRingDesc`] rings in IRAM (`0x0B00..0x0D00`, `512 B` total) backed by pre-allocated
- * 64-byte cached DDR [`TxMetaDesc`] records with scatter-gather (`1..=4` inline + chained
- * `ext_segs_dma_addr` up to 20 segments), zero-DDR-writeback inline TX completion status, and
- * `SET_TX_CONFIG` / `GET_TX_STATS` control RPCs (no per-packet MIB writes to uncached IRAM).
+ * `0x0004_0000` adds Slice 5 Minimal `mac80211` SoftMAC: `SET_VIF`, `SET_BSS_INFO`, `SET_EDCA`,
+ * `SET_BEACON` (firmware autonomous double-buffered SHRAM beacon + TBTT), `TSF_OP`, and
+ * `GET_BCN_STATS` control RPCs plus extended STA/AP RX filter bits.
  */
-#define SFA28_ABI_VERSION 196608
+#define SFA28_ABI_VERSION 262144
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -94,6 +92,11 @@
 #define SFA28_TX_MAX_MPDU_LEN 2346
 
 /**
+ * Maximum AP Beacon template payload bytes (excluding 4-byte hardware FCS) for `SET_BEACON`.
+ */
+#define SFA28_BCN_MAX_LEN 1536
+
+/**
  * Compact [`TxRingDesc::ctrl_status`] ownership, status, and retry bitfields.
  *
  * Host -> FW: `SFA28_TX_RING_OWN_FW | (total_len & 0xFFFF)`.
@@ -149,6 +152,10 @@
 #define SFA28_TX_FLAG_DONT_TOUCH_DUR (1 << 1)
 
 #define SFA28_TX_FLAG_POWER_OVERRIDE (1 << 2)
+
+#define SFA28_TX_FLAG_ASSIGN_SEQ (1 << 3)
+
+#define SFA28_TX_FLAG_FIRST_FRAG (1 << 4)
 
 /**
  * Default hardware TX queue watchdog timeout in microseconds (`200 ms`).
@@ -252,6 +259,8 @@
 
 #define SFA28_FW_FEAT_RAW_TX (1 << 4)
 
+#define SFA28_FW_FEAT_SOFTMAC (1 << 5)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -278,6 +287,18 @@
 #define SFA28_CMD_SET_TX_CONFIG 11
 
 #define SFA28_CMD_GET_TX_STATS 12
+
+#define SFA28_CMD_SET_VIF 13
+
+#define SFA28_CMD_SET_BSS_INFO 14
+
+#define SFA28_CMD_SET_EDCA 15
+
+#define SFA28_CMD_SET_BEACON 16
+
+#define SFA28_CMD_TSF_OP 17
+
+#define SFA28_CMD_GET_BCN_STATS 18
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -346,6 +367,62 @@
 #define SFA28_RX_FILTER_ACCEPT_CONTROL (1 << 2)
 
 #define SFA28_RX_FILTER_ACCEPT_OTHER_BSS (1 << 3)
+
+#define SFA28_RX_FILTER_ACCEPT_PS_POLL (1 << 4)
+
+#define SFA28_RX_FILTER_ACCEPT_ALL_BEACON (1 << 5)
+
+#define SFA28_RX_FILTER_ACCEPT_PROBE_REQ (1 << 6)
+
+#define SFA28_RX_FILTER_ACCEPT_UNICAST (1 << 7)
+
+/**
+ * Active VIF operational role (`SetVifReq::role`).
+ */
+#define SFA28_VIF_ROLE_NONE 0
+
+#define SFA28_VIF_ROLE_MONITOR 1
+
+#define SFA28_VIF_ROLE_STA 2
+
+#define SFA28_VIF_ROLE_AP 3
+
+/**
+ * `SetBssInfoReq::changed_mask` bitfield selectors.
+ */
+#define SFA28_BSS_CHG_BSSID (1 << 0)
+
+#define SFA28_BSS_CHG_AID (1 << 1)
+
+#define SFA28_BSS_CHG_BASIC_RATES (1 << 2)
+
+#define SFA28_BSS_CHG_BEACON_INT (1 << 3)
+
+#define SFA28_BSS_CHG_DTIM_PERIOD (1 << 4)
+
+#define SFA28_BSS_CHG_SLOT_TIME (1 << 5)
+
+#define SFA28_BSS_CHG_FLAGS (1 << 6)
+
+/**
+ * `SetBssInfoReq::flags` bitfield values.
+ */
+#define SFA28_BSS_FLAG_ASSOC (1 << 0)
+
+#define SFA28_BSS_FLAG_SHORT_PREAMBLE (1 << 1)
+
+#define SFA28_BSS_FLAG_CTS_PROT (1 << 2)
+
+#define SFA28_BSS_FLAG_TSF_SYNC (1 << 3)
+
+/**
+ * `TsfOpReq::op` selectors.
+ */
+#define SFA28_TSF_OP_GET 0
+
+#define SFA28_TSF_OP_SET 1
+
+#define SFA28_TSF_OP_RESET 2
 
 /**
  * Catena RF silent-recalibration event IDs (`RfEventReq::event`).
@@ -762,6 +839,124 @@ struct sfa28_get_tx_stats_resp {
   uint32_t mib_tx_underrun;
   uint32_t dma_status_1;
   uint32_t dma_status_2;
+};
+
+/**
+ * Inline payload for [`opcode::SET_VIF`] requests (`16 B`).
+ */
+struct sfa28_set_vif_req {
+  uint8_t vif_idx;
+  uint8_t role;
+  uint16_t flags;
+  uint8_t mac_addr[6];
+  uint8_t mac_mask[6];
+};
+
+/**
+ * Inline payload for [`opcode::SET_VIF`] responses (`8 B`).
+ */
+struct sfa28_set_vif_resp {
+  uint32_t mac_cntrl_1;
+  uint32_t rx_cntrl_reg;
+};
+
+/**
+ * Inline payload for [`opcode::SET_BSS_INFO`] requests (`24 B`).
+ */
+struct sfa28_set_bss_info_req {
+  uint32_t changed_mask;
+  uint8_t vif_idx;
+  uint8_t dtim_period;
+  uint8_t slot_time_us;
+  uint8_t flags;
+  uint8_t bssid[6];
+  uint16_t aid;
+  uint16_t basic_rates_mask;
+  uint16_t beacon_int;
+  uint32_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::SET_BSS_INFO`] responses (`12 B`).
+ */
+struct sfa28_set_bss_info_resp {
+  uint32_t rates_reg;
+  uint32_t timings_2_reg;
+  uint32_t bcn_cntrl_1_reg;
+};
+
+/**
+ * Inline payload for [`opcode::SET_EDCA`] requests (`8 B`).
+ */
+struct sfa28_set_edca_req {
+  uint8_t ac;
+  uint8_t aifsn;
+  uint8_t cw_min_exp;
+  uint8_t cw_max_exp;
+  uint16_t txop_limit_32us;
+  uint16_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::SET_EDCA`] responses (`4 B`).
+ */
+struct sfa28_set_edca_resp {
+  uint32_t edca_reg;
+};
+
+/**
+ * Inline payload for [`opcode::SET_BEACON`] requests (`16 B`).
+ *
+ * When `enable != 0`, `CmdDesc::flags` must carry `SFA28_CMD_FLAG_HAS_DMA_IN` and
+ * `CmdDesc::dma_addr`/`dma_len` point to the 802.11 Beacon MPDU template (`<= 1536 B`).
+ */
+struct sfa28_set_beacon_req {
+  uint8_t enable;
+  uint8_t dtim_period;
+  uint8_t power_idx;
+  uint8_t flags;
+  uint16_t tim_offset;
+  uint16_t tim_len;
+  uint16_t beacon_int;
+  uint16_t reserved;
+  uint32_t rate_ctrl;
+};
+
+/**
+ * Inline payload for [`opcode::SET_BEACON`] responses (`8 B`).
+ */
+struct sfa28_set_beacon_resp {
+  uint32_t active;
+  uint32_t bcn_len;
+};
+
+/**
+ * Inline payload for [`opcode::TSF_OP`] requests (`12 B`).
+ */
+struct sfa28_tsf_op_req {
+  uint32_t op;
+  uint32_t tsf_lo;
+  uint32_t tsf_hi;
+};
+
+/**
+ * Inline payload for [`opcode::TSF_OP`] responses (`8 B`).
+ */
+struct sfa28_tsf_op_resp {
+  uint32_t tsf_lo;
+  uint32_t tsf_hi;
+};
+
+/**
+ * Inline payload for [`opcode::GET_BCN_STATS`] responses (`24 B`).
+ */
+struct sfa28_get_bcn_stats_resp {
+  uint32_t bcn_active;
+  uint32_t bcn_tbtt_count;
+  uint32_t bcn_tx_ok;
+  uint32_t bcn_tx_fail;
+  uint32_t bcn_len;
+  uint32_t bcn_dtim_period;
 };
 
 /**
