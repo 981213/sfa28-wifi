@@ -296,3 +296,168 @@ int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 	sdev->cur_bw = bw;
 	return 0;
 }
+
+int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 role, const u8 *mac_addr,
+		      const u8 *mac_mask)
+{
+	struct sfa28_set_vif_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.vif_idx = 0;
+	req.role = role;
+	if (mac_addr)
+		memcpy(req.mac_addr, mac_addr, ETH_ALEN);
+	else
+		memcpy(req.mac_addr, sdev->mac_addr, ETH_ALEN);
+	if (mac_mask)
+		memcpy(req.mac_mask, mac_mask, ETH_ALEN);
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_VIF, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? -EIO : 0;
+}
+
+int sfa28_phy_set_bss_info(struct sfa28_dev *sdev,
+			   const struct sfa28_set_bss_info_req *req)
+{
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_BSS_INFO, req, sizeof(*req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? -EIO : 0;
+}
+
+int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
+		       u8 cw_min_exp, u8 cw_max_exp, u16 txop_limit_32us)
+{
+	struct sfa28_set_edca_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.ac = ceva_ac;
+	req.aifsn = aifsn;
+	req.cw_min_exp = cw_min_exp;
+	req.cw_max_exp = cw_max_exp;
+	req.txop_limit_32us = cpu_to_le16(txop_limit_32us);
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_EDCA, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? -EIO : 0;
+}
+
+int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
+			 u16 tim_offset, u16 tim_len, u16 beacon_int,
+			 u8 dtim_period, u32 rate_ctrl)
+{
+	struct sfa28_set_beacon_req req;
+	struct sfa28_resp_desc resp;
+	bool ownership_returned = false;
+	void *buf = NULL;
+	dma_addr_t dma = 0;
+	size_t len = 0;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	if (!skb) {
+		req.enable = 0;
+		ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_BEACON,
+				     &req, sizeof(req), &resp,
+				     SFA28_RPC_TIMEOUT_MS);
+		if (ret)
+			return ret;
+		st = (s16)le16_to_cpu(resp.status);
+		return st ? -EIO : 0;
+	}
+
+	if (skb->len < 24U || skb->len > SFA28_BCN_MAX_LEN)
+		return -EINVAL;
+
+	len = skb->len;
+	buf = kmemdup(skb->data, len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	dma = dma_map_single(sdev->dev, buf, len, DMA_TO_DEVICE);
+	if (dma_mapping_error(sdev->dev, dma) ||
+	    (u64)dma + len - 1 > 0x1FFFFFFFULL) {
+		if (!dma_mapping_error(sdev->dev, dma))
+			dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
+		kfree(buf);
+		return -ENOMEM;
+	}
+
+	req.enable = 1;
+	req.dtim_period = dtim_period ? dtim_period : 1;
+	req.power_idx = 0;
+	req.tim_offset = cpu_to_le16(tim_offset);
+	req.tim_len = cpu_to_le16(tim_len);
+	req.beacon_int = cpu_to_le16(beacon_int ? beacon_int : 100);
+	req.rate_ctrl = cpu_to_le32(rate_ctrl);
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_SET_BEACON,
+				 SFA28_CMD_FLAG_HAS_DMA_IN,
+				 (u32)dma, (u32)len,
+				 &req, sizeof(req), &resp,
+				 SFA28_RPC_TIMEOUT_MS, &ownership_returned);
+
+	if (!ownership_returned ||
+	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
+		sfa28_dma_quarantine(sdev, buf, dma, len, DMA_TO_DEVICE);
+		if (ret == 0)
+			WRITE_ONCE(sdev->crashed, true);
+	} else {
+		dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
+		kfree(buf);
+	}
+
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? -EIO : 0;
+}
+
+int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out)
+{
+	struct sfa28_tsf_op_req req;
+	struct sfa28_tsf_op_resp tr;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	req.op = cpu_to_le32(op);
+	req.tsf_lo = cpu_to_le32((u32)tsf_in);
+	req.tsf_hi = cpu_to_le32((u32)(tsf_in >> 32));
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_TSF_OP, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(tr))
+		return -EIO;
+
+	if (tsf_out) {
+		memcpy(&tr, resp.payload, sizeof(tr));
+		*tsf_out = ((u64)le32_to_cpu(tr.tsf_hi) << 32) |
+			   le32_to_cpu(tr.tsf_lo);
+	}
+	return 0;
+}

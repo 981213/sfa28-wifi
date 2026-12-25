@@ -6,6 +6,7 @@
 
 #include <linux/build_bug.h>
 #include <linux/etherdevice.h>
+#include <linux/log2.h>
 #include <net/mac80211.h>
 
 #include "sfa28_wifi.h"
@@ -141,6 +142,112 @@ static void sfa28_init_sband_5ghz(struct ieee80211_supported_band *sband,
 	sband->vht_cap.vht_mcs.tx_mcs_map = cpu_to_le16(0xFFFA);
 }
 
+static u32 sfa28_compute_rx_filter(struct sfa28_dev *sdev)
+{
+	u32 filter;
+
+	if (sdev->vif_role == SFA28_VIF_ROLE_NONE ||
+	    sdev->vif_role == SFA28_VIF_ROLE_MONITOR) {
+		filter = SFA28_RX_FILTER_MONITOR |
+			 SFA28_RX_FILTER_ACCEPT_CONTROL |
+			 SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
+		if (sdev->fif_flags & (FIF_FCSFAIL | FIF_PLCPFAIL))
+			filter |= SFA28_RX_FILTER_ACCEPT_FCS_ERR;
+		return filter;
+	}
+
+	filter = 0;
+	if (sdev->vif_role == SFA28_VIF_ROLE_AP)
+		/*
+		 * Accept wildcard-BSSID Probe Requests (BSSID=ff:ff:ff:ff:ff:ff)
+		 * while keeping ACCEPT_ALL_BEACON clear unless promiscuous.
+		 */
+		filter |= SFA28_RX_FILTER_ACCEPT_PS_POLL |
+			  SFA28_RX_FILTER_ACCEPT_PROBE_REQ |
+			  SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
+	if (sdev->fif_flags & FIF_PSPOLL)
+		filter |= SFA28_RX_FILTER_ACCEPT_PS_POLL;
+	if (sdev->mon_count > 0)
+		filter |= SFA28_RX_FILTER_ACCEPT_UNICAST;
+	if (sdev->mon_count > 0 ||
+	    (sdev->fif_flags & (FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC)))
+		filter |= SFA28_RX_FILTER_ACCEPT_OTHER_BSS |
+			  SFA28_RX_FILTER_ACCEPT_ALL_BEACON;
+	if (sdev->mon_count > 0 || (sdev->fif_flags & FIF_PROBE_REQ))
+		filter |= SFA28_RX_FILTER_ACCEPT_PROBE_REQ;
+	if (sdev->mon_count > 0 || (sdev->fif_flags & FIF_CONTROL))
+		filter |= SFA28_RX_FILTER_ACCEPT_CONTROL;
+	if (sdev->fif_flags & (FIF_FCSFAIL | FIF_PLCPFAIL))
+		filter |= SFA28_RX_FILTER_ACCEPT_FCS_ERR;
+	return filter;
+}
+
+static int sfa28_apply_rx_filter_locked(struct sfa28_dev *sdev)
+{
+	u32 filter = sfa28_compute_rx_filter(sdev);
+
+	sdev->cur_filter_flags = filter;
+	if (sdev->phy_ready && READ_ONCE(sdev->rx.running) &&
+	    !READ_ONCE(sdev->crashed))
+		return sfa28_phy_set_rx_config(sdev, true, filter);
+	return 0;
+}
+
+static int sfa28_upload_beacon_locked(struct sfa28_dev *sdev,
+				      struct ieee80211_vif *vif,
+				      struct ieee80211_bss_conf *link_conf)
+{
+	struct sk_buff *skb;
+	u16 tim_offset = 0;
+	u16 tim_len = 0;
+	u16 bi = link_conf->beacon_int ? link_conf->beacon_int : 100;
+	u8 dtim = link_conf->dtim_period ? link_conf->dtim_period : 1;
+	int ret;
+
+	if (!sdev->phy_ready || READ_ONCE(sdev->crashed) ||
+	    READ_ONCE(sdev->closing))
+		return -EIO;
+
+	skb = ieee80211_beacon_get_tim(sdev->hw, vif, &tim_offset, &tim_len,
+				       link_conf->link_id);
+	if (!skb)
+		return -ENOMEM;
+
+	ret = sfa28_phy_set_beacon(sdev, skb, tim_offset, tim_len, bi, dtim,
+				   sfa28_tx_beacon_rate_ctrl(sdev));
+	dev_kfree_skb(skb);
+	if (!ret) {
+		sdev->beacon_enabled = true;
+		sdev->beacon_int = bi;
+		sdev->dtim_period = dtim;
+	}
+	return ret;
+}
+
+static void sfa28_disable_beacon_locked(struct sfa28_dev *sdev)
+{
+	if (!sdev->beacon_enabled)
+		return;
+	sdev->beacon_enabled = false;
+	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
+	    !READ_ONCE(sdev->crashed))
+		sfa28_phy_set_beacon(sdev, NULL, 0, 0, 0, 0, 0);
+}
+
+static void sfa28_tim_work_fn(struct work_struct *work)
+{
+	struct sfa28_dev *sdev = container_of(work, struct sfa28_dev, tim_work);
+
+	mutex_lock(&sdev->mac_lock);
+	if (sdev->beacon_enabled && sdev->active_vif &&
+	    sdev->vif_role == SFA28_VIF_ROLE_AP &&
+	    sdev->phy_ready && !READ_ONCE(sdev->crashed) &&
+	    !READ_ONCE(sdev->closing))
+		sfa28_upload_beacon_locked(sdev, sdev->active_vif,
+					   &sdev->active_vif->bss_conf);
+	mutex_unlock(&sdev->mac_lock);
+}
+
 static void sfa28_ops_tx(struct ieee80211_hw *hw,
 			 struct ieee80211_tx_control *control,
 			 struct sk_buff *skb)
@@ -214,6 +321,11 @@ static void sfa28_ops_stop(struct ieee80211_hw *hw, bool suspend)
 	bool tx_was_running, rx_was_running;
 
 	mutex_lock(&sdev->mac_lock);
+	sfa28_disable_beacon_locked(sdev);
+	mutex_unlock(&sdev->mac_lock);
+	cancel_work_sync(&sdev->tim_work);
+
+	mutex_lock(&sdev->mac_lock);
 	tx_was_running = READ_ONCE(sdev->tx.running);
 	rx_was_running = READ_ONCE(sdev->rx.running);
 
@@ -238,17 +350,437 @@ static void sfa28_ops_stop(struct ieee80211_hw *hw, bool suspend)
 	mutex_unlock(&sdev->mac_lock);
 }
 
+static u8 sfa28_iftype_to_role(enum nl80211_iftype type)
+{
+	switch (type) {
+	case NL80211_IFTYPE_STATION:
+		return SFA28_VIF_ROLE_STA;
+	case NL80211_IFTYPE_AP:
+		return SFA28_VIF_ROLE_AP;
+	case NL80211_IFTYPE_MONITOR:
+		return SFA28_VIF_ROLE_MONITOR;
+	default:
+		return SFA28_VIF_ROLE_NONE;
+	}
+}
+
 static int sfa28_ops_add_interface(struct ieee80211_hw *hw,
 				   struct ieee80211_vif *vif)
 {
-	if (vif->type != NL80211_IFTYPE_MONITOR)
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	u8 role = sfa28_iftype_to_role(vif->type);
+	int ret = 0;
+
+	if (role == SFA28_VIF_ROLE_NONE)
 		return -EOPNOTSUPP;
-	return 0;
+
+	mutex_lock(&sdev->mac_lock);
+	if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
+		mutex_unlock(&sdev->mac_lock);
+		return -EIO;
+	}
+
+	if (vif->type == NL80211_IFTYPE_MONITOR) {
+		if (!sdev->active_vif) {
+			ret = sfa28_phy_set_vif(sdev, SFA28_VIF_ROLE_MONITOR,
+						vif->addr, NULL);
+			if (ret) {
+				mutex_unlock(&sdev->mac_lock);
+				return ret;
+			}
+			sdev->vif_role = SFA28_VIF_ROLE_MONITOR;
+		}
+		sdev->mon_count++;
+		sfa28_apply_rx_filter_locked(sdev);
+		mutex_unlock(&sdev->mac_lock);
+		return 0;
+	}
+
+	/* Slice 5 allows one active non-monitor VIF (STA or AP). */
+	if (sdev->active_vif) {
+		mutex_unlock(&sdev->mac_lock);
+		return -EBUSY;
+	}
+
+	ret = sfa28_phy_set_vif(sdev, role, vif->addr, NULL);
+	if (!ret) {
+		sdev->active_vif = vif;
+		sdev->vif_role = role;
+		if (role == SFA28_VIF_ROLE_AP)
+			memcpy(sdev->active_bssid, vif->addr, ETH_ALEN);
+		else
+			eth_zero_addr(sdev->active_bssid);
+		sfa28_apply_rx_filter_locked(sdev);
+	}
+	mutex_unlock(&sdev->mac_lock);
+	return ret;
 }
 
 static void sfa28_ops_remove_interface(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif)
 {
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	mutex_lock(&sdev->mac_lock);
+	if (vif->type == NL80211_IFTYPE_MONITOR) {
+		if (sdev->mon_count > 0)
+			sdev->mon_count--;
+		if (!sdev->active_vif && sdev->mon_count == 0) {
+			sdev->vif_role = SFA28_VIF_ROLE_NONE;
+			if (sdev->phy_ready && !READ_ONCE(sdev->crashed))
+				sfa28_phy_set_vif(sdev, SFA28_VIF_ROLE_NONE,
+						  sdev->mac_addr, NULL);
+		}
+		sfa28_apply_rx_filter_locked(sdev);
+		mutex_unlock(&sdev->mac_lock);
+		return;
+	}
+
+	if (sdev->active_vif == vif) {
+		sfa28_disable_beacon_locked(sdev);
+		sdev->active_vif = NULL;
+		sdev->assoc_sta_count = 0;
+		eth_zero_addr(sdev->active_bssid);
+		sdev->vif_role = sdev->mon_count > 0 ?
+				 SFA28_VIF_ROLE_MONITOR : SFA28_VIF_ROLE_NONE;
+		if (sdev->phy_ready && !READ_ONCE(sdev->crashed)) {
+			sfa28_phy_set_vif(sdev, sdev->vif_role,
+					  sdev->mac_addr, NULL);
+			sfa28_apply_rx_filter_locked(sdev);
+		}
+	}
+	mutex_unlock(&sdev->mac_lock);
+	cancel_work_sync(&sdev->tim_work);
+}
+
+static int sfa28_ops_change_interface(struct ieee80211_hw *hw,
+				      struct ieee80211_vif *vif,
+				      enum nl80211_iftype new_type, bool p2p)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	u8 new_role = sfa28_iftype_to_role(new_type);
+	int ret;
+
+	if (p2p || new_role == SFA28_VIF_ROLE_NONE)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&sdev->mac_lock);
+	if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
+		mutex_unlock(&sdev->mac_lock);
+		return -EIO;
+	}
+
+	struct ieee80211_vif *new_active_vif = sdev->active_vif;
+	u32 new_mon_count = sdev->mon_count;
+	bool need_bcn_stop = false;
+
+	if (vif->type != NL80211_IFTYPE_MONITOR &&
+	    new_type == NL80211_IFTYPE_MONITOR) {
+		need_bcn_stop = true;
+		if (new_active_vif == vif)
+			new_active_vif = NULL;
+		new_mon_count++;
+	} else if (vif->type == NL80211_IFTYPE_MONITOR &&
+		   new_type != NL80211_IFTYPE_MONITOR) {
+		if (sdev->active_vif) {
+			mutex_unlock(&sdev->mac_lock);
+			return -EBUSY;
+		}
+		if (new_mon_count > 0)
+			new_mon_count--;
+		new_active_vif = vif;
+	} else {
+		if (new_role != SFA28_VIF_ROLE_AP)
+			need_bcn_stop = true;
+	}
+
+	if (need_bcn_stop)
+		sfa28_disable_beacon_locked(sdev);
+
+	ret = sfa28_phy_set_vif(sdev, new_role, vif->addr, NULL);
+	if (!ret) {
+		sdev->active_vif = new_active_vif;
+		sdev->mon_count = new_mon_count;
+		sdev->vif_role = new_role;
+		if (new_role == SFA28_VIF_ROLE_AP)
+			memcpy(sdev->active_bssid, vif->addr, ETH_ALEN);
+		else if (new_role != SFA28_VIF_ROLE_STA)
+			eth_zero_addr(sdev->active_bssid);
+		sfa28_apply_rx_filter_locked(sdev);
+	}
+	mutex_unlock(&sdev->mac_lock);
+	if (need_bcn_stop)
+		cancel_work_sync(&sdev->tim_work);
+	return ret;
+}
+
+static void sfa28_ops_vif_cfg_changed(struct ieee80211_hw *hw,
+				      struct ieee80211_vif *vif,
+				      u64 changed)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_set_bss_info_req req;
+	u32 chg = 0;
+
+	if (vif->type != NL80211_IFTYPE_STATION)
+		return;
+
+	memset(&req, 0, sizeof(req));
+	if (changed & BSS_CHANGED_ASSOC) {
+		chg |= SFA28_BSS_CHG_AID | SFA28_BSS_CHG_FLAGS;
+		req.aid = cpu_to_le16(vif->cfg.assoc ? vif->cfg.aid : 0);
+		if (vif->cfg.assoc)
+			req.flags |= SFA28_BSS_FLAG_ASSOC |
+				     SFA28_BSS_FLAG_TSF_SYNC;
+	}
+	if (!chg)
+		return;
+
+	req.changed_mask = cpu_to_le32(chg);
+	mutex_lock(&sdev->mac_lock);
+	if (sdev->phy_ready && !READ_ONCE(sdev->crashed) &&
+	    sdev->active_vif == vif)
+		sfa28_phy_set_bss_info(sdev, &req);
+	mutex_unlock(&sdev->mac_lock);
+}
+
+static void sfa28_ops_link_info_changed(struct ieee80211_hw *hw,
+					struct ieee80211_vif *vif,
+					struct ieee80211_bss_conf *info,
+					u64 changed)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_set_bss_info_req req;
+	u32 chg = 0;
+
+	if (vif->type == NL80211_IFTYPE_MONITOR)
+		return;
+
+	memset(&req, 0, sizeof(req));
+
+	if (changed & BSS_CHANGED_BSSID) {
+		chg |= SFA28_BSS_CHG_BSSID;
+		if (info->bssid)
+			memcpy(req.bssid, info->bssid, ETH_ALEN);
+	}
+	if (changed & BSS_CHANGED_BASIC_RATES) {
+		/*
+		 * MAC Core v10 RATES[11:0]: [3:0]=CCK 1..11M, [11:4]=OFDM 6..54M.
+		 * mac80211 5 GHz basic_rates bits [7:0] start at 6 Mbps -> shift << 4.
+		 */
+		u16 hw_mask = (sdev->cfg->band == SFA28_BAND_HB) ?
+			      (u16)((info->basic_rates & 0xFFU) << 4) :
+			      (u16)(info->basic_rates & 0x0FFFU);
+		chg |= SFA28_BSS_CHG_BASIC_RATES;
+		req.basic_rates_mask = cpu_to_le16(hw_mask);
+	}
+	if (changed & BSS_CHANGED_ERP_SLOT) {
+		chg |= SFA28_BSS_CHG_SLOT_TIME;
+		req.slot_time_us = (info->use_short_slot ||
+				    sdev->cfg->band == SFA28_BAND_HB) ? 9 : 20;
+	}
+	if (changed & BSS_CHANGED_BEACON_INT) {
+		chg |= SFA28_BSS_CHG_BEACON_INT;
+		req.beacon_int = cpu_to_le16(info->beacon_int ?
+					     info->beacon_int : 100);
+	}
+	if (changed & BSS_CHANGED_BEACON_INFO) {
+		chg |= SFA28_BSS_CHG_DTIM_PERIOD;
+		req.dtim_period = info->dtim_period ? info->dtim_period : 1;
+	}
+	if (changed & (BSS_CHANGED_ERP_PREAMBLE | BSS_CHANGED_ERP_CTS_PROT)) {
+		chg |= SFA28_BSS_CHG_FLAGS;
+		if (info->use_short_preamble)
+			req.flags |= SFA28_BSS_FLAG_SHORT_PREAMBLE;
+		if (info->use_cts_prot)
+			req.flags |= SFA28_BSS_FLAG_CTS_PROT;
+		if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc)
+			req.flags |= SFA28_BSS_FLAG_ASSOC |
+				     SFA28_BSS_FLAG_TSF_SYNC;
+	}
+
+	mutex_lock(&sdev->mac_lock);
+	if (!sdev->phy_ready || READ_ONCE(sdev->crashed) ||
+	    sdev->active_vif != vif) {
+		mutex_unlock(&sdev->mac_lock);
+		return;
+	}
+
+	if (changed & BSS_CHANGED_BSSID) {
+		if (info->bssid)
+			memcpy(sdev->active_bssid, info->bssid, ETH_ALEN);
+		else
+			eth_zero_addr(sdev->active_bssid);
+	}
+	if (changed & BSS_CHANGED_ERP_SLOT)
+		sdev->use_short_slot = info->use_short_slot;
+	if (changed & BSS_CHANGED_ERP_PREAMBLE)
+		sdev->use_short_preamble = info->use_short_preamble;
+	if (changed & BSS_CHANGED_ERP_CTS_PROT)
+		sdev->use_cts_prot = info->use_cts_prot;
+
+	if (chg) {
+		req.changed_mask = cpu_to_le32(chg);
+		sfa28_phy_set_bss_info(sdev, &req);
+	}
+
+	if (vif->type == NL80211_IFTYPE_AP &&
+	    (changed & (BSS_CHANGED_BEACON | BSS_CHANGED_BEACON_ENABLED))) {
+		if (info->enable_beacon)
+			sfa28_upload_beacon_locked(sdev, vif, info);
+		else
+			sfa28_disable_beacon_locked(sdev);
+	}
+	mutex_unlock(&sdev->mac_lock);
+}
+
+static int sfa28_ops_start_ap(struct ieee80211_hw *hw,
+			      struct ieee80211_vif *vif,
+			      struct ieee80211_bss_conf *link_conf)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	int ret;
+
+	mutex_lock(&sdev->mac_lock);
+	if (!sdev->phy_ready || READ_ONCE(sdev->crashed) ||
+	    sdev->active_vif != vif) {
+		mutex_unlock(&sdev->mac_lock);
+		return -EIO;
+	}
+	ret = sfa28_upload_beacon_locked(sdev, vif, link_conf);
+	mutex_unlock(&sdev->mac_lock);
+	return ret;
+}
+
+static void sfa28_ops_stop_ap(struct ieee80211_hw *hw,
+			      struct ieee80211_vif *vif,
+			      struct ieee80211_bss_conf *link_conf)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	mutex_lock(&sdev->mac_lock);
+	if (sdev->active_vif == vif)
+		sfa28_disable_beacon_locked(sdev);
+	mutex_unlock(&sdev->mac_lock);
+	cancel_work_sync(&sdev->tim_work);
+}
+
+static int sfa28_ops_conf_tx(struct ieee80211_hw *hw,
+			     struct ieee80211_vif *vif,
+			     unsigned int link_id, u16 ac,
+			     const struct ieee80211_tx_queue_params *params)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	u8 ceva_ac, cw_min_exp, cw_max_exp;
+	int ret = 0;
+
+	if (ac >= SFA28_TX_AC_COUNT)
+		return -EINVAL;
+
+	/* Linux AC: 0=VO, 1=VI, 2=BE, 3=BK -> CEVA AC: 3=VO, 2=VI, 1=BE, 0=BK */
+	ceva_ac = (u8)((SFA28_TX_AC_COUNT - 1) - ac);
+	cw_min_exp = params->cw_min ? (u8)ilog2((u32)params->cw_min + 1U) : 4;
+	cw_max_exp = params->cw_max ? (u8)ilog2((u32)params->cw_max + 1U) : 10;
+
+	mutex_lock(&sdev->mac_lock);
+	if (sdev->phy_ready && !READ_ONCE(sdev->crashed))
+		ret = sfa28_phy_set_edca(sdev, ceva_ac, params->aifs,
+					 cw_min_exp, cw_max_exp, params->txop);
+	mutex_unlock(&sdev->mac_lock);
+	return ret;
+}
+
+static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
+			       struct ieee80211_vif *vif,
+			       struct ieee80211_sta *sta,
+			       enum ieee80211_sta_state old_state,
+			       enum ieee80211_sta_state new_state)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	mutex_lock(&sdev->mac_lock);
+	if (old_state < IEEE80211_STA_ASSOC && new_state >= IEEE80211_STA_ASSOC) {
+		sdev->assoc_sta_count++;
+		dev_info(sdev->dev, "%s: STA %pM associated (aid=%u, total=%u)\n",
+			 sdev->cfg->name, sta->addr, sta->aid,
+			 sdev->assoc_sta_count);
+	} else if (old_state >= IEEE80211_STA_ASSOC &&
+		   new_state < IEEE80211_STA_ASSOC) {
+		if (sdev->assoc_sta_count > 0)
+			sdev->assoc_sta_count--;
+		dev_info(sdev->dev, "%s: STA %pM disassociated (total=%u)\n",
+			 sdev->cfg->name, sta->addr, sdev->assoc_sta_count);
+	}
+	mutex_unlock(&sdev->mac_lock);
+	return 0;
+}
+
+static int sfa28_ops_set_tim(struct ieee80211_hw *hw,
+			     struct ieee80211_sta *sta, bool set)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	/* Atomic context: defer Beacon TIM template refresh to process workqueue. */
+	if (!READ_ONCE(sdev->closing) && !READ_ONCE(sdev->crashed))
+		schedule_work(&sdev->tim_work);
+	return 0;
+}
+
+static void sfa28_ops_flush(struct ieee80211_hw *hw,
+			    struct ieee80211_vif *vif,
+			    u32 queues, bool drop)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+
+	sfa28_tx_flush(priv->sdev, drop);
+}
+
+static u64 sfa28_ops_get_tsf(struct ieee80211_hw *hw,
+			     struct ieee80211_vif *vif)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	u64 tsf = 0;
+
+	mutex_lock(&sdev->mac_lock);
+	if (sdev->phy_ready && !READ_ONCE(sdev->crashed))
+		sfa28_phy_tsf_op(sdev, SFA28_TSF_OP_GET, 0, &tsf);
+	mutex_unlock(&sdev->mac_lock);
+	return tsf;
+}
+
+static void sfa28_ops_set_tsf(struct ieee80211_hw *hw,
+			      struct ieee80211_vif *vif, u64 tsf)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	mutex_lock(&sdev->mac_lock);
+	if (sdev->phy_ready && !READ_ONCE(sdev->crashed))
+		sfa28_phy_tsf_op(sdev, SFA28_TSF_OP_SET, tsf, NULL);
+	mutex_unlock(&sdev->mac_lock);
+}
+
+static void sfa28_ops_reset_tsf(struct ieee80211_hw *hw,
+				struct ieee80211_vif *vif)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	mutex_lock(&sdev->mac_lock);
+	if (sdev->phy_ready && !READ_ONCE(sdev->crashed))
+		sfa28_phy_tsf_op(sdev, SFA28_TSF_OP_RESET, 0, NULL);
+	mutex_unlock(&sdev->mac_lock);
 }
 
 static int sfa28_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
@@ -305,22 +837,14 @@ static void sfa28_ops_configure_filter(struct ieee80211_hw *hw,
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 	struct sfa28_dev *sdev = priv->sdev;
-	u32 filter = SFA28_RX_FILTER_MONITOR |
-		     SFA28_RX_FILTER_ACCEPT_CONTROL |
-		     SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
 
 	*total_flags &= FIF_ALLMULTI | FIF_FCSFAIL | FIF_PLCPFAIL |
 			FIF_CONTROL | FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC |
-			FIF_PROBE_REQ;
-
-	if (*total_flags & (FIF_FCSFAIL | FIF_PLCPFAIL))
-		filter |= SFA28_RX_FILTER_ACCEPT_FCS_ERR;
+			FIF_PROBE_REQ | FIF_PSPOLL;
 
 	mutex_lock(&sdev->mac_lock);
-	sdev->cur_filter_flags = filter;
-	if (sdev->phy_ready && READ_ONCE(sdev->rx.running) &&
-	    !READ_ONCE(sdev->crashed))
-		sfa28_phy_set_rx_config(sdev, true, filter);
+	sdev->fif_flags = *total_flags;
+	sfa28_apply_rx_filter_locked(sdev);
 	mutex_unlock(&sdev->mac_lock);
 }
 
@@ -330,9 +854,21 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.start = sfa28_ops_start,
 	.stop = sfa28_ops_stop,
 	.add_interface = sfa28_ops_add_interface,
+	.change_interface = sfa28_ops_change_interface,
 	.remove_interface = sfa28_ops_remove_interface,
 	.config = sfa28_ops_config,
+	.vif_cfg_changed = sfa28_ops_vif_cfg_changed,
+	.link_info_changed = sfa28_ops_link_info_changed,
+	.start_ap = sfa28_ops_start_ap,
+	.stop_ap = sfa28_ops_stop_ap,
 	.configure_filter = sfa28_ops_configure_filter,
+	.set_tim = sfa28_ops_set_tim,
+	.sta_state = sfa28_ops_sta_state,
+	.conf_tx = sfa28_ops_conf_tx,
+	.get_tsf = sfa28_ops_get_tsf,
+	.set_tsf = sfa28_ops_set_tsf,
+	.reset_tsf = sfa28_ops_reset_tsf,
+	.flush = sfa28_ops_flush,
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
 	.change_chanctx = ieee80211_emulate_change_chanctx,
@@ -346,6 +882,11 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	struct ieee80211_supported_band *sband;
 	struct ieee80211_channel *chans;
 	int ret;
+
+	INIT_WORK(&sdev->tim_work, sfa28_tim_work_fn);
+	sdev->vif_role = SFA28_VIF_ROLE_NONE;
+	sdev->beacon_int = 100;
+	sdev->dtim_period = 1;
 
 	hw = ieee80211_alloc_hw(sizeof(*priv), &sfa28_mac80211_ops);
 	if (!hw)
@@ -361,13 +902,19 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	hw->queues = 4;
 	hw->max_rates = 4;
 	hw->max_rate_tries = 7;
-	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_MONITOR);
-	hw->wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;
+	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
+				     BIT(NL80211_IFTYPE_AP) |
+				     BIT(NL80211_IFTYPE_MONITOR);
 
+	/*
+	 * Slice 5 minimal SoftMAC: unicast PS buffering uses mac80211 + ops->set_tim.
+	 * DTIM broadcast/multicast CAB buffering (HOST_BROADCAST_PS_BUFFERING or a
+	 * firmware CAB queue) is deferred to Slice 7.
+	 * Note: MAC HW v10 strips the 4-byte FCS before writing RxHd::frmlen, so
+	 * IEEE80211_HW_RX_INCLUDES_FCS must NOT be set.
+	 */
 	ieee80211_hw_set(hw, SIGNAL_DBM);
-	ieee80211_hw_set(hw, RX_INCLUDES_FCS);
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
-	ieee80211_hw_set(hw, SUPPORTS_PER_STA_GTK);
 
 	sband = devm_kzalloc(sdev->dev, sizeof(*sband), GFP_KERNEL);
 	if (!sband) {
@@ -402,7 +949,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	}
 	sdev->hw_registered = true;
 
-	dev_info(sdev->dev, "registered mac80211 monitor PHY %s (%s)\n",
+	dev_info(sdev->dev, "registered mac80211 PHY %s (%s)\n",
 		 wiphy_name(hw->wiphy), sdev->cfg->name);
 	return 0;
 
@@ -415,7 +962,9 @@ err_free_hw:
 void sfa28_mac80211_unregister(struct sfa28_dev *sdev)
 {
 	if (sdev->hw_registered) {
+		cancel_work_sync(&sdev->tim_work);
 		ieee80211_unregister_hw(sdev->hw);
+		cancel_work_sync(&sdev->tim_work);
 		sdev->hw_registered = false;
 	}
 }

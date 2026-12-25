@@ -28,6 +28,7 @@
 #include "sfa28_abi.h"
 
 struct ieee80211_hw;
+struct ieee80211_vif;
 struct page;
 struct page_pool;
 
@@ -120,6 +121,9 @@ struct sfa28_tx_slot {
 	u16 seg_lens[SFA28_TX_MAX_SEGS];
 	u32 seg_page_mask;
 	u8 nr_segs;
+	u8 fixed_rate_cnt;
+	u8 fixed_rate_idx[2];
+	u8 fixed_rate_tries[2];
 	void *ext_segs_raw;
 	dma_addr_t ext_segs_dma;
 	size_t ext_segs_map_len;
@@ -233,14 +237,27 @@ struct sfa28_dev {
 	/* Quarantined host DMA mappings retained until DSP/WLAN reset quiesces HW */
 	struct list_head dma_quarantine;
 
-	/* PHY/MAC & mac80211 monitor state (Slice 3) */
+	/* PHY/MAC & mac80211 SoftMAC state (Slices 3–5) */
 	struct mutex mac_lock;
 	struct ieee80211_hw *hw;
+	struct ieee80211_vif *active_vif;
+	struct work_struct tim_work;
 	bool hw_registered;
 	bool rf_registered;
 	bool phy_ready;
 	u32 rf_features;
 	u8 mac_addr[ETH_ALEN];
+	u8 active_bssid[ETH_ALEN];
+	u8 vif_role;
+	u32 mon_count;
+	u32 assoc_sta_count;
+	bool beacon_enabled;
+	bool use_short_preamble;
+	bool use_cts_prot;
+	bool use_short_slot;
+	u16 beacon_int;
+	u8 dtim_period;
+	unsigned int fif_flags;
 	u16 cur_prim20;
 	u16 cur_center1;
 	u8 cur_bw;
@@ -297,6 +314,16 @@ int sfa28_phy_set_tx_config(struct sfa28_dev *sdev, bool enable,
 			    u32 default_power_idx, u32 watchdog_timeout_us);
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 			  u16 center2, u8 bw);
+int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 role, const u8 *mac_addr,
+		      const u8 *mac_mask);
+int sfa28_phy_set_bss_info(struct sfa28_dev *sdev,
+			   const struct sfa28_set_bss_info_req *req);
+int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
+		       u8 cw_min_exp, u8 cw_max_exp, u16 txop_limit_32us);
+int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
+			 u16 tim_offset, u16 tim_len, u16 beacon_int,
+			 u8 dtim_period, u32 rate_ctrl);
+int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out);
 
 /* sfa28_rx.c */
 int sfa28_rx_init(struct sfa28_dev *sdev);
@@ -318,6 +345,8 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb);
 int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);
+void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop);
+u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev);
 
 /* sfa28_mac80211.c */
 int sfa28_mac80211_register(struct sfa28_dev *sdev);

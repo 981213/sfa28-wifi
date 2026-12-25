@@ -404,6 +404,24 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "mib_tx tx_underrun=%u dma_st1=0x%08x dma_st2=0x%08x\n",
 		   le32_to_cpu(st.mib_tx_underrun),
 		   le32_to_cpu(st.dma_status_1), le32_to_cpu(st.dma_status_2));
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_BCN_STATS, NULL, 0, &resp,
+			     SFA28_RPC_TIMEOUT_MS);
+	if (ret == 0 && (s16)le16_to_cpu(resp.status) == 0 &&
+	    le16_to_cpu(resp.inline_len) >= sizeof(struct sfa28_get_bcn_stats_resp)) {
+		struct sfa28_get_bcn_stats_resp bs;
+
+		memcpy(&bs, resp.payload, sizeof(bs));
+		seq_printf(s,
+			   "fw_bcn active=%u tbtt=%u tx_ok=%u tx_fail=%u len=%u dtim=%u\n",
+			   le32_to_cpu(bs.bcn_active),
+			   le32_to_cpu(bs.bcn_tbtt_count),
+			   le32_to_cpu(bs.bcn_tx_ok),
+			   le32_to_cpu(bs.bcn_tx_fail),
+			   le32_to_cpu(bs.bcn_len),
+			   le32_to_cpu(bs.bcn_dtim_period));
+	}
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_tx_stats);
@@ -510,9 +528,11 @@ static int sfa28_dbg_status_show(struct seq_file *s, void *unused)
 	memcpy_fromio(&hdr, sdev->iram_base, sizeof(hdr));
 	rmb();
 
-	seq_printf(s, "band=%s fw=%s dsp_running=%d crashed=%d\n",
+	seq_printf(s, "band=%s fw=%s dsp_running=%d crashed=%d vif_role=%u assoc_stas=%u bcn=%d bssid=%pM\n",
 		   sdev->cfg->name, sdev->cfg->fw_name,
-		   READ_ONCE(sdev->dsp_running), READ_ONCE(sdev->crashed));
+		   READ_ONCE(sdev->dsp_running), READ_ONCE(sdev->crashed),
+		   sdev->vif_role, sdev->assoc_sta_count, sdev->beacon_enabled,
+		   sdev->active_bssid);
 	if (sdev->build_id_len > 0)
 		seq_printf(s, "build_id=%*phN\n", (int)sdev->build_id_len,
 			   sdev->build_id);

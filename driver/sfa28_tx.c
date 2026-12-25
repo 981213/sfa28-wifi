@@ -5,6 +5,7 @@
  * segments up to 20), and shared-NAPI TX status completion for Siflower SF19A28.
  */
 
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
@@ -142,6 +143,22 @@ static u32 sfa28_default_rate_step(struct sfa28_dev *sdev, bool no_cck,
 	return word;
 }
 
+static u32 sfa28_encode_legacy_step(u32 hw_rate, u32 n_retry)
+{
+	u32 word = (hw_rate << SFA28_RCX_MCS_SHIFT) |
+		   (SFA28_FMT_NON_HT << SFA28_RCX_FORMAT_MOD_SHIFT) |
+		   ((n_retry & 0x7U) << SFA28_RCX_N_RETRY_SHIFT);
+
+	if (hw_rate == 0U)
+		word |= SFA28_RCX_PRE_TYPE_LONG_BIT;
+	return word;
+}
+
+u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev)
+{
+	return sfa28_default_rate_step(sdev, false, 1U);
+}
+
 static void sfa28_tx_unmap_slot(struct sfa28_dev *sdev,
 				struct sfa28_tx_slot *slot)
 {
@@ -259,6 +276,10 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	dma_addr_t ext_dma = 0;
 	size_t ext_map_len = 0;
 	bool no_ack, no_cck;
+	u8 tx_flags;
+	u8 fixed_rate_cnt = 0;
+	u8 fixed_rate_idx[2] = { 0, 0 };
+	u8 fixed_rate_tries[2] = { 0, 0 };
 	u32 total_attempts = 0;
 	u32 rate_steps[4] = { 0, 0, 0, 0 };
 	u32 i, idx, slot_idx, off;
@@ -298,23 +319,69 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 		 is_multicast_ether_addr(hdr->addr1);
 	no_cck = !!(info->flags & IEEE80211_TX_CTL_NO_CCK_RATE);
 
-	/* Encode up to 4 rate fallback steps from mac80211 TX control info. */
-	for (i = 0; i < 4 && i < IEEE80211_TX_MAX_RATES; i++) {
-		u32 step = sfa28_encode_rate_step(sdev, &info->control.rates[i],
-						  no_ack);
-		if (!step)
-			break;
-		rate_steps[i] = step;
-		total_attempts += no_ack ? 1U :
-				  clamp_t(u32, info->control.rates[i].count, 1U, 7U);
-		if (no_ack)
-			break;
-	}
-	if (rate_steps[0] == 0) {
-		u32 tries = no_ack ? 1U : 4U;
+	/*
+	 * Slice 5 fixed low-rate policy:
+	 * - Monitor-injected frames honor Radiotap rates in info->control.rates[].
+	 * - STA/AP SoftMAC frames use fixed robust legacy rates (LB: 1 Mbps CCK for
+	 *   mgmt/mcast/no-ack, 6 Mbps OFDM -> 1 Mbps CCK fallback for unicast data;
+	 *   HB: 6 Mbps OFDM) until Slice 6 enables Minstrel_HT rate control.
+	 */
+	if ((info->flags & IEEE80211_TX_CTL_INJECTED) ||
+	    !info->control.vif ||
+	    info->control.vif->type == NL80211_IFTYPE_MONITOR) {
+		for (i = 0; i < 4 && i < IEEE80211_TX_MAX_RATES; i++) {
+			u32 step = sfa28_encode_rate_step(sdev,
+							  &info->control.rates[i],
+							  no_ack);
+			if (!step)
+				break;
+			rate_steps[i] = step;
+			total_attempts += no_ack ? 1U :
+					  clamp_t(u32, info->control.rates[i].count, 1U, 7U);
+			if (no_ack)
+				break;
+		}
+		if (rate_steps[0] == 0) {
+			u32 tries = no_ack ? 1U : 4U;
 
-		rate_steps[0] = sfa28_default_rate_step(sdev, no_cck, tries);
-		total_attempts = tries;
+			rate_steps[0] = sfa28_default_rate_step(sdev, no_cck, tries);
+			total_attempts = tries;
+		}
+	} else {
+		bool is_data = ieee80211_is_data(hdr->frame_control);
+		bool is_hb = (sdev->cfg->band == SFA28_BAND_HB);
+		u8 ofdm_6m_sband_idx = is_hb ? 0U : 4U;
+
+		if (no_ack) {
+			rate_steps[0] = sfa28_default_rate_step(sdev, no_cck, 1U);
+			total_attempts = 1U;
+			fixed_rate_cnt = 1U;
+			fixed_rate_idx[0] = (is_hb || !no_cck) ? 0U : ofdm_6m_sband_idx;
+			fixed_rate_tries[0] = 1U;
+		} else if (is_hb || no_cck) {
+			rate_steps[0] = sfa28_encode_legacy_step(4U, 7U); /* 6 Mbps OFDM */
+			total_attempts = 7U;
+			fixed_rate_cnt = 1U;
+			fixed_rate_idx[0] = ofdm_6m_sband_idx;
+			fixed_rate_tries[0] = 7U;
+		} else if (is_data) {
+			/* 2.4 GHz unicast data: 6 Mbps OFDM (4 tries) -> 1 Mbps CCK (4 tries) */
+			rate_steps[0] = sfa28_encode_legacy_step(4U, 4U);
+			rate_steps[1] = sfa28_encode_legacy_step(0U, 4U);
+			total_attempts = 8U;
+			fixed_rate_cnt = 2U;
+			fixed_rate_idx[0] = 4U;
+			fixed_rate_tries[0] = 4U;
+			fixed_rate_idx[1] = 0U;
+			fixed_rate_tries[1] = 4U;
+		} else {
+			/* 2.4 GHz unicast mgmt/ctrl: 1 Mbps CCK Long (7 tries) */
+			rate_steps[0] = sfa28_encode_legacy_step(0U, 7U);
+			total_attempts = 7U;
+			fixed_rate_cnt = 1U;
+			fixed_rate_idx[0] = 0U;
+			fixed_rate_tries[0] = 7U;
+		}
 	}
 
 	/* Map SKB head + paged frags zero-copy (DMA_TO_DEVICE). */
@@ -419,17 +486,31 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	slot->skb = skb;
 	slot->nr_segs = (u8)nr_segs;
 	slot->seg_page_mask = seg_page_mask;
+	slot->fixed_rate_cnt = fixed_rate_cnt;
+	slot->fixed_rate_idx[0] = fixed_rate_idx[0];
+	slot->fixed_rate_idx[1] = fixed_rate_idx[1];
+	slot->fixed_rate_tries[0] = fixed_rate_tries[0];
+	slot->fixed_rate_tries[1] = fixed_rate_tries[1];
 	memcpy(slot->seg_dmas, seg_dmas, nr_segs * sizeof(dma_addr_t));
 	memcpy(slot->seg_lens, seg_lens, nr_segs * sizeof(u16));
 	slot->ext_segs_raw = ext_raw;
 	slot->ext_segs_dma = ext_dma;
 	slot->ext_segs_map_len = ext_map_len;
 
+	tx_flags = no_ack ? SFA28_TX_FLAG_NO_ACK : 0;
+	if (!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
+	    (info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ) &&
+	    skb->len >= 24U) {
+		tx_flags |= SFA28_TX_FLAG_ASSIGN_SEQ;
+		if (info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT)
+			tx_flags |= SFA28_TX_FLAG_FIRST_FRAG;
+	}
+
 	/* Populate 64-byte cached DDR TxMetaDesc and clean its single cache line. */
 	memset(meta, 0, sizeof(*meta));
 	meta->total_len = cpu_to_le16((u16)skb->len);
 	meta->nr_segs = (u8)nr_segs;
-	meta->tx_flags = no_ack ? SFA28_TX_FLAG_NO_ACK : 0;
+	meta->tx_flags = tx_flags;
 	meta->power_idx = 0;
 	meta->short_retry = (u8)clamp_t(u32, no_ack ? 1U : total_attempts, 1U, 15U);
 	meta->long_retry = (u8)clamp_t(u32, no_ack ? 1U : min_t(u32, total_attempts, 7U), 1U, 15U);
@@ -528,6 +609,7 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			unsigned long flags;
 			u32 idx, slot_idx, off, st;
 			u8 res, mpdu_retries;
+			u8 fixed_cnt, fixed_idx[2], fixed_tries[2];
 			bool acked;
 
 			spin_lock_irqsave(&ring->lock, flags);
@@ -550,6 +632,11 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			slot = &ring->slots[slot_idx];
 			skb = slot->skb;
 			slot->skb = NULL;
+			fixed_cnt = slot->fixed_rate_cnt;
+			fixed_idx[0] = slot->fixed_rate_idx[0];
+			fixed_idx[1] = slot->fixed_rate_idx[1];
+			fixed_tries[0] = slot->fixed_rate_tries[0];
+			fixed_tries[1] = slot->fixed_rate_tries[1];
 			sfa28_tx_unmap_slot(sdev, slot);
 			ring->reap_idx = idx + 1;
 			ring->completed++;
@@ -586,7 +673,29 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			else if (res == SFA28_TX_RES_NO_ACK_OK)
 				info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
 
-			if (info->status.rates[0].idx >= 0) {
+			if (fixed_cnt > 0) {
+				u32 attempts = (u32)mpdu_retries + 1U;
+				u32 c0 = min_t(u32, attempts, fixed_tries[0]);
+
+				info->status.rates[0].idx = fixed_idx[0];
+				info->status.rates[0].flags = 0;
+				info->status.rates[0].count = (u8)c0;
+				if (fixed_cnt > 1 && attempts > c0) {
+					info->status.rates[1].idx = fixed_idx[1];
+					info->status.rates[1].flags = 0;
+					info->status.rates[1].count =
+						(u8)min_t(u32, attempts - c0,
+							  fixed_tries[1]);
+					info->status.rates[2].idx = -1;
+				} else {
+					info->status.rates[1].idx = -1;
+				}
+			} else {
+				/* Preserve injected/monitor rate encoding (including HT/VHT flags). */
+				if (info->status.rates[0].idx < 0) {
+					info->status.rates[0].idx = 0;
+					info->status.rates[0].flags = 0;
+				}
 				info->status.rates[0].count =
 					(u8)min_t(u32, (u32)mpdu_retries + 1U, 255U);
 				info->status.rates[1].idx = -1;
@@ -757,4 +866,43 @@ void sfa28_tx_irq_notify(struct sfa28_dev *sdev)
 {
 	if (READ_ONCE(sdev->tx.running) && sdev->rx.napi_dev)
 		napi_schedule(&sdev->rx.napi);
+}
+
+static bool sfa28_tx_rings_empty(struct sfa28_dev *sdev)
+{
+	struct sfa28_tx_state *tx = &sdev->tx;
+	u32 ac;
+
+	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
+		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
+		unsigned long flags;
+		bool empty;
+
+		spin_lock_irqsave(&ring->lock, flags);
+		empty = (ring->prod_idx == ring->reap_idx);
+		spin_unlock_irqrestore(&ring->lock, flags);
+		if (!empty)
+			return false;
+	}
+	return true;
+}
+
+void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+
+	if (!READ_ONCE(sdev->tx.running) || READ_ONCE(sdev->crashed))
+		return;
+
+	while (!sfa28_tx_rings_empty(sdev)) {
+		if (READ_ONCE(sdev->crashed) || READ_ONCE(sdev->closing))
+			break;
+		if (time_after(jiffies, deadline)) {
+			dev_warn(sdev->dev, "tx flush timeout (drop=%d)\n", drop);
+			break;
+		}
+		if (sdev->rx.napi_dev)
+			napi_schedule(&sdev->rx.napi);
+		msleep(5);
+	}
 }
