@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * debugfs interface for SF19A28 WiFi firmware diagnostics (Slice 1):
+ * debugfs interface for SF19A28 WiFi firmware diagnostics (Slices 1-2):
  *   /sys/kernel/debug/sfa28_wifi/{lb,hb}/
  *     - defmt      : streaming raw rzcobs defmt byte stream (read + poll)
  *     - ping       : read triggers CMD_PING and prints PONG summary
+ *     - cache_test : read runs bidirectional 64B D-Cache streaming DDR tests
+ *     - dma_test   : read runs Host DMA DDR<->SHRAM loopback & LLI chain tests
  *     - fault_test : write "exc"|"0" or "panic"|"1" triggers CMD_FAULT_TEST
  *     - crash_dump : read prints captured CrashDump registers & panic string
  *     - status     : read prints IRAM header & ring counters
  */
 
+#include <linux/crc32.h>
 #include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/poll.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 
 #include "sfa28_wifi.h"
@@ -102,6 +107,404 @@ static int sfa28_dbg_ping_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_ping);
+
+#define SFA28_CACHE_LINE_BYTES	64U
+#define SFA28_GUARD_LEAD_BYTE	0xA5U
+#define SFA28_GUARD_TRAIL_BYTE	0x5AU
+#define SFA28_DST_POISON_BYTE	0xCCU
+
+static u32 sfa28_crc32_ieee(const u8 *buf, size_t len)
+{
+	return crc32_le(~0U, buf, len) ^ ~0U;
+}
+
+static void sfa28_fill_pattern(u8 *buf, size_t len, u32 seed)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++)
+		buf[i] = (u8)(((i * 37U) + ((i >> 8) * 13U) + seed) ^ 0x5CU);
+}
+
+static ssize_t sfa28_find_sentinel_mismatch(const u8 *buf, size_t len, u8 want)
+{
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		if (buf[i] != want)
+			return (ssize_t)i;
+	}
+	return -1;
+}
+
+static int sfa28_dbg_cache_test_show(struct seq_file *s, void *unused)
+{
+	static const size_t sizes[] = { 64, 192, 1536, 4096 };
+	struct sfa28_dev *sdev = s->private;
+	bool all_ok = true;
+	size_t idx;
+
+	for (idx = 0; idx < ARRAY_SIZE(sizes); idx++) {
+		size_t len = sizes[idx];
+		size_t total_map = len + 2 * SFA28_CACHE_LINE_BYTES;
+		u32 seed = 0x10U + (u32)idx * 17U + sdev->cfg->band * 53U;
+		u8 xor_mask = (u8)(0xA5U ^ (idx * 0x11U));
+		struct sfa28_cache_test_req req;
+		struct sfa28_cache_test_resp cr;
+		struct sfa28_resp_desc resp;
+		u8 *raw, *payload, *lead, *trail;
+		dma_addr_t dma, payload_dma;
+		bool owner_back = true;
+		u32 exp_rx_crc, got_tx_crc;
+		ssize_t bad_off;
+		size_t i;
+		s16 st;
+		int ret;
+
+		raw = kzalloc(len + 3 * SFA28_CACHE_LINE_BYTES, GFP_KERNEL);
+		if (!raw) {
+			seq_printf(s, "cache len=%zu err=-ENOMEM\n", len);
+			all_ok = false;
+			continue;
+		}
+
+		payload = PTR_ALIGN(raw + SFA28_CACHE_LINE_BYTES,
+				    SFA28_CACHE_LINE_BYTES);
+		lead = payload - SFA28_CACHE_LINE_BYTES;
+		trail = payload + len;
+
+		memset(lead, SFA28_GUARD_LEAD_BYTE, SFA28_CACHE_LINE_BYTES);
+		memset(trail, SFA28_GUARD_TRAIL_BYTE, SFA28_CACHE_LINE_BYTES);
+		sfa28_fill_pattern(payload, len, seed);
+		exp_rx_crc = sfa28_crc32_ieee(payload, len);
+
+		/*
+		 * Map the entire guarded region [lead .. trail + 64) bidirectionally so
+		 * guard bytes are flushed to DDR before the RPC and invalidated on unmap,
+		 * guaranteeing any real DDR overrun into guards is observed by the CPU.
+		 */
+		dma = dma_map_single(sdev->dev, lead, total_map,
+				     DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(sdev->dev, dma)) {
+			seq_printf(s, "cache len=%zu err=dma_map\n", len);
+			kfree(raw);
+			all_ok = false;
+			continue;
+		}
+		payload_dma = dma + SFA28_CACHE_LINE_BYTES;
+		if ((payload_dma & (SFA28_CACHE_LINE_BYTES - 1)) != 0 ||
+		    (u64)dma + total_map - 1 > 0x1FFFFFFFULL) {
+			dma_unmap_single(sdev->dev, dma, total_map,
+					 DMA_BIDIRECTIONAL);
+			seq_printf(s, "cache len=%zu err=bad_dma(%pad)\n",
+				   len, &payload_dma);
+			kfree(raw);
+			all_ok = false;
+			continue;
+		}
+
+		req.xor_mask = cpu_to_le32(xor_mask);
+		req.expected_crc32 = cpu_to_le32(exp_rx_crc);
+		ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_CACHE_TEST,
+					 SFA28_CMD_FLAG_HAS_DMA_IN |
+					 SFA28_CMD_FLAG_HAS_DMA_OUT,
+					 (u32)payload_dma, (u32)len,
+					 &req, sizeof(req), &resp,
+					 SFA28_RPC_TIMEOUT_MS, &owner_back);
+
+		if (!owner_back) {
+			sfa28_dma_quarantine(sdev, raw, dma, total_map,
+					     DMA_BIDIRECTIONAL);
+			seq_printf(s, "cache len=%zu rpc_err=%d quarantined=1\n",
+				   len, ret);
+			all_ok = false;
+			break;
+		}
+
+		dma_unmap_single(sdev->dev, dma, total_map, DMA_BIDIRECTIONAL);
+
+		if (ret) {
+			seq_printf(s, "cache len=%zu rpc_err=%d\n", len, ret);
+			kfree(raw);
+			all_ok = false;
+			continue;
+		}
+
+		st = (s16)le16_to_cpu(resp.status);
+		if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(cr)) {
+			seq_printf(s, "cache len=%zu fw_status=%d inline=%u\n",
+				   len, st, le16_to_cpu(resp.inline_len));
+			kfree(raw);
+			all_ok = false;
+			continue;
+		}
+
+		memcpy(&cr, resp.payload, sizeof(cr));
+		got_tx_crc = sfa28_crc32_ieee(payload, len);
+
+		bad_off = -1;
+		for (i = 0; i < len; i++) {
+			u8 want = (u8)(((i * 37U) + ((i >> 8) * 13U) + seed) ^
+				       0x5CU) ^ xor_mask;
+			if (payload[i] != want) {
+				bad_off = (ssize_t)i;
+				break;
+			}
+		}
+
+		if (le32_to_cpu(cr.bytes) != len ||
+		    le32_to_cpu(cr.rx_crc32) != exp_rx_crc ||
+		    le32_to_cpu(cr.tx_crc32) != got_tx_crc ||
+		    bad_off >= 0 ||
+		    sfa28_find_sentinel_mismatch(lead, SFA28_CACHE_LINE_BYTES,
+						 SFA28_GUARD_LEAD_BYTE) >= 0 ||
+		    sfa28_find_sentinel_mismatch(trail, SFA28_CACHE_LINE_BYTES,
+						 SFA28_GUARD_TRAIL_BYTE) >= 0) {
+			seq_printf(s,
+				   "cache len=%zu FAIL rx_crc=0x%08x(exp=0x%08x) tx_crc=0x%08x(got=0x%08x) bad_off=%zd lead=%zd trail=%zd\n",
+				   len, le32_to_cpu(cr.rx_crc32), exp_rx_crc,
+				   le32_to_cpu(cr.tx_crc32), got_tx_crc, bad_off,
+				   sfa28_find_sentinel_mismatch(lead, SFA28_CACHE_LINE_BYTES,
+								SFA28_GUARD_LEAD_BYTE),
+				   sfa28_find_sentinel_mismatch(trail, SFA28_CACHE_LINE_BYTES,
+								SFA28_GUARD_TRAIL_BYTE));
+			all_ok = false;
+		} else {
+			seq_printf(s,
+				   "cache len=%zu rx_crc=0x%08x tx_crc=0x%08x ticks=%u ok=1\n",
+				   len, le32_to_cpu(cr.rx_crc32),
+				   le32_to_cpu(cr.tx_crc32),
+				   le32_to_cpu(cr.elapsed_ticks));
+		}
+
+		kfree(raw);
+	}
+
+	seq_puts(s, all_ok ? "PASS\n" : "FAIL\n");
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_cache_test);
+
+static int sfa28_dbg_dma_test_show(struct seq_file *s, void *unused)
+{
+	static const struct {
+		size_t len;
+		u32 chunk;
+	} cases[] = {
+		{ 32, 0 },
+		{ 63, 0 },
+		{ 65, 0 },
+		{ 1536, 0 },
+		{ 6144, 1536 },
+		{ 16384, 4096 },
+	};
+	struct sfa28_dev *sdev = s->private;
+	bool all_ok = true;
+	size_t idx;
+
+	for (idx = 0; idx < ARRAY_SIZE(cases); idx++) {
+		size_t len = cases[idx].len;
+		u32 chunk = cases[idx].chunk;
+		size_t padded_len = ALIGN(len, SFA28_CACHE_LINE_BYTES);
+		size_t total_map = padded_len + 2 * SFA28_CACHE_LINE_BYTES;
+		u16 exp_lli = chunk ? (u16)DIV_ROUND_UP(len, chunk) : 1U;
+		u32 seed = 0x40U + (u32)idx * 29U + sdev->cfg->band * 71U;
+		u8 xor_mask = (u8)(0x5AU ^ (idx * 0x13U));
+		struct sfa28_dma_loopback_req req;
+		struct sfa28_dma_loopback_resp dr;
+		struct sfa28_resp_desc resp;
+		u8 *src_raw, *dst_raw, *src, *dst;
+		u8 *src_lead, *dst_lead, *dst_trail;
+		dma_addr_t src_dma, dst_dma;
+		dma_addr_t src_payload_dma, dst_payload_dma;
+		bool owner_back = true;
+		u32 exp_rx_crc, got_tx_crc;
+		ssize_t bad_off, pad_bad, lead_bad, trail_bad;
+		size_t i;
+		s16 st;
+		int ret;
+
+		src_raw = kzalloc(padded_len + 3 * SFA28_CACHE_LINE_BYTES,
+				  GFP_KERNEL);
+		dst_raw = kzalloc(padded_len + 3 * SFA28_CACHE_LINE_BYTES,
+				  GFP_KERNEL);
+		if (!src_raw || !dst_raw) {
+			kfree(src_raw);
+			kfree(dst_raw);
+			seq_printf(s, "dma len=%zu chunk=%u err=-ENOMEM\n",
+				   len, chunk);
+			all_ok = false;
+			continue;
+		}
+
+		src = PTR_ALIGN(src_raw + SFA28_CACHE_LINE_BYTES,
+				SFA28_CACHE_LINE_BYTES);
+		dst = PTR_ALIGN(dst_raw + SFA28_CACHE_LINE_BYTES,
+				SFA28_CACHE_LINE_BYTES);
+		src_lead = src - SFA28_CACHE_LINE_BYTES;
+		dst_lead = dst - SFA28_CACHE_LINE_BYTES;
+		dst_trail = dst + padded_len;
+
+		memset(src_lead, SFA28_GUARD_LEAD_BYTE, SFA28_CACHE_LINE_BYTES);
+		memset(src + padded_len, SFA28_GUARD_TRAIL_BYTE,
+		       SFA28_CACHE_LINE_BYTES);
+		sfa28_fill_pattern(src, len, seed);
+		if (padded_len > len)
+			memset(src + len, 0x33, padded_len - len);
+
+		memset(dst_lead, SFA28_GUARD_LEAD_BYTE, SFA28_CACHE_LINE_BYTES);
+		memset(dst_trail, SFA28_GUARD_TRAIL_BYTE,
+		       SFA28_CACHE_LINE_BYTES);
+		/* Poison dst[0..padded_len] in DDR so any DMA overwrite past `len` is caught. */
+		memset(dst, SFA28_DST_POISON_BYTE, padded_len);
+
+		exp_rx_crc = sfa28_crc32_ieee(src, len);
+
+		src_dma = dma_map_single(sdev->dev, src_lead, total_map,
+					 DMA_TO_DEVICE);
+		if (dma_mapping_error(sdev->dev, src_dma)) {
+			kfree(src_raw);
+			kfree(dst_raw);
+			seq_printf(s, "dma len=%zu chunk=%u err=src_map\n",
+				   len, chunk);
+			all_ok = false;
+			continue;
+		}
+
+		/*
+		 * Map the entire guarded dst region [dst_lead .. dst_trail + 64)
+		 * bidirectionally so guards + poison bytes are flushed to DDR before
+		 * UL DMA and invalidated on unmap, catching any real DDR overrun.
+		 */
+		dst_dma = dma_map_single(sdev->dev, dst_lead, total_map,
+					 DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(sdev->dev, dst_dma)) {
+			dma_unmap_single(sdev->dev, src_dma, total_map,
+					 DMA_TO_DEVICE);
+			kfree(src_raw);
+			kfree(dst_raw);
+			seq_printf(s, "dma len=%zu chunk=%u err=dst_map\n",
+				   len, chunk);
+			all_ok = false;
+			continue;
+		}
+
+		src_payload_dma = src_dma + SFA28_CACHE_LINE_BYTES;
+		dst_payload_dma = dst_dma + SFA28_CACHE_LINE_BYTES;
+
+		req.dst_dma_addr = cpu_to_le32((u32)dst_payload_dma);
+		req.chunk_size = cpu_to_le32(chunk);
+		req.xor_mask = cpu_to_le32(xor_mask);
+		req.expected_crc32 = cpu_to_le32(exp_rx_crc);
+
+		ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_DMA_LOOPBACK,
+					 SFA28_CMD_FLAG_HAS_DMA_IN |
+					 SFA28_CMD_FLAG_HAS_DMA_OUT,
+					 (u32)src_payload_dma, (u32)len,
+					 &req, sizeof(req), &resp,
+					 SFA28_RPC_TIMEOUT_MS, &owner_back);
+
+		/*
+		 * Quarantine both DMA buffers if firmware failed to confirm return
+		 * (timeout/crash) or reported a latched Host DMA engine fault (-EIO),
+		 * since AXI transactions are only guaranteed quiesced after WLAN reset.
+		 */
+		if (!owner_back ||
+		    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
+			sfa28_dma_quarantine(sdev, dst_raw, dst_dma, total_map,
+					     DMA_BIDIRECTIONAL);
+			sfa28_dma_quarantine(sdev, src_raw, src_dma, total_map,
+					     DMA_TO_DEVICE);
+			seq_printf(s,
+				   "dma len=%zu chunk=%u rpc_err=%d fw_status=%d quarantined=1\n",
+				   len, chunk, ret,
+				   ret == 0 ? (s16)le16_to_cpu(resp.status) : 0);
+			all_ok = false;
+			break;
+		}
+
+		dma_unmap_single(sdev->dev, dst_dma, total_map,
+				 DMA_BIDIRECTIONAL);
+		dma_unmap_single(sdev->dev, src_dma, total_map,
+				 DMA_TO_DEVICE);
+
+		if (ret) {
+			seq_printf(s, "dma len=%zu chunk=%u rpc_err=%d\n",
+				   len, chunk, ret);
+			kfree(src_raw);
+			kfree(dst_raw);
+			all_ok = false;
+			continue;
+		}
+
+		st = (s16)le16_to_cpu(resp.status);
+		if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(dr)) {
+			seq_printf(s,
+				   "dma len=%zu chunk=%u fw_status=%d inline=%u\n",
+				   len, chunk, st, le16_to_cpu(resp.inline_len));
+			kfree(src_raw);
+			kfree(dst_raw);
+			all_ok = false;
+			continue;
+		}
+
+		memcpy(&dr, resp.payload, sizeof(dr));
+		got_tx_crc = sfa28_crc32_ieee(dst, len);
+
+		bad_off = -1;
+		for (i = 0; i < len; i++) {
+			if (dst[i] != (u8)(src[i] ^ xor_mask)) {
+				bad_off = (ssize_t)i;
+				break;
+			}
+		}
+		pad_bad = (padded_len > len) ?
+			  sfa28_find_sentinel_mismatch(dst + len,
+						       padded_len - len,
+						       SFA28_DST_POISON_BYTE) :
+			  -1;
+		lead_bad = sfa28_find_sentinel_mismatch(dst_lead,
+							SFA28_CACHE_LINE_BYTES,
+							SFA28_GUARD_LEAD_BYTE);
+		trail_bad = sfa28_find_sentinel_mismatch(dst_trail,
+							 SFA28_CACHE_LINE_BYTES,
+							 SFA28_GUARD_TRAIL_BYTE);
+
+		if (le32_to_cpu(dr.bytes) != len ||
+		    le32_to_cpu(dr.bus_err_count) != 0 ||
+		    le16_to_cpu(dr.dl_lli_delta) != exp_lli ||
+		    le16_to_cpu(dr.ul_lli_delta) != exp_lli ||
+		    le32_to_cpu(dr.rx_crc32) != exp_rx_crc ||
+		    le32_to_cpu(dr.tx_crc32) != got_tx_crc ||
+		    bad_off >= 0 || pad_bad >= 0 ||
+		    lead_bad >= 0 || trail_bad >= 0) {
+			seq_printf(s,
+				   "dma len=%zu chunk=%u FAIL dl_lli=%u/%u ul_lli=%u/%u bus_err=%u bad=%zd pad=%zd lead=%zd trail=%zd\n",
+				   len, chunk, le16_to_cpu(dr.dl_lli_delta),
+				   exp_lli, le16_to_cpu(dr.ul_lli_delta),
+				   exp_lli, le32_to_cpu(dr.bus_err_count),
+				   bad_off, pad_bad, lead_bad, trail_bad);
+			all_ok = false;
+		} else {
+			seq_printf(s,
+				   "dma len=%zu chunk=%u dl_lli=%u ul_lli=%u bus_err=%u dl_ticks=%u ul_ticks=%u rx_crc=0x%08x tx_crc=0x%08x ok=1\n",
+				   len, chunk, le16_to_cpu(dr.dl_lli_delta),
+				   le16_to_cpu(dr.ul_lli_delta),
+				   le32_to_cpu(dr.bus_err_count),
+				   le32_to_cpu(dr.dl_ticks),
+				   le32_to_cpu(dr.ul_ticks),
+				   le32_to_cpu(dr.rx_crc32),
+				   le32_to_cpu(dr.tx_crc32));
+		}
+
+		kfree(src_raw);
+		kfree(dst_raw);
+	}
+
+	seq_puts(s, all_ok ? "PASS\n" : "FAIL\n");
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_dma_test);
 
 static ssize_t sfa28_dbg_fault_write(struct file *file,
 				     const char __user *ubuf,
@@ -254,6 +657,10 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_defmt_fops);
 	debugfs_create_file("ping", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_ping_fops);
+	debugfs_create_file("cache_test", 0444, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_cache_test_fops);
+	debugfs_create_file("dma_test", 0444, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_dma_test_fops);
 	debugfs_create_file("fault_test", 0200, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_fault_fops);
 	debugfs_create_file("crash_dump", 0444, sdev->dbg_dir, sdev,

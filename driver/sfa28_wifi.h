@@ -10,7 +10,9 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
+#include <linux/dma-mapping.h>
 #include <linux/kref.h>
+#include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
@@ -144,6 +146,9 @@ struct sfa28_dev {
 	struct sfa28_crash_dump last_crash;
 	bool has_crash_dump;
 
+	/* Quarantined host DMA mappings retained until DSP/WLAN reset quiesces HW */
+	struct list_head dma_quarantine;
+
 	/* debugfs */
 	struct dentry *dbg_dir;
 };
@@ -159,6 +164,15 @@ int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms);
 int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 		   const void *req_payload, u16 req_len,
 		   struct sfa28_resp_desc *resp_out, unsigned int timeout_ms);
+int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
+		       u32 dma_addr, u32 dma_len,
+		       const void *req_payload, u16 req_len,
+		       struct sfa28_resp_desc *resp_out,
+		       unsigned int timeout_ms, bool *ownership_returned);
+void sfa28_dma_quarantine(struct sfa28_dev *sdev, void *buf,
+			  dma_addr_t dma, size_t size,
+			  enum dma_data_direction dir);
+void sfa28_dma_release_quarantine(struct sfa28_dev *sdev);
 struct sfa28_log_stream *sfa28_log_stream_get(struct sfa28_dev *sdev);
 void sfa28_log_stream_put(struct sfa28_log_stream *stream);
 ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,

@@ -388,6 +388,7 @@ err_ipc_fini:
 	sfa28_ipc_fini(sdev);
 err_hw_disable:
 	sfa28_hw_disable(sdev);
+	sfa28_dma_release_quarantine(sdev);
 	return ret;
 }
 
@@ -408,6 +409,8 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	sfa28_dsp_stop(sdev);
 	sfa28_ipc_fini(sdev);
 	sfa28_hw_disable(sdev);
+	/* Both M6251 (POR_RESETN=0) and Host DMA (wlan_reset) are now quiesced. */
+	sfa28_dma_release_quarantine(sdev);
 
 	dev_info(sdev->dev, "removed %s\n", sdev->cfg->name);
 }

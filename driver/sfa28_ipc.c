@@ -312,6 +312,7 @@ int sfa28_ipc_init(struct sfa28_dev *sdev)
 	sdev->log_stream->closed = false;
 
 	INIT_WORK(&sdev->crash_work, sfa28_crash_work_fn);
+	INIT_LIST_HEAD(&sdev->dma_quarantine);
 	WRITE_ONCE(sdev->closing, false);
 	WRITE_ONCE(sdev->crashed, false);
 	smp_store_release(&sdev->has_crash_dump, false);
@@ -501,16 +502,82 @@ int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms)
 	return 0;
 }
 
-int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
-		   const void *req_payload, u16 req_len,
-		   struct sfa28_resp_desc *resp_out, unsigned int timeout_ms)
+struct sfa28_dma_quarantine_entry {
+	struct list_head list;
+	void *buf;
+	dma_addr_t dma;
+	size_t size;
+	enum dma_data_direction dir;
+};
+
+void sfa28_dma_quarantine(struct sfa28_dev *sdev, void *buf,
+			  dma_addr_t dma, size_t size,
+			  enum dma_data_direction dir)
+{
+	struct sfa28_dma_quarantine_entry *entry;
+	unsigned long flags;
+
+	entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry) {
+		/*
+		 * Better to leak the mapping than unmap/free memory while M6251
+		 * or Host DMA may still have an in-flight write targeting it.
+		 */
+		dev_err(sdev->dev,
+			"quarantine alloc failed; retaining DMA mapping %pad (%zu B)\n",
+			&dma, size);
+		return;
+	}
+
+	entry->buf = buf;
+	entry->dma = dma;
+	entry->size = size;
+	entry->dir = dir;
+
+	spin_lock_irqsave(&sdev->rpc_lock, flags);
+	list_add_tail(&entry->list, &sdev->dma_quarantine);
+	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+
+	dev_warn(sdev->dev,
+		 "quarantined DMA buffer %pad (%zu B) until DSP/WLAN reset\n",
+		 &dma, size);
+}
+
+void sfa28_dma_release_quarantine(struct sfa28_dev *sdev)
+{
+	struct sfa28_dma_quarantine_entry *entry, *tmp;
+	LIST_HEAD(pending);
+	unsigned long flags;
+
+	spin_lock_irqsave(&sdev->rpc_lock, flags);
+	list_splice_init(&sdev->dma_quarantine, &pending);
+	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+
+	list_for_each_entry_safe(entry, tmp, &pending, list) {
+		list_del(&entry->list);
+		dma_unmap_single(sdev->dev, entry->dma, entry->size, entry->dir);
+		kfree(entry->buf);
+		kfree(entry);
+	}
+}
+
+int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
+		       u32 dma_addr, u32 dma_len,
+		       const void *req_payload, u16 req_len,
+		       struct sfa28_resp_desc *resp_out,
+		       unsigned int timeout_ms, bool *ownership_returned)
 {
 	struct sfa28_rpc_waiter *waiter = NULL;
 	struct sfa28_cmd_desc cmd;
+	bool has_dma = !!(cmd_flags &
+			  (SFA28_CMD_FLAG_HAS_DMA_IN | SFA28_CMD_FLAG_HAS_DMA_OUT));
 	unsigned long flags;
 	u32 seq, head, tail, slot, off;
 	long rem;
 	int i, ret;
+
+	if (ownership_returned)
+		*ownership_returned = true;
 
 	if (req_len > SFA28_CMD_INLINE_MAX)
 		return -EMSGSIZE;
@@ -544,6 +611,9 @@ int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.seq = cpu_to_le32(seq);
 	cmd.opcode = cpu_to_le16(opcode);
+	cmd.flags = cpu_to_le16(cmd_flags);
+	cmd.dma_addr = cpu_to_le32(dma_addr);
+	cmd.dma_len = cpu_to_le32(dma_len);
 	cmd.inline_len = cpu_to_le16(req_len);
 	if (req_payload && req_len > 0)
 		memcpy(cmd.payload, req_payload, req_len);
@@ -566,8 +636,17 @@ int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 	writel(SFA28_A2E_BIT_CMD, sdev->wlan_base + SFA28_IPC_APP2EMB_TRIGGER);
 	spin_unlock_irqrestore(&sdev->cmd_lock, flags);
 
-	rem = wait_for_completion_interruptible_timeout(
-		&waiter->done, msecs_to_jiffies(timeout_ms));
+	/*
+	 * Once a DMA-bearing command is published in the CMD ring, wait
+	 * uninterruptibly (bounded by timeout_ms) so signals cannot cause the
+	 * caller to unmap/free buffers while M6251 or Host DMA owns them.
+	 */
+	if (has_dma)
+		rem = (long)wait_for_completion_timeout(
+			&waiter->done, msecs_to_jiffies(timeout_ms));
+	else
+		rem = wait_for_completion_interruptible_timeout(
+			&waiter->done, msecs_to_jiffies(timeout_ms));
 
 	spin_lock_irqsave(&sdev->rpc_lock, flags);
 	if (waiter->state == SFA28_WAITER_DONE) {
@@ -582,6 +661,12 @@ int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 		ret = -EIO;
 	}
 	waiter->state = SFA28_WAITER_FREE;
+	if (has_dma && ret != 0) {
+		/* Firmware did not acknowledge return of the DMA buffer. */
+		WRITE_ONCE(sdev->crashed, true);
+		if (ownership_returned)
+			*ownership_returned = false;
+	}
 	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
 	return ret;
 
@@ -590,6 +675,14 @@ out_release_waiter:
 	waiter->state = SFA28_WAITER_FREE;
 	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
 	return ret;
+}
+
+int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
+		   const void *req_payload, u16 req_len,
+		   struct sfa28_resp_desc *resp_out, unsigned int timeout_ms)
+{
+	return sfa28_rpc_call_dma(sdev, opcode, 0, 0, 0, req_payload, req_len,
+				  resp_out, timeout_ms, NULL);
 }
 
 u32 sfa28_log_avail(struct sfa28_dev *sdev)
