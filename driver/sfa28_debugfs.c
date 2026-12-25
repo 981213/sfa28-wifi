@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * debugfs interface for SF19A28 WiFi firmware diagnostics (Slices 1-2):
+ * debugfs interface for SF19A28 WiFi firmware diagnostics:
  *   /sys/kernel/debug/sfa28_wifi/{lb,hb}/
- *     - defmt      : streaming raw rzcobs defmt byte stream (read + poll)
- *     - ping       : read triggers CMD_PING and prints PONG summary
+ *     - defmt        : streaming raw rzcobs defmt byte stream (read + poll)
+ *     - ping         : read triggers CMD_PING and prints PONG summary
  *     - cache_test : read runs bidirectional 64B D-Cache streaming DDR tests
  *     - dma_test   : read runs Host DMA DDR<->SHRAM loopback & LLI chain tests
+ *     - rx_stats   : read prints host/IRAM/firmware RX & MAC MIB counters
  *     - fault_test : write "exc"|"0" or "panic"|"1" triggers CMD_FAULT_TEST
  *     - crash_dump : read prints captured CrashDump registers & panic string
  *     - status     : read prints IRAM header & ring counters
@@ -506,6 +507,54 @@ static int sfa28_dbg_dma_test_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_dma_test);
 
+static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
+{
+	struct sfa28_dev *sdev = s->private;
+	struct sfa28_resp_desc resp;
+	struct sfa28_get_rx_stats_resp st;
+	struct sfa28_iram_header hdr;
+	u32 cur;
+	int ret;
+
+	memcpy_fromio(&hdr, sdev->iram_base, sizeof(hdr));
+	rmb();
+
+	seq_printf(s, "band=%s phy_ready=%d rx_running=%d freq=%u/%u bw=%u rf_feat=0x%x\n",
+		   sdev->cfg->name, sdev->phy_ready, READ_ONCE(sdev->rx.running),
+		   sdev->cur_prim20, sdev->cur_center1, sdev->cur_bw,
+		   sdev->rf_features);
+	seq_printf(s, "iram_rx prod=%u cons=%u reap=%u headroom=%u buf_size=%u active=%u\n",
+		   le32_to_cpu(hdr.rx_prod), le32_to_cpu(hdr.rx_cons),
+		   le32_to_cpu(hdr.rx_reap), le32_to_cpu(hdr.rx_headroom),
+		   le32_to_cpu(hdr.rx_buf_size), le32_to_cpu(hdr.rx_active));
+	seq_printf(s, "host_rx pkts=%llu bytes=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
+		   sdev->rx.host_rx_packets, sdev->rx.host_rx_bytes,
+		   sdev->rx.host_rx_drops_alloc, sdev->rx.host_rx_drops_trunc,
+		   sdev->rx.host_rx_bad_id);
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_RX_STATS, NULL, 0, &resp,
+			     SFA28_RPC_TIMEOUT_MS);
+	if (ret || (s16)le16_to_cpu(resp.status) != 0 ||
+	    le16_to_cpu(resp.inline_len) < sizeof(st)) {
+		seq_printf(s, "fw_stats_err=%d\n", ret);
+		return 0;
+	}
+
+	memcpy(&st, resp.payload, sizeof(st));
+	cur = le32_to_cpu(st.cur_freq_bw_state);
+	seq_printf(s, "fw_rx ok=%u no_buf=%u oversize=%u done_full=%u hw_err=%u dma_err=%u\n",
+		   le32_to_cpu(st.rx_frames_ok), le32_to_cpu(st.rx_drops_no_buf),
+		   le32_to_cpu(st.rx_drops_oversize), le32_to_cpu(st.rx_drops_done_full),
+		   le32_to_cpu(st.rx_hw_errors), le32_to_cpu(st.rx_dma_errors));
+	seq_printf(s, "mib fcs_err=%u phy_err=%u fifo_ovf=%u mpif_ovf=%u cca_to=%u fw_freq=%u fw_bw=%u mac_state=%u\n",
+		   le32_to_cpu(st.mib_fcs_err), le32_to_cpu(st.mib_phy_err),
+		   le32_to_cpu(st.mib_fifo_ovf), le32_to_cpu(st.mib_mpif_ovf),
+		   le32_to_cpu(st.cca_timeouts),
+		   cur & 0xFFFFU, (cur >> 16) & 0xFFU, (cur >> 24) & 0xFFU);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_rx_stats);
+
 static ssize_t sfa28_dbg_fault_write(struct file *file,
 				     const char __user *ubuf,
 				     size_t count, loff_t *ppos)
@@ -661,6 +710,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_cache_test_fops);
 	debugfs_create_file("dma_test", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_dma_test_fops);
+	debugfs_create_file("rx_stats", 0444, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_rx_stats_fops);
 	debugfs_create_file("fault_test", 0200, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_fault_fops);
 	debugfs_create_file("crash_dump", 0444, sdev->dbg_dir, sdev,

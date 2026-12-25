@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Siflower SF19A28 open-source WiFi platform driver (Slice 1).
+ * Siflower SF19A28 open-source WiFi platform driver.
  *
  * Manages M_SFDSP_0 (LB 2.4 GHz) and M_SFDSP_1 (HB 5 GHz) clocks, resets,
  * ELF32 firmware loading, IRAM IPC rings, streaming defmt logs, and crash
@@ -9,10 +9,12 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/etherdevice.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_net.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
@@ -26,16 +28,24 @@ static const struct sfa28_band_cfg sfa28_lb_cfg = {
 	.band = SFA28_BAND_LB,
 	.name = "lb",
 	.fw_name = "sfa28_lb_fw.elf",
+	.agc_fw_name = "agcram_24g.bin",
 	.bus_clk_name = "bus2_clk",
 	.iram_phys = SFA28_IRAM_LB_PHYS,
+	.ldpc_max_bytes = 980U,
+	.rx_page_order = 0,
+	.default_freq = 2437U,
 };
 
 static const struct sfa28_band_cfg sfa28_hb_cfg = {
 	.band = SFA28_BAND_HB,
 	.name = "hb",
 	.fw_name = "sfa28_hb_fw.elf",
+	.agc_fw_name = "agcram.bin",
 	.bus_clk_name = "bus3_clk",
 	.iram_phys = SFA28_IRAM_HB_PHYS,
+	.ldpc_max_bytes = 1500U,
+	.rx_page_order = 1,
+	.default_freq = 5180U,
 };
 
 /*
@@ -250,7 +260,19 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	sdev->pdev = pdev;
 	sdev->dev = &pdev->dev;
 	sdev->cfg = cfg;
+	mutex_init(&sdev->mac_lock);
 	platform_set_drvdata(pdev, sdev);
+
+	if (of_get_mac_address(sdev->dev->of_node, sdev->mac_addr)) {
+		sdev->mac_addr[0] = 0x02;
+		sdev->mac_addr[1] = 0x53;
+		sdev->mac_addr[2] = 0x46;
+		sdev->mac_addr[3] = 0x28;
+		sdev->mac_addr[4] = 0x00;
+		sdev->mac_addr[5] = (u8)(cfg->band + 1);
+	} else if (cfg->band == SFA28_BAND_HB) {
+		eth_addr_inc(sdev->mac_addr);
+	}
 
 	/* Acquire Catena RF PHY (defers probe until sfa28_rf.ko has booted RF). */
 	sdev->rf_phy = devm_phy_get(sdev->dev, "rf");
@@ -379,15 +401,36 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_dsp_stop;
 
+	ret = sfa28_phy_load_microcode(sdev);
+	if (ret)
+		goto err_dsp_stop;
+
+	ret = sfa28_phy_init(sdev);
+	if (ret)
+		goto err_dsp_stop;
+
+	ret = sfa28_rx_init(sdev);
+	if (ret)
+		goto err_phy_fini;
+
+	ret = sfa28_mac80211_register(sdev);
+	if (ret)
+		goto err_rx_fini;
+
 	sfa28_debugfs_init(sdev);
 	return 0;
 
+err_rx_fini:
+	sfa28_rx_fini_pre_reset(sdev);
+err_phy_fini:
+	sfa28_phy_fini(sdev);
 err_dsp_stop:
 	sfa28_dsp_stop(sdev);
 err_ipc_fini:
 	sfa28_ipc_fini(sdev);
 err_hw_disable:
 	sfa28_hw_disable(sdev);
+	sfa28_rx_fini_post_reset(sdev);
 	sfa28_dma_release_quarantine(sdev);
 	return ret;
 }
@@ -395,6 +438,10 @@ err_hw_disable:
 static void sfa28_wifi_remove(struct platform_device *pdev)
 {
 	struct sfa28_dev *sdev = platform_get_drvdata(pdev);
+
+	sfa28_mac80211_unregister(sdev);
+	sfa28_rx_fini_pre_reset(sdev);
+	sfa28_phy_fini(sdev);
 
 	/*
 	 * Signal shutdown and detach the refcounted log_stream BEFORE removing
@@ -410,6 +457,7 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	sfa28_ipc_fini(sdev);
 	sfa28_hw_disable(sdev);
 	/* Both M6251 (POR_RESETN=0) and Host DMA (wlan_reset) are now quiesced. */
+	sfa28_rx_fini_post_reset(sdev);
 	sfa28_dma_release_quarantine(sdev);
 
 	dev_info(sdev->dev, "removed %s\n", sdev->cfg->name);

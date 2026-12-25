@@ -286,7 +286,42 @@ static irqreturn_t sfa28_ipc_irq_handler(int irq, void *dev_id)
 	if (status & SFA28_E2A_BIT_CRASH)
 		schedule_work(&sdev->crash_work);
 
+	if (status & SFA28_E2A_BIT_RX) {
+		/* Mask RX doorbell until NAPI finishes draining the ring. */
+		writel(SFA28_E2A_BIT_RX,
+		       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+		sfa28_rx_irq_notify(sdev);
+	}
+
 	return IRQ_HANDLED;
+}
+
+void sfa28_ipc_rx_irq_enable(struct sfa28_dev *sdev)
+{
+	if (!sdev->hw_enabled)
+		return;
+	writel(SFA28_E2A_BIT_RX,
+	       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_SET);
+	wmb();
+}
+
+void sfa28_ipc_rx_irq_disable(struct sfa28_dev *sdev)
+{
+	if (!sdev->hw_enabled)
+		return;
+	writel(SFA28_E2A_BIT_RX,
+	       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+	writel(SFA28_E2A_BIT_RX, sdev->wlan_base + SFA28_IPC_EMB2APP_ACK);
+	wmb();
+}
+
+void sfa28_ipc_trigger_rx_refill(struct sfa28_dev *sdev)
+{
+	if (!sdev->hw_enabled)
+		return;
+	wmb();
+	writel(SFA28_A2E_BIT_RX_REFILL,
+	       sdev->wlan_base + SFA28_IPC_APP2EMB_TRIGGER);
 }
 
 int sfa28_ipc_init(struct sfa28_dev *sdev)
@@ -357,8 +392,8 @@ int sfa28_ipc_init(struct sfa28_dev *sdev)
 		goto err_free_crash;
 	}
 
-	/* Clear and initialize IRAM control region before releasing M6251. */
-	memset_io(sdev->iram_base, 0, sizeof(struct sfa28_iram_ctrl_region));
+	/* Clear and initialize unified IRAM layout before releasing M6251. */
+	memset_io(sdev->iram_base, 0, sizeof(struct sfa28_iram_layout));
 	iram_wr32(sdev, offsetof(struct sfa28_iram_header, magic),
 		  SFA28_ABI_MAGIC);
 	iram_wr32(sdev, offsetof(struct sfa28_iram_header, abi_version),
@@ -388,7 +423,9 @@ int sfa28_ipc_init(struct sfa28_dev *sdev)
 	}
 	sdev->irq_requested = true;
 
-	writel(SFA28_E2A_MASK_ALL, sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_SET);
+	/* Keep SFA28_E2A_BIT_RX masked until mac80211 start() enables NAPI. */
+	writel(SFA28_E2A_MASK_ALL & ~SFA28_E2A_BIT_RX,
+	       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_SET);
 	wmb();
 	return 0;
 
@@ -637,16 +674,13 @@ int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 	spin_unlock_irqrestore(&sdev->cmd_lock, flags);
 
 	/*
-	 * Once a DMA-bearing command is published in the CMD ring, wait
-	 * uninterruptibly (bounded by timeout_ms) so signals cannot cause the
-	 * caller to unmap/free buffers while M6251 or Host DMA owns them.
+	 * Once a command is published in the CMD ring, wait uninterruptibly
+	 * (bounded by timeout_ms) so signals cannot abort ownership-changing
+	 * RPCs (DMA buffers, RX ring enable/disable, channel/RF state) while
+	 * M6251 or Host DMA is still executing them.
 	 */
-	if (has_dma)
-		rem = (long)wait_for_completion_timeout(
-			&waiter->done, msecs_to_jiffies(timeout_ms));
-	else
-		rem = wait_for_completion_interruptible_timeout(
-			&waiter->done, msecs_to_jiffies(timeout_ms));
+	rem = (long)wait_for_completion_timeout(&waiter->done,
+						msecs_to_jiffies(timeout_ms));
 
 	spin_lock_irqsave(&sdev->rpc_lock, flags);
 	if (waiter->state == SFA28_WAITER_DONE) {

@@ -11,18 +11,25 @@
 #include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
+#include <linux/if_ether.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/netdevice.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/skbuff.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include "sfa28_abi.h"
+
+struct ieee80211_hw;
+struct page;
+struct page_pool;
 
 /* IPC hardware register offsets relative to WLAN base (`+0x0C0000`). */
 #define SFA28_IPC_OFFSET		0x0C0000U
@@ -50,12 +57,19 @@
 #define SFA28_BOOT_TIMEOUT_MS		2000U
 #define SFA28_RPC_TIMEOUT_MS		2000U
 
+#define SFA28_NUM_RATES_2GHZ		12U
+#define SFA28_NUM_RATES_5GHZ		8U
+
 struct sfa28_band_cfg {
 	u32 band;
 	const char *name;
 	const char *fw_name;
+	const char *agc_fw_name;
 	const char *bus_clk_name;
 	phys_addr_t iram_phys;
+	size_t ldpc_max_bytes;
+	u8 rx_page_order;
+	u16 default_freq;
 };
 
 enum sfa28_waiter_state {
@@ -70,6 +84,32 @@ struct sfa28_rpc_waiter {
 	int err;
 	struct completion done;
 	struct sfa28_resp_desc resp;
+};
+
+struct sfa28_rx_slot {
+	struct page *page;
+	dma_addr_t dma;
+};
+
+struct sfa28_rx_ring {
+	struct net_device *napi_dev;
+	struct napi_struct napi;
+	struct page_pool *pool;
+	struct delayed_work refill_work;
+	struct sfa28_rx_slot slots[SFA28_RX_RING_SIZE];
+	u32 alloc_size;
+	u32 payload_cap;
+	u32 reap_idx;
+	u32 refill_idx;
+	bool running;
+	bool deferred_cleanup;
+
+	/* Host-side RX telemetry counters */
+	u64 host_rx_packets;
+	u64 host_rx_bytes;
+	u32 host_rx_drops_alloc;
+	u32 host_rx_drops_trunc;
+	u32 host_rx_bad_id;
 };
 
 /*
@@ -149,6 +189,21 @@ struct sfa28_dev {
 	/* Quarantined host DMA mappings retained until DSP/WLAN reset quiesces HW */
 	struct list_head dma_quarantine;
 
+	/* PHY/MAC & mac80211 monitor state (Slice 3) */
+	struct mutex mac_lock;
+	struct ieee80211_hw *hw;
+	bool hw_registered;
+	bool rf_registered;
+	bool phy_ready;
+	u32 rf_features;
+	u8 mac_addr[ETH_ALEN];
+	u16 cur_prim20;
+	u16 cur_center1;
+	u8 cur_bw;
+	u32 cur_filter_flags;
+	struct sfa28_phy_mac_init_resp hw_info;
+	struct sfa28_rx_ring rx;
+
 	/* debugfs */
 	struct dentry *dbg_dir;
 };
@@ -161,6 +216,9 @@ int sfa28_ipc_init(struct sfa28_dev *sdev);
 void sfa28_ipc_detach_log_stream(struct sfa28_dev *sdev);
 void sfa28_ipc_fini(struct sfa28_dev *sdev);
 int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms);
+void sfa28_ipc_rx_irq_enable(struct sfa28_dev *sdev);
+void sfa28_ipc_rx_irq_disable(struct sfa28_dev *sdev);
+void sfa28_ipc_trigger_rx_refill(struct sfa28_dev *sdev);
 int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 		   const void *req_payload, u16 req_len,
 		   struct sfa28_resp_desc *resp_out, unsigned int timeout_ms);
@@ -180,6 +238,27 @@ ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,
 __poll_t sfa28_log_poll(struct sfa28_log_stream *stream, struct file *file,
 			struct poll_table_struct *wait);
 u32 sfa28_log_avail(struct sfa28_dev *sdev);
+
+/* sfa28_phy.c */
+int sfa28_phy_load_microcode(struct sfa28_dev *sdev);
+int sfa28_phy_init(struct sfa28_dev *sdev);
+void sfa28_phy_fini(struct sfa28_dev *sdev);
+int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
+			    u32 filter_flags);
+int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
+			  u16 center2, u8 bw);
+
+/* sfa28_rx.c */
+int sfa28_rx_init(struct sfa28_dev *sdev);
+void sfa28_rx_fini_pre_reset(struct sfa28_dev *sdev);
+void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev);
+int sfa28_rx_start(struct sfa28_dev *sdev);
+void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
+void sfa28_rx_irq_notify(struct sfa28_dev *sdev);
+
+/* sfa28_mac80211.c */
+int sfa28_mac80211_register(struct sfa28_dev *sdev);
+void sfa28_mac80211_unregister(struct sfa28_dev *sdev);
 
 /* sfa28_debugfs.c */
 void sfa28_debugfs_global_init(void);

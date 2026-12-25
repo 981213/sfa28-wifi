@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * PHY microcode loading, Modem/MAC control RPCs, and Catena RF event
+ * coordination for Siflower SF19A28.
+ */
+
+#include <linux/dma-mapping.h>
+#include <linux/etherdevice.h>
+#include <linux/firmware.h>
+#include <linux/slab.h>
+
+#include "sfa28_wifi.h"
+#include "sf_wifi_rf.h"
+
+static int sfa28_load_one_phy_ram(struct sfa28_dev *sdev, const char *fw_name,
+				  u32 target, size_t max_len)
+{
+	const struct firmware *fw;
+	struct sfa28_load_phy_ram_req req;
+	struct sfa28_load_phy_ram_resp lr;
+	struct sfa28_resp_desc resp;
+	bool ownership_returned = false;
+	void *buf;
+	size_t len;
+	dma_addr_t dma;
+	s16 st;
+	int ret;
+
+	ret = request_firmware(&fw, fw_name, sdev->dev);
+	if (ret) {
+		dev_err(sdev->dev, "failed to load %s: %d\n", fw_name, ret);
+		return ret;
+	}
+
+	if (fw->size < max_len) {
+		dev_err(sdev->dev, "%s truncated (%zu B < required %zu B)\n",
+			fw_name, fw->size, max_len);
+		release_firmware(fw);
+		return -EINVAL;
+	}
+
+	len = max_len;
+	buf = kmemdup(fw->data, len, GFP_KERNEL);
+	release_firmware(fw);
+	if (!buf)
+		return -ENOMEM;
+
+	dma = dma_map_single(sdev->dev, buf, len, DMA_TO_DEVICE);
+	if (dma_mapping_error(sdev->dev, dma)) {
+		kfree(buf);
+		return -ENOMEM;
+	}
+
+	req.target = cpu_to_le32(target);
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_LOAD_PHY_RAM,
+				 SFA28_CMD_FLAG_HAS_DMA_IN,
+				 (u32)dma, (u32)len,
+				 &req, sizeof(req), &resp,
+				 SFA28_RPC_TIMEOUT_MS, &ownership_returned);
+
+	/*
+	 * Quarantine the source DMA buffer if firmware failed to confirm return
+	 * or reported a latched Host DMA fault (-EIO), matching dma_test policy.
+	 */
+	if (!ownership_returned ||
+	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
+		sfa28_dma_quarantine(sdev, buf, dma, len, DMA_TO_DEVICE);
+		if (ret == 0)
+			WRITE_ONCE(sdev->crashed, true);
+	} else {
+		dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
+		kfree(buf);
+	}
+
+	if (ret) {
+		dev_err(sdev->dev, "CMD_LOAD_PHY_RAM(%s) rpc error %d\n",
+			fw_name, ret);
+		return ret;
+	}
+
+	st = (s16)le16_to_cpu(resp.status);
+	if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(lr)) {
+		dev_err(sdev->dev, "CMD_LOAD_PHY_RAM(%s) failed: status=%d\n",
+			fw_name, st);
+		return -EIO;
+	}
+
+	memcpy(&lr, resp.payload, sizeof(lr));
+	dev_info(sdev->dev, "loaded %s (%u B via host-dma, ticks=%u)\n",
+		 fw_name, le32_to_cpu(lr.bytes_written),
+		 le32_to_cpu(lr.elapsed_ticks));
+	return 0;
+}
+
+int sfa28_phy_load_microcode(struct sfa28_dev *sdev)
+{
+	int ret;
+
+	ret = sfa28_load_one_phy_ram(sdev, "ldpcram.bin", SFA28_PHY_RAM_LDPC,
+				     sdev->cfg->ldpc_max_bytes);
+	if (ret)
+		return ret;
+
+	return sfa28_load_one_phy_ram(sdev, sdev->cfg->agc_fw_name,
+				      SFA28_PHY_RAM_AGC, 2048U);
+}
+
+static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
+{
+	struct sfa28_dev *sdev = data;
+	struct sfa28_rf_event_req req;
+	struct sfa28_resp_desc resp;
+	int ret;
+
+	if (READ_ONCE(sdev->closing) || !READ_ONCE(sdev->dsp_running) ||
+	    READ_ONCE(sdev->crashed) || !sdev->phy_ready)
+		return RF_RET_OK;
+
+	memset(&req, 0, sizeof(req));
+	switch (event) {
+	case RF_EVENT_STOP_BUSINESS:
+		req.event = cpu_to_le32(SFA28_RF_EVT_STOP_BUSINESS);
+		break;
+	case RF_EVENT_START_BUSINESS:
+		req.event = cpu_to_le32(SFA28_RF_EVT_START_BUSINESS);
+		break;
+	case RF_EVENT_TRX_RECALI:
+		req.event = cpu_to_le32(SFA28_RF_EVT_TRX_RECALI);
+		break;
+	default:
+		return RF_RET_OK;
+	}
+
+	memset(&resp, 0, sizeof(resp));
+	mutex_lock(&sdev->mac_lock);
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_RF_EVENT, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	mutex_unlock(&sdev->mac_lock);
+
+	if (ret) {
+		dev_warn(sdev->dev, "RF event %u rpc transport failed: %d\n",
+			 event, ret);
+		return RF_RET_FAILED;
+	}
+	if ((s16)le16_to_cpu(resp.status) != 0) {
+		dev_warn(sdev->dev, "RF event %u failed: status=%d\n",
+			 event, (s16)le16_to_cpu(resp.status));
+		return RF_RET_FAILED;
+	}
+	return RF_RET_OK;
+}
+
+int sfa28_phy_init(struct sfa28_dev *sdev)
+{
+	struct sfa28_phy_mac_init_req req;
+	struct sfa28_resp_desc resp;
+	int rf_feat_raw;
+	u32 rf_feat = 0;
+	s16 st;
+	int ret;
+
+	sdev->cur_prim20 = sdev->cfg->default_freq;
+	sdev->cur_center1 = sdev->cfg->default_freq;
+	sdev->cur_bw = SFA28_BW_20;
+	sdev->cur_filter_flags = SFA28_RX_FILTER_MONITOR |
+				 SFA28_RX_FILTER_ACCEPT_CONTROL |
+				 SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
+
+	rf_feat_raw = sf_wifi_rf_get_features(sdev->rf_phy);
+	if (rf_feat_raw & RF_FEATURE_SUPPORT_EXTERNAL_PA_LB)
+		rf_feat |= SFA28_RF_FEAT_EXPA_LB;
+	if (rf_feat_raw & RF_FEATURE_SUPPORT_EXTERNAL_PA_HB)
+		rf_feat |= SFA28_RF_FEAT_EXPA_HB;
+	if (rf_feat_raw & RF_FEATURE_DUAL_ANTENNA_CALIBRATE)
+		rf_feat |= SFA28_RF_FEAT_DUAL_CAL;
+	sdev->rf_features = rf_feat;
+
+	memset(&req, 0, sizeof(req));
+	req.rf_features = cpu_to_le32(rf_feat);
+	req.init_prim20_freq = cpu_to_le16(sdev->cur_prim20);
+	req.init_center1_freq = cpu_to_le16(sdev->cur_center1);
+	req.init_bw = sdev->cur_bw;
+	memcpy(req.mac_addr, sdev->mac_addr, ETH_ALEN);
+	req.rx_filter_flags = cpu_to_le32(sdev->cur_filter_flags);
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_PHY_MAC_INIT, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret) {
+		dev_err(sdev->dev, "CMD_PHY_MAC_INIT rpc failed: %d\n", ret);
+		return ret;
+	}
+
+	st = (s16)le16_to_cpu(resp.status);
+	if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(sdev->hw_info)) {
+		dev_err(sdev->dev, "CMD_PHY_MAC_INIT failed: status=%d\n", st);
+		return -EIO;
+	}
+	memcpy(&sdev->hw_info, resp.payload, sizeof(sdev->hw_info));
+	sdev->phy_ready = true;
+
+	dev_info(sdev->dev,
+		 "PHY/MAC ready (%s): mac_v1=0x%08x hdmcfg=0x%08x hdmver=0x%08x riu=0x%08x rf_feat=0x%x mac=%pM\n",
+		 sdev->cfg->name,
+		 le32_to_cpu(sdev->hw_info.mac_ver1),
+		 le32_to_cpu(sdev->hw_info.mdm_hdmconfig),
+		 le32_to_cpu(sdev->hw_info.mdm_hdmversion),
+		 le32_to_cpu(sdev->hw_info.riu_version),
+		 rf_feat, sdev->mac_addr);
+
+	ret = sf_wifi_rf_register(sdev->rf_phy, sfa28_rf_event_cb, sdev);
+	if (ret) {
+		dev_err(sdev->dev, "sf_wifi_rf_register failed: %d\n", ret);
+		sdev->phy_ready = false;
+		return ret;
+	}
+	sdev->rf_registered = true;
+	return 0;
+}
+
+void sfa28_phy_fini(struct sfa28_dev *sdev)
+{
+	if (sdev->rf_registered) {
+		sf_wifi_rf_unregister(sdev->rf_phy);
+		sdev->rf_registered = false;
+	}
+	sdev->phy_ready = false;
+}
+
+int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
+			    u32 filter_flags)
+{
+	struct sfa28_set_rx_config_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	req.enable = cpu_to_le32(enable ? 1U : 0U);
+	req.rx_filter_flags = cpu_to_le32(filter_flags);
+	req.max_rx_len = 0;
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_RX_CONFIG, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? -EIO : 0;
+}
+
+int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
+			  u16 center2, u8 bw)
+{
+	struct sfa28_set_channel_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.prim20_freq = cpu_to_le16(prim20);
+	req.center1_freq = cpu_to_le16(center1);
+	req.center2_freq = cpu_to_le16(center2);
+	req.bw = bw;
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_CHANNEL, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return st == -22 ? -EINVAL : -EIO;
+
+	sdev->cur_prim20 = prim20;
+	sdev->cur_center1 = center1;
+	sdev->cur_bw = bw;
+	return 0;
+}

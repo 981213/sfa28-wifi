@@ -29,9 +29,15 @@ sfa28_wifi-y := \
 	sfa28_main.o \
 	sfa28_elf.o \
 	sfa28_ipc.o \
+	sfa28_phy.o \
+	sfa28_rx.o \
+	sfa28_mac80211.o \
 	sfa28_debugfs.o
 
-CFLAGS_sfa28_main.o    := -I$(src) -I$(src)/rf
-CFLAGS_sfa28_elf.o     := -I$(src)
-CFLAGS_sfa28_ipc.o     := -I$(src)
-CFLAGS_sfa28_debugfs.o := -I$(src)
+CFLAGS_sfa28_main.o     := -I$(src)
+CFLAGS_sfa28_elf.o      := -I$(src)
+CFLAGS_sfa28_ipc.o      := -I$(src)
+CFLAGS_sfa28_phy.o      := -I$(src) -I$(src)/rf
+CFLAGS_sfa28_rx.o       := -I$(src)
+CFLAGS_sfa28_mac80211.o := -I$(src)
+CFLAGS_sfa28_debugfs.o  := -I$(src)
