@@ -178,8 +178,6 @@
 
 #define SFA28_CMD_CACHE_TEST 3
 
-#define SFA28_CMD_DMA_LOOPBACK 4
-
 #define SFA28_CMD_LOAD_PHY_RAM 5
 
 #define SFA28_CMD_PHY_MAC_INIT 6
@@ -476,30 +474,6 @@ struct sfa28_cache_test_resp {
 };
 
 /**
- * Inline payload for [`opcode::DMA_LOOPBACK`] requests (`16 B`).
- */
-struct sfa28_dma_loopback_req {
-  uint32_t dst_dma_addr;
-  uint32_t chunk_size;
-  uint32_t xor_mask;
-  uint32_t expected_crc32;
-};
-
-/**
- * Inline payload for [`opcode::DMA_LOOPBACK`] responses (`28 B`).
- */
-struct sfa28_dma_loopback_resp {
-  uint32_t rx_crc32;
-  uint32_t tx_crc32;
-  uint16_t dl_lli_delta;
-  uint16_t ul_lli_delta;
-  uint32_t bus_err_count;
-  uint32_t dl_ticks;
-  uint32_t ul_ticks;
-  uint32_t bytes;
-};
-
-/**
  * Inline payload for [`opcode::LOAD_PHY_RAM`] requests (`4 B`).
  *
  * `CmdDesc::dma_addr` / `CmdDesc::dma_len` point to the host `DMA_TO_DEVICE` microcode buffer
@@ -664,8 +638,6 @@ static_assert(sizeof(struct sfa28_ping_resp) == 32);
 static_assert(sizeof(struct sfa28_fault_test_req) == 4);
 static_assert(sizeof(struct sfa28_cache_test_req) == 8);
 static_assert(sizeof(struct sfa28_cache_test_resp) == 16);
-static_assert(sizeof(struct sfa28_dma_loopback_req) == 16);
-static_assert(sizeof(struct sfa28_dma_loopback_resp) == 28);
 static_assert(sizeof(struct sfa28_load_phy_ram_req) == 4);
 static_assert(sizeof(struct sfa28_load_phy_ram_resp) == 8);
 static_assert(sizeof(struct sfa28_phy_mac_init_req) == 24);

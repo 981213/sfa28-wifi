@@ -62,7 +62,8 @@ static int sfa28_load_one_phy_ram(struct sfa28_dev *sdev, const char *fw_name,
 
 	/*
 	 * Quarantine the source DMA buffer if firmware failed to confirm return
-	 * or reported a latched Host DMA fault (-EIO), matching dma_test policy.
+	 * or reported a latched Host DMA fault (-EIO), since AXI transactions
+	 * are only guaranteed quiesced after WLAN reset.
 	 */
 	if (!ownership_returned ||
 	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
