@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := sfa28_wifi.o
+sfa28_wifi-y := sfa28_main.o
