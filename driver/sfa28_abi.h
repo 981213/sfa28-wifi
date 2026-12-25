@@ -9,14 +9,19 @@
 #include <linux/types.h>
 
 /**
- * Little-endian ASCII `"SA28"` identifying an initialized IRAM control block.
+ * Little-endian ASCII `"SA28"` identifying an initialized IRAM layout.
  */
 #define SFA28_ABI_MAGIC 942817619
 
 /**
  * Shared ABI version (`major << 16 | minor`).
+ *
+ * `0x0002_0000` unifies control and RX data-plane ring state inside [`IramHeader`], adds Slice 3
+ * PHY/MAC bring-up RPCs, uses a compact 8-byte ownership-bit [`RxRingDesc`] ring in IRAM (`1 KiB`
+ * for 128 slots), and places the 32-byte pre-decoded [`RxDoneDesc`] in the first 64-byte cache
+ * line of each RX DDR page ahead of the Host DMA payload (`dma_addr + SFA28_RX_HEADROOM`).
  */
-#define SFA28_ABI_VERSION 65536
+#define SFA28_ABI_VERSION 131072
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -50,13 +55,15 @@
  */
 #define SFA28_IRAM_OFF_HEADER 0
 
-#define SFA28_IRAM_OFF_CMD_RING 128
+#define SFA28_IRAM_OFF_CMD_RING 256
 
-#define SFA28_IRAM_OFF_RESP_RING 640
+#define SFA28_IRAM_OFF_RESP_RING 768
 
-#define SFA28_IRAM_OFF_EVT_RING 1152
+#define SFA28_IRAM_OFF_EVT_RING 1280
 
-#define SFA28_IRAM_OFF_DATA_RINGS 1664
+#define SFA28_IRAM_OFF_RX_RING 1792
+
+#define SFA28_IRAM_OFF_TX_RINGS 2816
 
 /**
  * Ring capacities (must be powers of two).
@@ -66,6 +73,28 @@
 #define SFA28_RESP_RING_SIZE 8
 
 #define SFA28_EVT_RING_SIZE 16
+
+#define SFA28_RX_RING_SIZE 128
+
+/**
+ * Byte offset from each 64-byte-aligned RX page base (`RxRingDesc::dma_addr`) to the 802.11
+ * MPDU payload written by Host DMA `CH1`/LLI5.
+ *
+ * Layout per RX page:
+ * - `[0 .. 64)`          : M6251 writes 32-byte [`RxDoneDesc`] via KSEG0 + `Hit_Writeback_Inv_D`
+ * - `[64 .. 128)`        : extra SKB headroom (Radiotap) never touched by firmware/DMA
+ * - `[128 .. 128 + cap)` : Host DMA `CH1`/LLI5 writes 802.11 MPDU payload
+ */
+#define SFA28_RX_HEADROOM 128
+
+/**
+ * Compact [`RxRingDesc::len_flags`] ownership and status bits.
+ */
+#define SFA28_RX_RING_OWN_FW (1 << 31)
+
+#define SFA28_RX_RING_FLAG_TRUNCATED (1 << 16)
+
+#define SFA28_RX_RING_LEN_MASK 65535
 
 /**
  * Default Coherent DDR diagnostic buffer sizes (per band).
@@ -95,7 +124,9 @@
  */
 #define SFA28_A2E_BIT_CMD (1 << 0)
 
-#define SFA28_A2E_MASK_ALL SFA28_A2E_BIT_CMD
+#define SFA28_A2E_BIT_RX_REFILL (1 << 1)
+
+#define SFA28_A2E_MASK_ALL (SFA28_A2E_BIT_CMD | SFA28_A2E_BIT_RX_REFILL)
 
 /**
  * `EMB2APP` hardware doorbell bitmasks (`IPC +0x100`).
@@ -110,7 +141,9 @@
 
 #define SFA28_E2A_BIT_CRASH (1 << 4)
 
-#define SFA28_E2A_MASK_ALL ((((SFA28_E2A_BIT_READY | SFA28_E2A_BIT_RESP) | SFA28_E2A_BIT_EVT) | SFA28_E2A_BIT_LOG) | SFA28_E2A_BIT_CRASH)
+#define SFA28_E2A_BIT_RX (1 << 5)
+
+#define SFA28_E2A_MASK_ALL (((((SFA28_E2A_BIT_READY | SFA28_E2A_BIT_RESP) | SFA28_E2A_BIT_EVT) | SFA28_E2A_BIT_LOG) | SFA28_E2A_BIT_CRASH) | SFA28_E2A_BIT_RX)
 
 /**
  * Firmware lifecycle states (`IramHeader::fw_state`).
@@ -132,6 +165,8 @@
 
 #define SFA28_FW_FEAT_HOST_DMA (1 << 2)
 
+#define SFA28_FW_FEAT_MONITOR_RX (1 << 3)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -144,6 +179,18 @@
 #define SFA28_CMD_CACHE_TEST 3
 
 #define SFA28_CMD_DMA_LOOPBACK 4
+
+#define SFA28_CMD_LOAD_PHY_RAM 5
+
+#define SFA28_CMD_PHY_MAC_INIT 6
+
+#define SFA28_CMD_SET_CHANNEL 7
+
+#define SFA28_CMD_SET_RX_CONFIG 8
+
+#define SFA28_CMD_RF_EVENT 9
+
+#define SFA28_CMD_GET_RX_STATS 10
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -178,7 +225,93 @@
 #define SFA28_CRASH_REASON_ABI_MISMATCH 3
 
 /**
- * Control block at offset `0x0000` of each band's 32 KiB uncached IRAM window.
+ * Target microcode SRAM for [`SFA28_CMD_LOAD_PHY_RAM`].
+ */
+#define SFA28_PHY_RAM_LDPC 0
+
+#define SFA28_PHY_RAM_AGC 1
+
+/**
+ * Channel bandwidth identifiers shared across RPCs and [`RxDoneDesc::bw`].
+ */
+#define SFA28_BW_20 0
+
+#define SFA28_BW_40 1
+
+#define SFA28_BW_80 2
+
+/**
+ * Catena RF hardware feature flags passed in [`PhyMacInitReq::rf_features`].
+ */
+#define SFA28_RF_FEAT_EXPA_LB (1 << 0)
+
+#define SFA28_RF_FEAT_EXPA_HB (1 << 1)
+
+#define SFA28_RF_FEAT_DUAL_CAL (1 << 2)
+
+/**
+ * RX filter control flags (`PhyMacInitReq::rx_filter_flags` / `SetRxConfigReq::rx_filter_flags`).
+ */
+#define SFA28_RX_FILTER_MONITOR (1 << 0)
+
+#define SFA28_RX_FILTER_ACCEPT_FCS_ERR (1 << 1)
+
+#define SFA28_RX_FILTER_ACCEPT_CONTROL (1 << 2)
+
+#define SFA28_RX_FILTER_ACCEPT_OTHER_BSS (1 << 3)
+
+/**
+ * Catena RF silent-recalibration event IDs (`RfEventReq::event`).
+ */
+#define SFA28_RF_EVT_STOP_BUSINESS 0
+
+#define SFA28_RF_EVT_START_BUSINESS 1
+
+#define SFA28_RF_EVT_TRX_RECALI 2
+
+/**
+ * Pre-decoded PHY modulation format (`RxDoneDesc::format_mod`).
+ */
+#define SFA28_RX_FMT_NON_HT 0
+
+#define SFA28_RX_FMT_NON_HT_DUP 1
+
+#define SFA28_RX_FMT_HT_MF 2
+
+#define SFA28_RX_FMT_HT_GF 3
+
+#define SFA28_RX_FMT_VHT 4
+
+/**
+ * Pre-decoded per-frame status flags (`RxDoneDesc::rx_flags`).
+ */
+#define SFA28_RX_FLAG_SGI (1 << 0)
+
+#define SFA28_RX_FLAG_LDPC (1 << 1)
+
+#define SFA28_RX_FLAG_STBC (1 << 2)
+
+#define SFA28_RX_FLAG_SHORT_PREAMBLE (1 << 3)
+
+#define SFA28_RX_FLAG_FCS_ERR (1 << 4)
+
+#define SFA28_RX_FLAG_PHY_ERR (1 << 5)
+
+#define SFA28_RX_FLAG_DECRYPTED (1 << 6)
+
+#define SFA28_RX_FLAG_AMPDU (1 << 7)
+
+#define SFA28_RX_FLAG_BAND_5G (1 << 8)
+
+#define SFA28_RX_FLAG_TRUNCATED (1 << 9)
+
+/**
+ * Sentinel value for [`RxDoneDesc::key_idx`] when no hardware Key RAM entry matched.
+ */
+#define SFA28_KEY_IDX_NONE 255
+
+/**
+ * Unified IRAM header at offset `0x0000` of each band's 32 KiB uncached IRAM window (`256 B`).
  */
 struct sfa28_iram_header {
   uint32_t magic;
@@ -196,17 +329,31 @@ struct sfa28_iram_header {
   uint32_t evt_head;
   uint32_t evt_tail;
   uint32_t reserved0[2];
+  uint32_t rx_prod;
+  uint32_t rx_cons;
+  uint32_t rx_reap;
+  uint32_t rx_headroom;
+  uint32_t rx_buf_size;
+  uint32_t rx_active;
+  uint32_t rx_frames_ok;
+  uint32_t rx_drops_no_buf;
+  uint32_t rx_drops_oversize;
+  uint32_t rx_drops_done_full;
+  uint32_t rx_hw_errors;
+  uint32_t rx_dma_errors;
+  uint32_t reserved1[4];
   uint32_t log_dma_addr;
   uint32_t log_size;
   uint32_t log_head;
   uint32_t log_tail;
   uint32_t log_dropped;
-  uint32_t reserved1;
+  uint32_t reserved2[3];
   uint32_t crash_dma_addr;
   uint32_t crash_size;
   uint32_t crash_valid;
   uint32_t crash_reason;
-  uint32_t reserved2[6];
+  uint32_t reserved3[4];
+  uint32_t reserved_tx[16];
 };
 
 /**
@@ -247,6 +394,43 @@ struct sfa28_evt_desc {
 };
 
 /**
+ * Compact single-ring RX descriptor in IRAM (`8 B`).
+ *
+ * Ownership protocol:
+ * - Host posts a 64-byte-aligned DDR page (`dma_addr`) and sets `len_flags = OWN_FW | payload_cap`.
+ * - Firmware writes 32-byte [`RxDoneDesc`] to `dma_addr + 0` (KSEG0 + `Hit_Writeback_Inv_D(64 B)`)
+ *   in parallel with Host DMA `CH1`/LLI5 writing payload to `dma_addr + SFA28_RX_HEADROOM`, then
+ *   clears `OWN_FW` by writing `len_flags = frm_len | flags`.
+ */
+struct sfa28_rx_ring_desc {
+  uint32_t dma_addr;
+  uint32_t len_flags;
+};
+
+/**
+ * Firmware -> Host pre-decoded RX completion metadata record (`32 B`), written by M6251 into the
+ * first 64-byte cache line (`dma_addr + 0..32`) of each RX buffer ahead of the DMA payload.
+ */
+struct sfa28_rx_done_desc {
+  uint32_t rx_seq;
+  uint32_t tsf_lo;
+  uint32_t tsf_hi;
+  uint16_t frm_len;
+  uint16_t center_freq;
+  uint16_t rx_flags;
+  uint16_t ampdu_stat;
+  int8_t rssi_ant0;
+  int8_t rssi_ant1;
+  uint8_t format_mod;
+  uint8_t bw;
+  uint8_t rate_or_mcs;
+  uint8_t nss;
+  uint8_t key_idx;
+  uint8_t decr_status;
+  uint32_t reserved;
+};
+
+/**
  * Inline payload for [`opcode::PING`] requests (`16 B`).
  */
 struct sfa28_ping_req {
@@ -275,9 +459,6 @@ struct sfa28_fault_test_req {
 
 /**
  * Inline payload for [`opcode::CACHE_TEST`] requests (`8 B`).
- *
- * The streaming DDR buffer itself is described by `CmdDesc::dma_addr` / `CmdDesc::dma_len`
- * (must be 64-byte aligned in both address and length).
  */
 struct sfa28_cache_test_req {
   uint32_t xor_mask;
@@ -296,10 +477,6 @@ struct sfa28_cache_test_resp {
 
 /**
  * Inline payload for [`opcode::DMA_LOOPBACK`] requests (`16 B`).
- *
- * `CmdDesc::dma_addr` / `CmdDesc::dma_len` point to the host source buffer (`DMA_TO_DEVICE`);
- * `dst_dma_addr` points to the host destination buffer (`DMA_FROM_DEVICE` in normal use, or
- * `DMA_BIDIRECTIONAL` when preserving pre-filled poison/guard bytes across the DMA mapping).
  */
 struct sfa28_dma_loopback_req {
   uint32_t dst_dma_addr;
@@ -323,13 +500,132 @@ struct sfa28_dma_loopback_resp {
 };
 
 /**
- * Full IRAM control region mapped at `0x0000..0x0680` of each band's IRAM window.
+ * Inline payload for [`opcode::LOAD_PHY_RAM`] requests (`4 B`).
+ *
+ * `CmdDesc::dma_addr` / `CmdDesc::dma_len` point to the host `DMA_TO_DEVICE` microcode buffer
+ * transferred directly into LDPC/AGC SRAM via Host DMA `CH3`/LLI0 (980 B for LB LDPC, 1500 B
+ * for HB LDPC, or 2048 B for AGC RAM).
  */
-struct sfa28_iram_ctrl_region {
+struct sfa28_load_phy_ram_req {
+  uint32_t target;
+};
+
+/**
+ * Inline payload for [`opcode::LOAD_PHY_RAM`] responses (`8 B`).
+ */
+struct sfa28_load_phy_ram_resp {
+  uint32_t bytes_written;
+  uint32_t elapsed_ticks;
+};
+
+/**
+ * Inline payload for [`opcode::PHY_MAC_INIT`] requests (`24 B`).
+ */
+struct sfa28_phy_mac_init_req {
+  uint32_t rf_features;
+  uint16_t init_prim20_freq;
+  uint16_t init_center1_freq;
+  uint8_t init_bw;
+  uint8_t mac_addr[6];
+  uint8_t reserved0;
+  uint32_t rx_filter_flags;
+  uint32_t reserved1;
+};
+
+/**
+ * Inline payload for [`opcode::PHY_MAC_INIT`] responses (`24 B`).
+ */
+struct sfa28_phy_mac_init_resp {
+  uint32_t mac_ver1;
+  uint32_t mac_ver2;
+  uint32_t mdm_hdmconfig;
+  uint32_t mdm_hdmversion;
+  uint32_t riu_version;
+  uint32_t encr_ram_cfg;
+};
+
+/**
+ * Inline payload for [`opcode::SET_CHANNEL`] requests (`12 B`).
+ */
+struct sfa28_set_channel_req {
+  uint16_t prim20_freq;
+  uint16_t center1_freq;
+  uint16_t center2_freq;
+  uint8_t bw;
+  uint8_t flags;
+  uint32_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::SET_CHANNEL`] responses (`8 B`).
+ */
+struct sfa28_set_channel_resp {
+  uint16_t prim20_freq;
+  uint16_t center1_freq;
+  uint8_t bw;
+  uint8_t trx_state;
+  uint16_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::SET_RX_CONFIG`] requests (`12 B`).
+ */
+struct sfa28_set_rx_config_req {
+  uint32_t enable;
+  uint32_t rx_filter_flags;
+  uint32_t max_rx_len;
+};
+
+/**
+ * Inline payload for [`opcode::SET_RX_CONFIG`] responses (`8 B`).
+ */
+struct sfa28_set_rx_config_resp {
+  uint32_t rx_cntrl_reg;
+  uint32_t rx_active;
+};
+
+/**
+ * Inline payload for [`opcode::RF_EVENT`] requests (`8 B`).
+ */
+struct sfa28_rf_event_req {
+  uint32_t event;
+  uint32_t param;
+};
+
+/**
+ * Inline payload for [`opcode::RF_EVENT`] responses (`4 B`).
+ */
+struct sfa28_rf_event_resp {
+  uint32_t trx_state;
+};
+
+/**
+ * Inline payload for [`opcode::GET_RX_STATS`] responses (`48 B`).
+ */
+struct sfa28_get_rx_stats_resp {
+  uint32_t rx_frames_ok;
+  uint32_t rx_drops_no_buf;
+  uint32_t rx_drops_oversize;
+  uint32_t rx_drops_done_full;
+  uint32_t rx_hw_errors;
+  uint32_t rx_dma_errors;
+  uint32_t mib_fcs_err;
+  uint32_t mib_phy_err;
+  uint32_t mib_fifo_ovf;
+  uint32_t mib_mpif_ovf;
+  uint32_t cca_timeouts;
+  uint32_t cur_freq_bw_state;
+};
+
+/**
+ * Complete unified IRAM layout mapped at `0x0000..0x0B00` (`2816 B`) of each band's 32 KiB window.
+ */
+struct sfa28_iram_layout {
   struct sfa28_iram_header hdr;
   struct sfa28_cmd_desc cmd_ring[SFA28_CMD_RING_SIZE];
   struct sfa28_resp_desc resp_ring[SFA28_RESP_RING_SIZE];
   struct sfa28_evt_desc evt_ring[SFA28_EVT_RING_SIZE];
+  struct sfa28_rx_ring_desc rx_ring[SFA28_RX_RING_SIZE];
 };
 
 /**
@@ -356,11 +652,13 @@ struct sfa28_crash_dump {
   uint32_t stack_words[SFA28_CRASH_STACK_WORDS_MAX];
 };
 
-/* Generated struct-size guards matching crates/sfa28-abi. */
-static_assert(sizeof(struct sfa28_iram_header) == 128);
+/* Generated struct-size and IRAM offset guards matching crates/sfa28-abi. */
+static_assert(sizeof(struct sfa28_iram_header) == 256);
 static_assert(sizeof(struct sfa28_cmd_desc) == 64);
 static_assert(sizeof(struct sfa28_resp_desc) == 64);
 static_assert(sizeof(struct sfa28_evt_desc) == 32);
+static_assert(sizeof(struct sfa28_rx_ring_desc) == 8);
+static_assert(sizeof(struct sfa28_rx_done_desc) == 32);
 static_assert(sizeof(struct sfa28_ping_req) == 16);
 static_assert(sizeof(struct sfa28_ping_resp) == 32);
 static_assert(sizeof(struct sfa28_fault_test_req) == 4);
@@ -368,7 +666,22 @@ static_assert(sizeof(struct sfa28_cache_test_req) == 8);
 static_assert(sizeof(struct sfa28_cache_test_resp) == 16);
 static_assert(sizeof(struct sfa28_dma_loopback_req) == 16);
 static_assert(sizeof(struct sfa28_dma_loopback_resp) == 28);
-static_assert(sizeof(struct sfa28_iram_ctrl_region) == 1664);
+static_assert(sizeof(struct sfa28_load_phy_ram_req) == 4);
+static_assert(sizeof(struct sfa28_load_phy_ram_resp) == 8);
+static_assert(sizeof(struct sfa28_phy_mac_init_req) == 24);
+static_assert(sizeof(struct sfa28_phy_mac_init_resp) == 24);
+static_assert(sizeof(struct sfa28_set_channel_req) == 12);
+static_assert(sizeof(struct sfa28_set_channel_resp) == 8);
+static_assert(sizeof(struct sfa28_set_rx_config_req) == 12);
+static_assert(sizeof(struct sfa28_set_rx_config_resp) == 8);
+static_assert(sizeof(struct sfa28_rf_event_req) == 8);
+static_assert(sizeof(struct sfa28_rf_event_resp) == 4);
+static_assert(sizeof(struct sfa28_get_rx_stats_resp) == 48);
+static_assert(sizeof(struct sfa28_iram_layout) == 2816);
+static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
+static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);
+static_assert(offsetof(struct sfa28_iram_layout, evt_ring) == 1280);
+static_assert(offsetof(struct sfa28_iram_layout, rx_ring) == 1792);
 static_assert(sizeof(struct sfa28_crash_dump) == 704);
 
 #endif  /* _SFA28_ABI_H */
