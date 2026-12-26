@@ -150,49 +150,23 @@ static void sfa28_dsp_stop(struct sfa28_dev *sdev)
 	WRITE_ONCE(sdev->dsp_running, false);
 }
 
-static int sfa28_hw_enable(struct sfa28_dev *sdev)
+/*
+ * Enables this band's exclusive WLAN/bus/axis/DSP clocks (including LB 300 MHz
+ * rate adjustment) and deasserts exclusive `wlan_reset`. Shared by initial
+ * probe (`sfa28_hw_enable`) and single-band crash reset (`sfa28_hw_reset_band`).
+ */
+static int sfa28_band_clks_enable(struct sfa28_dev *sdev)
 {
 	int ret;
-
-	ret = clk_bulk_prepare_enable(ARRAY_SIZE(sdev->iram_clks),
-				      sdev->iram_clks);
-	if (ret)
-		return ret;
-	sdev->iram_enabled = true;
-
-	ret = reset_control_deassert(sdev->iram_reset);
-	if (ret)
-		goto err_iram_clks;
-
-	sfa28_configure_shram_mux(sdev);
-
-	ret = clk_prepare_enable(sdev->system_clk);
-	if (ret)
-		goto err_iram_rst;
-
-	/* Exit internal SRAM power-down before pulsing SYSM_RESET. */
-	writel(0, sdev->mem_ctrl);
-	wmb();
-
-	/*
-	 * Hardware requirement: pulse SF_WIFI_{1,2}_SYSM_RESET (0 -> 1) after
-	 * upstream bus clock enable so M6251 restarts cleanly across reloads.
-	 */
-	writew(0, sdev->sysm_reset);
-	wmb();
-	udelay(10);
-	writew(1, sdev->sysm_reset);
-	wmb();
-	udelay(10);
 
 	ret = clk_set_rate(sdev->wlan_clk, 375000000);
 	if (ret) {
 		dev_err(sdev->dev, "failed to set wlan_clk to 375 MHz: %d\n", ret);
-		goto err_sys_clk;
+		return ret;
 	}
 	ret = clk_prepare_enable(sdev->wlan_clk);
 	if (ret)
-		goto err_sys_clk;
+		return ret;
 
 	ret = clk_prepare_enable(sdev->bus_clk);
 	if (ret)
@@ -228,7 +202,6 @@ static int sfa28_hw_enable(struct sfa28_dev *sdev)
 	if (ret)
 		goto err_dsp_clk;
 
-	sdev->hw_enabled = true;
 	return 0;
 
 err_dsp_clk:
@@ -239,6 +212,59 @@ err_bus_clk:
 	clk_disable_unprepare(sdev->bus_clk);
 err_wlan_clk:
 	clk_disable_unprepare(sdev->wlan_clk);
+	return ret;
+}
+
+static void sfa28_band_clks_disable(struct sfa28_dev *sdev)
+{
+	clk_disable_unprepare(sdev->dsp_clk);
+	clk_disable_unprepare(sdev->axis_clk);
+	clk_disable_unprepare(sdev->bus_clk);
+	clk_disable_unprepare(sdev->wlan_clk);
+}
+
+static int sfa28_hw_enable(struct sfa28_dev *sdev)
+{
+	int ret;
+
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(sdev->iram_clks),
+				      sdev->iram_clks);
+	if (ret)
+		return ret;
+	sdev->iram_enabled = true;
+
+	ret = reset_control_deassert(sdev->iram_reset);
+	if (ret)
+		goto err_iram_clks;
+
+	sfa28_configure_shram_mux(sdev);
+
+	ret = clk_prepare_enable(sdev->system_clk);
+	if (ret)
+		goto err_iram_rst;
+
+	/* Exit internal SRAM power-down before pulsing SYSM_RESET. */
+	writel(0, sdev->mem_ctrl);
+	wmb();
+
+	/*
+	 * Hardware requirement: pulse SF_WIFI_{1,2}_SYSM_RESET (0 -> 1) after
+	 * upstream bus clock enable so M6251 restarts cleanly across reloads.
+	 */
+	writew(0, sdev->sysm_reset);
+	wmb();
+	udelay(10);
+	writew(1, sdev->sysm_reset);
+	wmb();
+	udelay(10);
+
+	ret = sfa28_band_clks_enable(sdev);
+	if (ret)
+		goto err_sys_clk;
+
+	sdev->hw_enabled = true;
+	return 0;
+
 err_sys_clk:
 	writel(BIT(1), sdev->mem_ctrl);
 	clk_disable_unprepare(sdev->system_clk);
@@ -256,10 +282,7 @@ static void sfa28_hw_disable(struct sfa28_dev *sdev)
 	if (sdev->hw_enabled) {
 		reset_control_assert(sdev->wlan_reset);
 		writel(BIT(1), sdev->mem_ctrl);
-		clk_disable_unprepare(sdev->dsp_clk);
-		clk_disable_unprepare(sdev->axis_clk);
-		clk_disable_unprepare(sdev->bus_clk);
-		clk_disable_unprepare(sdev->wlan_clk);
+		sfa28_band_clks_disable(sdev);
 		clk_disable_unprepare(sdev->system_clk);
 		sdev->hw_enabled = false;
 	}
@@ -301,10 +324,7 @@ static int sfa28_hw_reset_band(struct sfa28_dev *sdev)
 	wmb();
 	udelay(20);
 
-	clk_disable_unprepare(sdev->dsp_clk);
-	clk_disable_unprepare(sdev->axis_clk);
-	clk_disable_unprepare(sdev->bus_clk);
-	clk_disable_unprepare(sdev->wlan_clk);
+	sfa28_band_clks_disable(sdev);
 	sdev->hw_enabled = false;
 
 	/* Exit internal SRAM power-down and pulse SYSM_RESET (0 -> 1). */
@@ -320,45 +340,11 @@ static int sfa28_hw_reset_band(struct sfa28_dev *sdev)
 	wmb();
 
 	/* Re-enable per-band clocks so CCF restores REG_GATE + REG_BOE. */
-	ret = clk_set_rate(sdev->wlan_clk, 375000000);
+	ret = sfa28_band_clks_enable(sdev);
 	if (ret) {
-		dev_err(sdev->dev, "single-band wlan_clk set_rate failed: %d\n",
-			ret);
-		goto err_sys_clk;
-	}
-	ret = clk_prepare_enable(sdev->wlan_clk);
-	if (ret)
-		goto err_sys_clk;
-
-	ret = clk_prepare_enable(sdev->bus_clk);
-	if (ret)
-		goto err_wlan_clk;
-
-	ret = clk_prepare_enable(sdev->axis_clk);
-	if (ret)
-		goto err_bus_clk;
-
-	ret = clk_prepare_enable(sdev->dsp_clk);
-	if (ret)
-		goto err_axis_clk;
-
-	if (sdev->cfg->band == SFA28_BAND_LB) {
-		ret = clk_set_rate(sdev->wlan_clk, 300000000);
-		if (ret)
-			goto err_dsp_clk;
-		ret = clk_set_rate(sdev->bus_clk, 300000000);
-		if (ret)
-			goto err_dsp_clk;
-		ret = clk_set_rate(sdev->dsp_clk, 375000000);
-		if (ret)
-			goto err_dsp_clk;
-	}
-
-	ret = reset_control_deassert(sdev->wlan_reset);
-	if (ret) {
-		dev_err(sdev->dev,
-			"single-band wlan_reset deassert failed: %d\n", ret);
-		goto err_dsp_clk;
+		writel(BIT(1), sdev->mem_ctrl);
+		clk_disable_unprepare(sdev->system_clk);
+		return ret;
 	}
 	udelay(20);
 
@@ -373,19 +359,52 @@ static int sfa28_hw_reset_band(struct sfa28_dev *sdev)
 		return -ENODEV;
 	}
 	return 0;
+}
 
-err_dsp_clk:
-	clk_disable_unprepare(sdev->dsp_clk);
-err_axis_clk:
-	clk_disable_unprepare(sdev->axis_clk);
-err_bus_clk:
-	clk_disable_unprepare(sdev->bus_clk);
-err_wlan_clk:
-	clk_disable_unprepare(sdev->wlan_clk);
-err_sys_clk:
-	writel(BIT(1), sdev->mem_ctrl);
-	clk_disable_unprepare(sdev->system_clk);
-	return ret;
+/*
+ * Loads the band ELF image, starts M6251, waits for READY, uploads PHY
+ * microcode, initializes PHY/MAC, and allocates host RX/TX data-plane rings.
+ * Shared by initial probe (`is_recovery == false`) and single-band crash
+ * recovery (`is_recovery == true`) so both boot sequences stay identical.
+ */
+static int sfa28_fw_boot_and_init(struct sfa28_dev *sdev, bool is_recovery)
+{
+	int ret;
+
+	ret = sfa28_elf_load_firmware(sdev);
+	if (ret)
+		return ret;
+
+	sfa28_dsp_start(sdev);
+
+	ret = sfa28_ipc_wait_ready(sdev, SFA28_BOOT_TIMEOUT_MS);
+	if (ret)
+		return ret;
+
+	ret = sfa28_phy_load_microcode(sdev);
+	if (ret)
+		return ret;
+
+	ret = is_recovery ? sfa28_phy_reinit(sdev) : sfa28_phy_init(sdev);
+	if (ret)
+		return ret;
+
+	ret = sfa28_rx_init(sdev);
+	if (ret) {
+		if (!is_recovery)
+			sfa28_phy_fini(sdev);
+		return ret;
+	}
+
+	ret = sfa28_tx_init(sdev);
+	if (ret) {
+		sfa28_rx_fini_pre_reset(sdev);
+		if (!is_recovery)
+			sfa28_phy_fini(sdev);
+		return ret;
+	}
+
+	return 0;
 }
 
 static void sfa28_recovery_work_fn(struct work_struct *work)
@@ -503,48 +522,10 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	 */
 	sfa28_ipc_reset_for_recovery(sdev);
 
-	ret = sfa28_elf_load_firmware(sdev);
+	ret = sfa28_fw_boot_and_init(sdev, true);
 	if (ret) {
-		dev_err(sdev->dev, "%s: recovery ELF load failed: %d\n",
+		dev_err(sdev->dev, "%s: recovery boot/init failed: %d\n",
 			sdev->cfg->name, ret);
-		goto err_dsp_stop;
-	}
-
-	sfa28_dsp_start(sdev);
-
-	ret = sfa28_ipc_wait_ready(sdev, SFA28_BOOT_TIMEOUT_MS);
-	if (ret) {
-		dev_err(sdev->dev, "%s: recovery firmware boot timeout: %d\n",
-			sdev->cfg->name, ret);
-		goto err_dsp_stop;
-	}
-
-	ret = sfa28_phy_load_microcode(sdev);
-	if (ret) {
-		dev_err(sdev->dev, "%s: recovery PHY microcode load failed: %d\n",
-			sdev->cfg->name, ret);
-		goto err_dsp_stop;
-	}
-
-	ret = sfa28_phy_reinit(sdev);
-	if (ret) {
-		dev_err(sdev->dev, "%s: recovery PHY/MAC init failed: %d\n",
-			sdev->cfg->name, ret);
-		goto err_dsp_stop;
-	}
-
-	ret = sfa28_rx_init(sdev);
-	if (ret) {
-		dev_err(sdev->dev, "%s: recovery RX init failed: %d\n",
-			sdev->cfg->name, ret);
-		goto err_dsp_stop;
-	}
-
-	ret = sfa28_tx_init(sdev);
-	if (ret) {
-		dev_err(sdev->dev, "%s: recovery TX init failed: %d\n",
-			sdev->cfg->name, ret);
-		sfa28_rx_fini_pre_reset(sdev);
 		goto err_dsp_stop;
 	}
 
@@ -741,31 +722,9 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_hw_disable;
 
-	ret = sfa28_elf_load_firmware(sdev);
-	if (ret)
-		goto err_ipc_fini;
-
-	sfa28_dsp_start(sdev);
-
-	ret = sfa28_ipc_wait_ready(sdev, SFA28_BOOT_TIMEOUT_MS);
+	ret = sfa28_fw_boot_and_init(sdev, false);
 	if (ret)
 		goto err_dsp_stop;
-
-	ret = sfa28_phy_load_microcode(sdev);
-	if (ret)
-		goto err_dsp_stop;
-
-	ret = sfa28_phy_init(sdev);
-	if (ret)
-		goto err_dsp_stop;
-
-	ret = sfa28_rx_init(sdev);
-	if (ret)
-		goto err_phy_fini;
-
-	ret = sfa28_tx_init(sdev);
-	if (ret)
-		goto err_rx_fini;
 
 	ret = sfa28_mac80211_register(sdev);
 	if (ret)
@@ -777,14 +736,9 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 err_tx_fini:
 	sfa28_rx_fini_pre_reset(sdev);
 	sfa28_tx_fini_pre_reset(sdev);
-	goto err_phy_fini;
-err_rx_fini:
-	sfa28_rx_fini_pre_reset(sdev);
-err_phy_fini:
 	sfa28_phy_fini(sdev);
 err_dsp_stop:
 	sfa28_dsp_stop(sdev);
-err_ipc_fini:
 	sfa28_ipc_fini(sdev);
 err_hw_disable:
 	sfa28_hw_disable(sdev);
