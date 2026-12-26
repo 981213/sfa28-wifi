@@ -246,6 +246,20 @@
 #define SFA28_TX_DEFAULT_WATCHDOG_US 200000
 
 /**
+ * Bitfields inside `SetTxConfigReq::default_power_idx`:
+ * - `[7:0]`: explicit TX gain index (`0..=31`) when `OVERRIDE` is set
+ * - `bit 8`: explicit power override active (disambiguates gain `0` from auto)
+ * - `[10:9]`: TX chain override (`0` = normal/both, `1` = SISO ant0, `2` = SISO ant1)
+ */
+#define SFA28_TX_PWR_CFG_IDX_MASK 255
+
+#define SFA28_TX_PWR_CFG_OVERRIDE (1 << 8)
+
+#define SFA28_TX_PWR_CFG_CHAIN_SHIFT 9
+
+#define SFA28_TX_PWR_CFG_CHAIN_MASK (3 << SFA28_TX_PWR_CFG_CHAIN_SHIFT)
+
+/**
  * Byte offset from each 64-byte-aligned RX page base (`RxRingDesc::dma_addr`) to the 802.11
  * MPDU payload written by Host DMA `CH1`/LLI5.
  *

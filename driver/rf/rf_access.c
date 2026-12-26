@@ -1259,7 +1259,7 @@ int rf_bootup(void)
     }
     //for rf version > 1.10.003T you should set expa more
     //property 50/51/52 for rx_step2_dealy rx_steps_value tx_step2_delay
-    if (((priv->rf_sw_version & 0xf) > 0x9) ){
+    if (g_rf_pl_ctx->hb_ex_pa_exist && ((priv->rf_sw_version & 0xf) > 0x9)){
         rf_set_property(HB_RX_STEP2_DELAY,priv->ex_pa_config.hb_rx_step2_delay);
         rf_set_property(HB_RX_STEP2_VALUE,priv->ex_pa_config.hb_rx_step2_value | (priv->ex_pa_config.hb_rx_step2_value << 8));
         rf_set_property(HB_TX_STEP2_DELAY,priv->ex_pa_config.hb_tx_step2_delay);

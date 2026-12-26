@@ -750,8 +750,12 @@ static const struct file_operations sfa28_dbg_prof_fops = {
 static int sfa28_dbg_tx_power_show(struct seq_file *s, void *unused)
 {
 	struct sfa28_dev *sdev = s->private;
+	u32 cfg = READ_ONCE(sdev->tx_power_override);
 
-	seq_printf(s, "%u\n", READ_ONCE(sdev->tx_power_override));
+	if (cfg & SFA28_TX_PWR_CFG_OVERRIDE)
+		seq_printf(s, "%u\n", cfg & SFA28_TX_PWR_CFG_IDX_MASK);
+	else
+		seq_puts(s, "auto\n");
 	return 0;
 }
 
@@ -767,22 +771,34 @@ static ssize_t sfa28_dbg_tx_power_write(struct file *file,
 	struct seq_file *s = file->private_data;
 	struct sfa28_dev *sdev = s->private;
 	char buf[16];
-	u32 val;
-	int ret;
+	char *trimmed;
+	u32 cfg;
+	s32 sval;
+	int ret = 0;
 
 	if (count == 0 || count >= sizeof(buf))
 		return -EINVAL;
 	if (copy_from_user(buf, ubuf, count))
 		return -EFAULT;
 	buf[count] = '\0';
-	ret = kstrtou32(strim(buf), 0, &val);
-	if (ret || val > 31U)
-		return -EINVAL;
+	trimmed = strim(buf);
 
 	mutex_lock(&sdev->mac_lock);
-	WRITE_ONCE(sdev->tx_power_override, val);
+	cfg = READ_ONCE(sdev->tx_power_override) & SFA28_TX_PWR_CFG_CHAIN_MASK;
+	if (!strcmp(trimmed, "auto")) {
+		/* Keep chain bits, clear explicit power override. */
+	} else {
+		ret = kstrtos32(trimmed, 0, &sval);
+		if (ret || sval < -1 || sval > 31) {
+			mutex_unlock(&sdev->mac_lock);
+			return -EINVAL;
+		}
+		if (sval >= 0)
+			cfg |= SFA28_TX_PWR_CFG_OVERRIDE | (u32)sval;
+	}
+	WRITE_ONCE(sdev->tx_power_override, cfg);
 	if (READ_ONCE(sdev->tx.running) && !READ_ONCE(sdev->crashed))
-		ret = sfa28_phy_set_tx_config(sdev, true, val,
+		ret = sfa28_phy_set_tx_config(sdev, true, cfg,
 					      SFA28_TX_DEFAULT_WATCHDOG_US);
 	mutex_unlock(&sdev->mac_lock);
 	return ret ? ret : count;
@@ -793,6 +809,74 @@ static const struct file_operations sfa28_dbg_tx_power_fops = {
 	.open = sfa28_dbg_tx_power_open,
 	.read = seq_read,
 	.write = sfa28_dbg_tx_power_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+static int sfa28_dbg_tx_chain_show(struct seq_file *s, void *unused)
+{
+	struct sfa28_dev *sdev = s->private;
+	u32 chain = (READ_ONCE(sdev->tx_power_override) &
+		     SFA28_TX_PWR_CFG_CHAIN_MASK) >>
+		    SFA28_TX_PWR_CFG_CHAIN_SHIFT;
+
+	if (chain == 1)
+		seq_puts(s, "ant0\n");
+	else if (chain == 2)
+		seq_puts(s, "ant1\n");
+	else
+		seq_puts(s, "both\n");
+	return 0;
+}
+
+static int sfa28_dbg_tx_chain_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sfa28_dbg_tx_chain_show, inode->i_private);
+}
+
+static ssize_t sfa28_dbg_tx_chain_write(struct file *file,
+					const char __user *ubuf,
+					size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct sfa28_dev *sdev = s->private;
+	char buf[16];
+	char *trimmed;
+	u32 chain, cfg;
+	int ret = 0;
+
+	if (count == 0 || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	trimmed = strim(buf);
+
+	if (!strcmp(trimmed, "both") || !strcmp(trimmed, "0") || !strcmp(trimmed, "3"))
+		chain = 0;
+	else if (!strcmp(trimmed, "ant0") || !strcmp(trimmed, "1"))
+		chain = 1;
+	else if (!strcmp(trimmed, "ant1") || !strcmp(trimmed, "2"))
+		chain = 2;
+	else
+		return -EINVAL;
+
+	mutex_lock(&sdev->mac_lock);
+	cfg = (READ_ONCE(sdev->tx_power_override) & ~SFA28_TX_PWR_CFG_CHAIN_MASK) |
+	      (chain << SFA28_TX_PWR_CFG_CHAIN_SHIFT);
+	WRITE_ONCE(sdev->tx_power_override, cfg);
+	if (READ_ONCE(sdev->tx.running) && !READ_ONCE(sdev->crashed))
+		ret = sfa28_phy_set_tx_config(sdev, true, cfg,
+					      SFA28_TX_DEFAULT_WATCHDOG_US);
+	mutex_unlock(&sdev->mac_lock);
+	return ret ? ret : count;
+}
+
+static const struct file_operations sfa28_dbg_tx_chain_fops = {
+	.owner = THIS_MODULE,
+	.open = sfa28_dbg_tx_chain_open,
+	.read = seq_read,
+	.write = sfa28_dbg_tx_chain_write,
 	.llseek = seq_lseek,
 	.release = single_release,
 };
@@ -841,6 +925,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_prof_fops);
 	debugfs_create_file("tx_power", 0644, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_tx_power_fops);
+	debugfs_create_file("tx_chain", 0644, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_tx_chain_fops);
 }
 
 void sfa28_debugfs_fini(struct sfa28_dev *sdev)
