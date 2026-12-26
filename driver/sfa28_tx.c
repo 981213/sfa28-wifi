@@ -19,24 +19,6 @@
 
 #include "sfa28_wifi.h"
 
-/* MAC HW v10 TxPolicyTbl::ratecntrlinfo[i] bit positions (matches HAL tx.rs). */
-#define SFA28_RCX_MCS_SHIFT		0U
-#define SFA28_RCX_BW_SHIFT		7U
-#define SFA28_RCX_SHORT_GI_BIT		BIT(9)
-#define SFA28_RCX_PRE_TYPE_LONG_BIT	BIT(10)
-#define SFA28_RCX_FORMAT_MOD_SHIFT	11U
-#define SFA28_RCX_NAV_PROT_SHIFT	14U
-#define SFA28_RCX_MCS_PROT_SHIFT	17U
-#define SFA28_RCX_BW_PROT_SHIFT		24U
-#define SFA28_RCX_FMT_PROT_SHIFT	26U
-#define SFA28_RCX_N_RETRY_SHIFT		29U
-
-#define SFA28_FMT_NON_HT		0U
-#define SFA28_FMT_NON_HT_DUP		1U
-#define SFA28_FMT_HT_MF			2U
-#define SFA28_FMT_HT_GF			3U
-#define SFA28_FMT_VHT			4U
-
 #define SFA28_TXQ_SCHED_BURST_MAX	32
 
 static inline u32 iram_rd32(struct sfa28_dev *sdev, u32 off)

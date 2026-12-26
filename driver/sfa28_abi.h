@@ -260,6 +260,43 @@
 #define SFA28_TX_PWR_CFG_CHAIN_MASK (3 << SFA28_TX_PWR_CFG_CHAIN_SHIFT)
 
 /**
+ * MAC HW v10 `TxPolicyTbl::ratecntrlinfo[i]` bitfields shared between host `TxMetaDesc::rate_steps`
+ * and firmware HAL (`sfa28_wifi_hal::tx::policy`).
+ */
+#define SFA28_RCX_MCS_SHIFT 0
+
+#define SFA28_RCX_BW_SHIFT 7
+
+#define SFA28_RCX_SHORT_GI_BIT (1 << 9)
+
+#define SFA28_RCX_PRE_TYPE_LONG_BIT (1 << 10)
+
+#define SFA28_RCX_FORMAT_MOD_SHIFT 11
+
+#define SFA28_RCX_NAV_PROT_SHIFT 14
+
+#define SFA28_RCX_MCS_PROT_SHIFT 17
+
+#define SFA28_RCX_BW_PROT_SHIFT 24
+
+#define SFA28_RCX_FMT_PROT_SHIFT 26
+
+#define SFA28_RCX_N_RETRY_SHIFT 29
+
+/**
+ * Modulation format encodings in `ratecntrlinfo[13:11]`.
+ */
+#define SFA28_FMT_NON_HT 0
+
+#define SFA28_FMT_NON_HT_DUP 1
+
+#define SFA28_FMT_HT_MF 2
+
+#define SFA28_FMT_HT_GF 3
+
+#define SFA28_FMT_VHT 4
+
+/**
  * Byte offset from each 64-byte-aligned RX page base (`RxRingDesc::dma_addr`) to the 802.11
  * MPDU payload written by Host DMA `CH1`/LLI5.
  *
