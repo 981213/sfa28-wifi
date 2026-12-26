@@ -4,6 +4,7 @@
  * dump handling for SF19A28 M6251 firmware.
  */
 
+#include <linux/cpumask.h>
 #include <linux/devcoredump.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -500,6 +501,21 @@ int sfa28_ipc_init(struct sfa28_dev *sdev)
 		goto err_free_crash;
 	}
 	sdev->irq_requested = true;
+
+#ifdef CONFIG_SMP
+	/*
+	 * Place WiFi IPC/NAPI interrupts on Core 1 (CPU 2 for LB, CPU 3 for HB)
+	 * so Ethernet GMAC on Core 0 (CPU 0) does not contend with WiFi softirq
+	 * processing during bridged/routed forwarding.
+	 */
+	{
+		unsigned int target_cpu =
+			(sdev->cfg->band == SFA28_BAND_HB) ? 3U : 2U;
+
+		if (target_cpu < nr_cpu_ids && cpu_online(target_cpu))
+			irq_set_affinity(sdev->ipc_irq, cpumask_of(target_cpu));
+	}
+#endif
 
 	/* Keep RX & TX data-plane doorbells masked until mac80211 start() enables NAPI. */
 	writel(SFA28_E2A_MASK_ALL & ~(SFA28_E2A_BIT_RX | SFA28_E2A_BIT_TX_DONE),

@@ -314,8 +314,10 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	 * and RX delivery (ieee80211_rx_list) so mac80211's BH serialization
 	 * requirement holds across SMP VPEs without a tasklet bounce.
 	 */
-	if (READ_ONCE(sdev->tx.running))
+	if (READ_ONCE(sdev->tx.running)) {
 		tx_done = sfa28_tx_poll(sdev, budget);
+		sfa28_tx_drain_wakes(sdev);
+	}
 
 	if (!READ_ONCE(rx->running)) {
 		if (tx_done < budget && napi_complete_done(napi, tx_done)) {
@@ -498,7 +500,8 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 				if (!(lf & SFA28_RX_RING_OWN_FW))
 					need_resched = true;
 			}
-			if (tx_active && sfa28_tx_has_ready_slot(sdev))
+			if (tx_active && (sfa28_tx_has_ready_slot(sdev) ||
+					  atomic_read(&sdev->tx.wake_ac_mask)))
 				need_resched = true;
 
 			if (need_resched) {

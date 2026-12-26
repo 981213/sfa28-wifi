@@ -929,6 +929,8 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 		ring->prof_doorbells++;
 		ring->prof_doorbell_mpdus += pushed_total;
 	}
+	if (pushed_total >= SFA28_TXQ_SCHED_BURST_MAX)
+		atomic_or(BIT(ceva_ac), &tx->wake_ac_mask);
 
 	spin_unlock_bh(&ring->sched_lock);
 	rcu_read_unlock();
@@ -942,9 +944,38 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
 	sfa28_txq_schedule_from(sdev, ceva_ac, false);
 }
 
+void sfa28_tx_drain_wakes(struct sfa28_dev *sdev)
+{
+	u32 mask = (u32)atomic_xchg(&sdev->tx.wake_ac_mask, 0);
+	int ac;
+
+	if (!mask)
+		return;
+	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0; ac--) {
+		if (mask & BIT(ac))
+			sfa28_txq_schedule_from(sdev, (u32)ac, true);
+	}
+}
+
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq)
 {
 	u32 ceva_ac = linux_to_ceva_ac(txq->ac);
+
+	if (unlikely(!READ_ONCE(sdev->tx.accepting) ||
+		     !READ_ONCE(sdev->tx.running)))
+		return;
+
+	/*
+	 * Defer TXQ dequeue to shared NAPI so packets arriving during an
+	 * eth0 NAPI poll burst coalesce in mac80211 fq_codel (enabling
+	 * zero-copy TX_AMSDU and batched IRAM doorbells) with zero added
+	 * timer delay.
+	 */
+	if (likely(READ_ONCE(sdev->rx.running) && sdev->rx.napi_dev)) {
+		atomic_or(BIT(ceva_ac), &sdev->tx.wake_ac_mask);
+		napi_schedule(&sdev->rx.napi);
+		return;
+	}
 
 	sfa28_txq_schedule_from(sdev, ceva_ac, true);
 }
@@ -1418,6 +1449,7 @@ void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev)
 	u32 ac;
 
 	WRITE_ONCE(tx->accepting, false);
+	atomic_set(&tx->wake_ac_mask, 0);
 	/* Synchronize with any concurrent TXQ scheduler or direct submit. */
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		unsigned long flags;
@@ -1469,6 +1501,9 @@ static bool sfa28_tx_rings_empty(struct sfa28_dev *sdev)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
 	u32 ac;
+
+	if (atomic_read(&tx->wake_ac_mask) != 0)
+		return false;
 
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
