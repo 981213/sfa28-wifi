@@ -377,6 +377,74 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 	}
 }
 
+static u32 sfa28_tx_count_skb_segs(const struct sk_buff *skb, bool *nested)
+{
+	const struct sk_buff *f;
+	u32 n = (skb_headlen(skb) > 0 ? 1U : 0U) + skb_shinfo(skb)->nr_frags;
+
+	skb_walk_frags(skb, f) {
+		if (unlikely(skb_has_frag_list(f))) {
+			*nested = true;
+			return SFA28_TX_MAX_SEGS + 1U;
+		}
+		n += (skb_headlen(f) > 0 ? 1U : 0U) + skb_shinfo(f)->nr_frags;
+	}
+	return n;
+}
+
+static int sfa28_tx_map_one_skb(struct sfa28_dev *sdev,
+				const struct sk_buff *skb,
+				dma_addr_t *seg_dmas, u16 *seg_lens,
+				u32 *seg_page_mask, u32 *nr_segs)
+{
+	const struct skb_shared_info *shinfo = skb_shinfo(skb);
+	u32 headlen = skb_headlen(skb);
+	u32 i;
+
+	if (headlen > 0) {
+		dma_addr_t d;
+
+		if (unlikely(*nr_segs >= SFA28_TX_MAX_SEGS))
+			return -EINVAL;
+		d = dma_map_single(sdev->dev, skb->data, headlen,
+				   DMA_TO_DEVICE);
+		if (dma_mapping_error(sdev->dev, d) ||
+		    (u64)d + headlen - 1 > 0x1FFFFFFFULL) {
+			if (!dma_mapping_error(sdev->dev, d))
+				dma_unmap_single(sdev->dev, d, headlen,
+						 DMA_TO_DEVICE);
+			return -ENOMEM;
+		}
+		seg_dmas[*nr_segs] = d;
+		seg_lens[*nr_segs] = (u16)headlen;
+		(*nr_segs)++;
+	}
+
+	for (i = 0; i < shinfo->nr_frags; i++) {
+		const skb_frag_t *frag = &shinfo->frags[i];
+		u32 flen = skb_frag_size(frag);
+		dma_addr_t d;
+
+		if (flen == 0)
+			continue;
+		if (unlikely(*nr_segs >= SFA28_TX_MAX_SEGS))
+			return -EINVAL;
+		d = skb_frag_dma_map(sdev->dev, frag, 0, flen, DMA_TO_DEVICE);
+		if (dma_mapping_error(sdev->dev, d) ||
+		    (u64)d + flen - 1 > 0x1FFFFFFFULL) {
+			if (!dma_mapping_error(sdev->dev, d))
+				dma_unmap_page(sdev->dev, d, flen,
+					       DMA_TO_DEVICE);
+			return -ENOMEM;
+		}
+		seg_dmas[*nr_segs] = d;
+		seg_lens[*nr_segs] = (u16)flen;
+		*seg_page_mask |= BIT(*nr_segs);
+		(*nr_segs)++;
+	}
+	return 0;
+}
+
 /*
  * Enqueues one SKB into `ceva_ac`'s IRAM submission ring without ringing the
  * doorbell (caller batches one `sfa28_ipc_trigger_tx` per burst).
@@ -400,17 +468,18 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	struct sfa28_tx_ac_ring *ring = &tx->ac[ceva_ac];
 	struct sfa28_tx_slot *slot;
 	struct sfa28_tx_meta_desc *meta;
-	struct skb_shared_info *shinfo;
+	const struct sk_buff *frag_skb;
 	dma_addr_t seg_dmas[SFA28_TX_MAX_SEGS];
 	u16 seg_lens[SFA28_TX_MAX_SEGS];
 	u32 seg_page_mask = 0;
 	u32 nr_segs = 0;
-	u32 headlen, hdrlen;
+	u32 hdrlen, total_segs;
 	void *ext_raw = NULL;
 	struct sfa28_tx_sg_seg *ext_va = NULL;
 	dma_addr_t ext_dma = 0;
 	size_t ext_map_len = 0;
 	bool no_ack, no_cck, has_ht_vht = false, stbc_ok = true;
+	bool nested_frags = false, linearized = false;
 	u16 tx_flags;
 	u8 sta_idx = SFA28_STA_IDX_NONE;
 	u8 vif_idx = 0, key_id = 0, tid = 0;
@@ -429,7 +498,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	    READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed))
 		goto drop_free;
 
-	if (skb->len < 10U || skb->len > SFA28_TX_MAX_MPDU_LEN) {
+	if (skb->len < 10U || skb->len > sdev->max_tx_mpdu_len) {
 		atomic_inc(&tx->host_tx_drops_invalid);
 		goto drop_free;
 	}
@@ -448,18 +517,14 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		goto drop_free;
 	}
 
-	/* Linearize only in the extraordinary case of > 20 SG fragments. */
-	shinfo = skb_shinfo(skb);
-	headlen = skb_headlen(skb);
-	bool linearized = false;
-	if ((headlen > 0 ? 1U : 0U) + shinfo->nr_frags > SFA28_TX_MAX_SEGS) {
+	/* Linearize only when SG fragments across head + frag_list exceed 20. */
+	total_segs = sfa28_tx_count_skb_segs(skb, &nested_frags);
+	if (unlikely(nested_frags || total_segs > SFA28_TX_MAX_SEGS)) {
 		if (skb_linearize(skb)) {
 			atomic_inc(&tx->host_tx_drops_map);
 			goto drop_free;
 		}
 		linearized = true;
-		shinfo = skb_shinfo(skb);
-		headlen = skb_headlen(skb);
 	}
 	hdr = (const struct ieee80211_hdr *)skb->data;
 	fc = hdr->frame_control;
@@ -561,42 +626,18 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		}
 	}
 
-	/* Map SKB head + paged frags zero-copy (DMA_TO_DEVICE). */
-	if (headlen > 0) {
-		dma_addr_t d = dma_map_single(sdev->dev, skb->data, headlen,
-					      DMA_TO_DEVICE);
-		if (dma_mapping_error(sdev->dev, d) ||
-		    (u64)d + headlen - 1 > 0x1FFFFFFFULL) {
-			if (!dma_mapping_error(sdev->dev, d))
-				dma_unmap_single(sdev->dev, d, headlen,
-						 DMA_TO_DEVICE);
-			atomic_inc(&tx->host_tx_drops_map);
-			goto drop_free;
-		}
-		seg_dmas[nr_segs] = d;
-		seg_lens[nr_segs] = (u16)headlen;
-		nr_segs++;
+	/* Map SKB head, paged frags, and A-MSDU frag_list zero-copy (DMA_TO_DEVICE). */
+	if (sfa28_tx_map_one_skb(sdev, skb, seg_dmas, seg_lens, &seg_page_mask,
+				 &nr_segs)) {
+		atomic_inc(&tx->host_tx_drops_map);
+		goto err_unmap_segs;
 	}
-
-	for (i = 0; i < shinfo->nr_frags; i++) {
-		const skb_frag_t *frag = &shinfo->frags[i];
-		u32 flen = skb_frag_size(frag);
-		dma_addr_t d;
-
-		if (flen == 0)
-			continue;
-		d = skb_frag_dma_map(sdev->dev, frag, 0, flen, DMA_TO_DEVICE);
-		if (dma_mapping_error(sdev->dev, d) ||
-		    (u64)d + flen - 1 > 0x1FFFFFFFULL) {
-			if (!dma_mapping_error(sdev->dev, d))
-				dma_unmap_page(sdev->dev, d, flen, DMA_TO_DEVICE);
+	skb_walk_frags(skb, frag_skb) {
+		if (sfa28_tx_map_one_skb(sdev, frag_skb, seg_dmas, seg_lens,
+					 &seg_page_mask, &nr_segs)) {
 			atomic_inc(&tx->host_tx_drops_map);
 			goto err_unmap_segs;
 		}
-		seg_dmas[nr_segs] = d;
-		seg_lens[nr_segs] = (u16)flen;
-		seg_page_mask |= BIT(nr_segs);
-		nr_segs++;
 	}
 
 	if (nr_segs == 0) {

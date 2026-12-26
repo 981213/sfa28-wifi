@@ -208,16 +208,26 @@ int sfa28_phy_reinit(struct sfa28_dev *sdev)
 		return -EIO;
 	}
 	memcpy(&sdev->hw_info, resp.payload, sizeof(sdev->hw_info));
+	sdev->max_tx_mpdu_len = le16_to_cpu(sdev->hw_info.max_tx_mpdu_len);
+	sdev->max_rx_mpdu_len = le16_to_cpu(sdev->hw_info.max_rx_mpdu_len);
+	sdev->shram_tx_be_bytes = le32_to_cpu(sdev->hw_info.shram_tx_be_bytes);
+	if (!sdev->max_tx_mpdu_len)
+		sdev->max_tx_mpdu_len = (sdev->cfg->band == SFA28_BAND_HB) ?
+					7991U : 4095U;
+	if (!sdev->max_rx_mpdu_len)
+		sdev->max_rx_mpdu_len = (sdev->cfg->band == SFA28_BAND_HB) ?
+					7991U : 4091U;
 	WRITE_ONCE(sdev->phy_ready, true);
 
 	dev_info(sdev->dev,
-		 "PHY/MAC ready (%s): mac_v1=0x%08x hdmcfg=0x%08x hdmver=0x%08x riu=0x%08x rf_feat=0x%x mac=%pM\n",
+		 "PHY/MAC ready (%s): mac_v1=0x%08x hdmcfg=0x%08x hdmver=0x%08x riu=0x%08x rf_feat=0x%x max_mpdu=%u/%u tx_be=%u mac=%pM\n",
 		 sdev->cfg->name,
 		 le32_to_cpu(sdev->hw_info.mac_ver1),
 		 le32_to_cpu(sdev->hw_info.mdm_hdmconfig),
 		 le32_to_cpu(sdev->hw_info.mdm_hdmversion),
 		 le32_to_cpu(sdev->hw_info.riu_version),
-		 rf_feat, sdev->mac_addr);
+		 rf_feat, sdev->max_tx_mpdu_len, sdev->max_rx_mpdu_len,
+		 sdev->shram_tx_be_bytes, sdev->mac_addr);
 	return 0;
 }
 

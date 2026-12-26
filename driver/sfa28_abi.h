@@ -16,10 +16,10 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0200` adds `CMD_GET_PROF_STATS` (`GetProfStatsReq` + 320-byte DMA-out `ProfStats`)
- * on top of the v7.1 A-MPDU / BlockAck ABI.
+ * `0x0007_0300` adds `SFA28_RX_RING_FLAG_MORE` for multi-buffer RX (`skb_add_rx_frag` on
+ * order-0 4 KiB pages) and per-band MPDU/SHRAM capability reporting in `PhyMacInitResp`.
  */
-#define SFA28_ABI_VERSION 459264
+#define SFA28_ABI_VERSION 459520
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -95,9 +95,10 @@
 #define SFA28_TX_MAX_SEGS 20
 
 /**
- * Maximum 802.11 MPDU payload bytes (excluding 4-byte hardware FCS) accepted for single-MPDU TX.
+ * Upper bound on 802.11 MPDU payload bytes (excluding 4-byte hardware FCS) across bands
+ * (actual per-band TX/RX MPDU limits are reported in [`PhyMacInitResp`]).
  */
-#define SFA28_TX_MAX_MPDU_LEN 2346
+#define SFA28_TX_MAX_MPDU_LEN 7991
 
 /**
  * Maximum AP Beacon template payload bytes (excluding 4-byte hardware FCS) for `SET_BEACON`.
@@ -261,6 +262,11 @@
 #define SFA28_RX_RING_OWN_FW (1 << 31)
 
 #define SFA28_RX_RING_FLAG_TRUNCATED (1 << 16)
+
+/**
+ * More continuation slots follow in the RX ring for this multi-buffer MPDU (`skb_add_rx_frag`).
+ */
+#define SFA28_RX_RING_FLAG_MORE (1 << 17)
 
 #define SFA28_RX_RING_LEN_MASK 65535
 
@@ -967,7 +973,7 @@ struct sfa28_phy_mac_init_req {
 };
 
 /**
- * Inline payload for [`opcode::PHY_MAC_INIT`] responses (`24 B`).
+ * Inline payload for [`opcode::PHY_MAC_INIT`] responses (`32 B`).
  */
 struct sfa28_phy_mac_init_resp {
   uint32_t mac_ver1;
@@ -976,6 +982,18 @@ struct sfa28_phy_mac_init_resp {
   uint32_t mdm_hdmversion;
   uint32_t riu_version;
   uint32_t encr_ram_cfg;
+  /**
+   * Per-band maximum TX MPDU payload bytes (excluding 4-byte hardware FCS).
+   */
+  uint16_t max_tx_mpdu_len;
+  /**
+   * Per-band maximum RX MPDU payload bytes (excluding 4-byte hardware FCS).
+   */
+  uint16_t max_rx_mpdu_len;
+  /**
+   * Per-band SHRAM TX AC1 (BE) byte-ring capacity in bytes.
+   */
+  uint32_t shram_tx_be_bytes;
 };
 
 /**
@@ -1485,7 +1503,7 @@ static_assert(sizeof(struct sfa28_cache_test_resp) == 16);
 static_assert(sizeof(struct sfa28_load_phy_ram_req) == 4);
 static_assert(sizeof(struct sfa28_load_phy_ram_resp) == 8);
 static_assert(sizeof(struct sfa28_phy_mac_init_req) == 24);
-static_assert(sizeof(struct sfa28_phy_mac_init_resp) == 24);
+static_assert(sizeof(struct sfa28_phy_mac_init_resp) == 32);
 static_assert(sizeof(struct sfa28_set_channel_req) == 12);
 static_assert(sizeof(struct sfa28_set_channel_resp) == 8);
 static_assert(sizeof(struct sfa28_set_rx_config_req) == 12);

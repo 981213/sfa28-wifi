@@ -1236,6 +1236,21 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 	}
 }
 
+static bool sfa28_ops_can_aggregate_in_amsdu(struct ieee80211_hw *hw,
+					     struct sk_buff *head,
+					     struct sk_buff *skb)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	/*
+	 * Reserve margin for 802.11 QoS header, CCMP IV, and A-MSDU subframe
+	 * header/padding so the assembled MPDU stays within firmware's per-band
+	 * max_tx_mpdu_len (4095 B LB / 7991 B HB).
+	 */
+	return head->len + skb->len + 64U <= sdev->max_tx_mpdu_len;
+}
+
 static void sfa28_ops_reconfig_complete(struct ieee80211_hw *hw,
 					enum ieee80211_reconfig_type reconfig_type)
 {
@@ -1269,6 +1284,7 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.sta_state = sfa28_ops_sta_state,
 	.sta_pre_rcu_remove = sfa28_ops_sta_pre_rcu_remove,
 	.ampdu_action = sfa28_ops_ampdu_action,
+	.can_aggregate_in_amsdu = sfa28_ops_can_aggregate_in_amsdu,
 	.conf_tx = sfa28_ops_conf_tx,
 	.get_tsf = sfa28_ops_get_tsf,
 	.set_tsf = sfa28_ops_set_tsf,
@@ -1308,6 +1324,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	hw->queues = 4;
 	hw->max_rates = 4;
 	hw->max_rate_tries = 7;
+	hw->max_tx_fragments = SFA28_TX_MAX_SEGS;
 	hw->max_tx_aggregation_subframes = SFA28_TX_MAX_BA_WIN;
 	hw->max_rx_aggregation_subframes = SFA28_TX_MAX_BA_WIN;
 	hw->sta_data_size = sizeof(struct sfa28_sta);
@@ -1317,10 +1334,11 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 				     BIT(NL80211_IFTYPE_MONITOR);
 
 	/*
-	 * Slice 7b SoftMAC: hardware AES-CCMP-128 Key RAM offload + MFP/PMF
-	 * (broadcast BIP AES-CMAC-128 offloaded to mac80211 software) +
-	 * 64-frame RX/TX A-MPDU aggregation with firmware-internal BAW retries
-	 * and minstrel_ht rate control.
+	 * SoftMAC capabilities: hardware AES-CCMP-128 Key RAM offload + MFP/PMF
+	 * (broadcast BIP AES-CMAC-128 in mac80211 software), 64-frame RX/TX
+	 * A-MPDU aggregation with firmware-internal BAW retries, fast TX path,
+	 * zero-copy frag_list TX A-MSDU (and A-MSDU inside A-MPDU), and
+	 * minstrel_ht rate control.
 	 * Note: MAC HW v10 strips the 4-byte FCS before writing RxHd::frmlen, so
 	 * IEEE80211_HW_RX_INCLUDES_FCS must NOT be set.
 	 */
@@ -1328,6 +1346,11 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
+	ieee80211_hw_set(hw, SUPPORTS_CLONED_SKBS);
+	ieee80211_hw_set(hw, TX_AMSDU);
+	ieee80211_hw_set(hw, TX_FRAG_LIST);
+	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
 
 	sband = devm_kzalloc(sdev->dev, sizeof(*sband), GFP_KERNEL);

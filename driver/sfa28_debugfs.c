@@ -307,9 +307,10 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 		   le32_to_cpu(hdr.rx_prod), le32_to_cpu(hdr.rx_cons),
 		   le32_to_cpu(hdr.rx_reap), le32_to_cpu(hdr.rx_headroom),
 		   le32_to_cpu(hdr.rx_buf_size), le32_to_cpu(hdr.rx_active));
-	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu sta_matched=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
+	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu sta_matched=%llu multi_frag=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
 		   sdev->rx.host_rx_packets, sdev->rx.host_rx_bytes,
 		   sdev->rx.host_rx_decrypted, sdev->rx.host_rx_sta_matched,
+		   sdev->rx.host_rx_multi_frag,
 		   sdev->rx.host_rx_drops_alloc, sdev->rx.host_rx_drops_trunc,
 		   sdev->rx.host_rx_bad_id);
 

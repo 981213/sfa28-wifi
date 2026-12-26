@@ -123,16 +123,23 @@ struct sfa28_rx_ring {
 	struct sfa28_rx_slot slots[SFA28_RX_RING_SIZE];
 	u32 alloc_size;
 	u32 payload_cap;
+	u32 cont_cap;
 	u32 reap_idx;
 	u32 refill_idx;
 	bool running;
 	bool deferred_cleanup;
+
+	/* In-progress multi-slot RX skb reassembly state (NAPI-only) */
+	struct sk_buff *frag_skb;
+	u8 frag_sta_idx;
+	bool frag_drop;
 
 	/* Host-side RX telemetry counters */
 	u64 host_rx_packets;
 	u64 host_rx_bytes;
 	u64 host_rx_decrypted;
 	u64 host_rx_sta_matched;
+	u64 host_rx_multi_frag;
 	u32 host_rx_drops_alloc;
 	u32 host_rx_drops_trunc;
 	u32 host_rx_bad_id;
@@ -323,6 +330,9 @@ struct sfa28_dev {
 	u8 cur_bw;
 	u32 cur_filter_flags;
 	struct sfa28_phy_mac_init_resp hw_info;
+	u16 max_tx_mpdu_len;
+	u16 max_rx_mpdu_len;
+	u32 shram_tx_be_bytes;
 	struct ieee80211_sta __rcu *peers[SFA28_MAX_PEERS];
 	u32 next_sta_gen;
 	const struct ieee80211_key_conf *gtk_conf[4];

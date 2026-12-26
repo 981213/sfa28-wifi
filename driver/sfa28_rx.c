@@ -129,6 +129,13 @@ static void sfa28_rx_ring_clear_all(struct sfa28_dev *sdev)
 		}
 	}
 
+	if (rx->frag_skb) {
+		dev_kfree_skb_any(rx->frag_skb);
+		rx->frag_skb = NULL;
+	}
+	rx->frag_sta_idx = SFA28_STA_IDX_NONE;
+	rx->frag_drop = false;
+
 	rx->reap_idx = 0;
 	rx->refill_idx = 0;
 }
@@ -256,10 +263,40 @@ void sfa28_rx_reset_prof(struct sfa28_dev *sdev)
 	rx->prof_napi_resched_race = 0;
 }
 
+static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
+				 u8 sta_idx, struct list_head *rx_list)
+{
+	struct sfa28_rx_ring *rx = &sdev->rx;
+	struct ieee80211_sta *pubsta = NULL;
+
+	rx->host_rx_packets++;
+	rx->host_rx_bytes += skb->len;
+
+	rcu_read_lock();
+	if (sta_idx < SFA28_MAX_PEERS && !READ_ONCE(sdev->mon_count)) {
+		pubsta = rcu_dereference(sdev->peers[sta_idx]);
+		/*
+		 * Guard against sta_idx slot reuse ABA while this RX completion
+		 * was queued in the ring (802.11 header is linear in slot 0).
+		 */
+		if (pubsta &&
+		    (skb_headlen(skb) < offsetofend(struct ieee80211_hdr, addr2) ||
+		     !ether_addr_equal(pubsta->addr,
+				       ((const struct ieee80211_hdr *)skb->data)->addr2)))
+			pubsta = NULL;
+	}
+	if (pubsta)
+		rx->host_rx_sta_matched++;
+	ieee80211_rx_list(sdev->hw, pubsta, skb, rx_list);
+	rcu_read_unlock();
+}
+
 static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
 	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
+	struct sk_buff *gro_skb, *tmp;
+	LIST_HEAD(rx_list);
 	int tx_done = 0;
 	int rx_done = 0;
 	int work_done;
@@ -274,7 +311,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 
 	/*
 	 * Share a single NAPI context for TX completions (ieee80211_tx_status_skb)
-	 * and RX delivery (ieee80211_rx_napi) so mac80211's BH serialization
+	 * and RX delivery (ieee80211_rx_list) so mac80211's BH serialization
 	 * requirement holds across SMP VPEs without a tasklet bounce.
 	 */
 	if (READ_ONCE(sdev->tx.running))
@@ -303,7 +340,8 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		struct sfa28_rx_slot *slot;
 		struct page *page;
 		dma_addr_t dma;
-		u16 frm_len;
+		u16 seg_len;
+		bool more, trunc;
 
 		len_flags = iram_rd32(sdev,
 				      off + offsetof(struct sfa28_rx_ring_desc, len_flags));
@@ -318,16 +356,60 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		slot->dma = 0;
 		rx->reap_idx = idx + 1;
 
+		seg_len = (u16)(len_flags & SFA28_RX_RING_LEN_MASK);
+		more = !!(len_flags & SFA28_RX_RING_FLAG_MORE);
+		trunc = !!(len_flags & SFA28_RX_RING_FLAG_TRUNCATED);
+
 		if (unlikely(!page)) {
 			rx->host_rx_bad_id++;
+			if (rx->frag_skb) {
+				dev_kfree_skb_any(rx->frag_skb);
+				rx->frag_skb = NULL;
+			}
+			rx->frag_drop = more;
 			continue;
 		}
 
-		frm_len = (u16)(len_flags & SFA28_RX_RING_LEN_MASK);
-		if (frm_len == 0 || frm_len > rx->payload_cap ||
-		    (len_flags & SFA28_RX_RING_FLAG_TRUNCATED)) {
+		if (unlikely(rx->frag_drop)) {
+			page_pool_recycle_direct(rx->pool, page);
+			if (!more)
+				rx->frag_drop = false;
+			rx_done++;
+			continue;
+		}
+
+		if (rx->frag_skb) {
+			/* Continuation page (offset 0, up to cont_cap bytes). */
+			if (unlikely(seg_len == 0 || seg_len > rx->cont_cap ||
+				     trunc ||
+				     skb_shinfo(rx->frag_skb)->nr_frags >= MAX_SKB_FRAGS)) {
+				rx->host_rx_drops_trunc++;
+				page_pool_recycle_direct(rx->pool, page);
+				dev_kfree_skb_any(rx->frag_skb);
+				rx->frag_skb = NULL;
+				rx->frag_drop = more;
+			} else {
+				dma_sync_single_for_cpu(sdev->dev, dma, seg_len,
+							DMA_FROM_DEVICE);
+				skb_add_rx_frag(rx->frag_skb,
+						skb_shinfo(rx->frag_skb)->nr_frags,
+						page, 0, seg_len,
+						rx->alloc_size);
+				if (!more) {
+					struct sk_buff *skb = rx->frag_skb;
+					u8 sta_idx = rx->frag_sta_idx;
+
+					rx->frag_skb = NULL;
+					rx->host_rx_multi_frag++;
+					sfa28_rx_deliver_skb(sdev, skb, sta_idx,
+							     &rx_list);
+				}
+			}
+		} else if (unlikely(seg_len == 0 || seg_len > rx->payload_cap ||
+				    trunc)) {
 			rx->host_rx_drops_trunc++;
 			page_pool_recycle_direct(rx->pool, page);
+			rx->frag_drop = more;
 		} else {
 			struct sfa28_rx_done_desc desc;
 			struct sk_buff *skb;
@@ -340,59 +422,37 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 
 			dma_sync_single_for_cpu(sdev->dev,
 						dma + SFA28_RX_HEADROOM,
-						frm_len, DMA_FROM_DEVICE);
+						seg_len, DMA_FROM_DEVICE);
 
 			skb = napi_build_skb(va, rx->alloc_size);
 			if (unlikely(!skb)) {
 				rx->host_rx_drops_alloc++;
 				page_pool_recycle_direct(rx->pool, page);
+				rx->frag_drop = more;
 			} else {
-				struct sk_buff *gro_skb, *tmp;
-				LIST_HEAD(rx_list);
-
 				skb_mark_for_recycle(skb);
 				skb_reserve(skb, SFA28_RX_HEADROOM);
-				skb_put(skb, frm_len);
+				skb_put(skb, seg_len);
 				sfa28_fill_rx_status(sdev,
 						     IEEE80211_SKB_RXCB(skb),
 						     &desc);
-				rx->host_rx_packets++;
-				rx->host_rx_bytes += frm_len;
-
-				rcu_read_lock();
-				{
-					struct ieee80211_sta *pubsta = NULL;
-
-					if (desc.sta_idx < SFA28_MAX_PEERS &&
-					    !READ_ONCE(sdev->mon_count)) {
-						pubsta = rcu_dereference(
-							sdev->peers[desc.sta_idx]);
-						/*
-						 * Guard against sta_idx slot reuse ABA while
-						 * this RX completion was queued in the ring.
-						 */
-						if (pubsta &&
-						    (frm_len < offsetofend(struct ieee80211_hdr, addr2) ||
-						     !ether_addr_equal(pubsta->addr,
-								       ((const struct ieee80211_hdr *)skb->data)->addr2)))
-							pubsta = NULL;
-					}
-					if (pubsta)
-						rx->host_rx_sta_matched++;
-					ieee80211_rx_list(sdev->hw, pubsta,
-							  skb, &rx_list);
-				}
-				rcu_read_unlock();
-
-				list_for_each_entry_safe(gro_skb, tmp,
-							 &rx_list, list) {
-					skb_list_del_init(gro_skb);
-					napi_gro_receive(napi, gro_skb);
+				if (more) {
+					rx->frag_skb = skb;
+					rx->frag_sta_idx = desc.sta_idx;
+				} else {
+					sfa28_rx_deliver_skb(sdev, skb,
+							     desc.sta_idx,
+							     &rx_list);
 				}
 			}
 		}
 
 		rx_done++;
+	}
+
+	list_for_each_entry_safe(gro_skb, tmp, &rx_list, list) {
+		skb_list_del_init(gro_skb);
+		napi_gro_receive(napi, gro_skb);
 	}
 
 	if (rx_done > 0) {
@@ -491,6 +551,7 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 	rx->alloc_size = alloc_size;
 	rx->payload_cap = round_down(alloc_size - SFA28_RX_HEADROOM - tailroom,
 				     64U);
+	rx->cont_cap = rx->payload_cap + SFA28_RX_HEADROOM;
 
 	rx->napi_dev = alloc_netdev_dummy(0);
 	if (!rx->napi_dev)
@@ -570,7 +631,8 @@ int sfa28_rx_start(struct sfa28_dev *sdev)
 	iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_headroom),
 		  SFA28_RX_HEADROOM);
 	iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_buf_size),
-		  rx->payload_cap);
+		  min_t(u32, sdev->max_rx_mpdu_len,
+			rx->payload_cap + 2U * rx->cont_cap));
 	wmb();
 
 	posted = sfa28_rx_refill_ring(sdev);
