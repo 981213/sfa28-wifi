@@ -315,6 +315,9 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 				rx->host_rx_drops_alloc++;
 				page_pool_recycle_direct(rx->pool, page);
 			} else {
+				struct sk_buff *gro_skb, *tmp;
+				LIST_HEAD(rx_list);
+
 				skb_mark_for_recycle(skb);
 				skb_reserve(skb, SFA28_RX_HEADROOM);
 				skb_put(skb, frm_len);
@@ -323,7 +326,37 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 						     &desc);
 				rx->host_rx_packets++;
 				rx->host_rx_bytes += frm_len;
-				ieee80211_rx_napi(sdev->hw, NULL, skb, napi);
+
+				rcu_read_lock();
+				{
+					struct ieee80211_sta *pubsta = NULL;
+
+					if (desc.sta_idx < SFA28_MAX_PEERS &&
+					    !READ_ONCE(sdev->mon_count)) {
+						pubsta = rcu_dereference(
+							sdev->peers[desc.sta_idx]);
+						/*
+						 * Guard against sta_idx slot reuse ABA while
+						 * this RX completion was queued in the ring.
+						 */
+						if (pubsta &&
+						    (frm_len < offsetofend(struct ieee80211_hdr, addr2) ||
+						     !ether_addr_equal(pubsta->addr,
+								       ((const struct ieee80211_hdr *)skb->data)->addr2)))
+							pubsta = NULL;
+					}
+					if (pubsta)
+						rx->host_rx_sta_matched++;
+					ieee80211_rx_list(sdev->hw, pubsta,
+							  skb, &rx_list);
+				}
+				rcu_read_unlock();
+
+				list_for_each_entry_safe(gro_skb, tmp,
+							 &rx_list, list) {
+					skb_list_del_init(gro_skb);
+					napi_gro_receive(napi, gro_skb);
+				}
 			}
 		}
 

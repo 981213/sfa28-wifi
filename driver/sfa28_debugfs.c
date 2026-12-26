@@ -7,7 +7,8 @@
  *     - cache_test : read runs bidirectional 64B D-Cache streaming DDR tests
  *     - rx_stats   : read prints host/IRAM/firmware RX & MAC MIB counters
  *     - tx_stats   : read prints host/firmware per-AC TX & MAC MIB counters
- *     - keys       : read prints active hardware Key RAM slots
+ *     - keys       : read prints firmware-authoritative active Key RAM slots
+ *     - peers      : read prints firmware PeerTable entries, capabilities & QoS SNs
  *     - fault_test : write "exc"|"0" or "panic"|"1" triggers CMD_FAULT_TEST
  *     - crash_dump : read prints captured CrashDump registers & panic string
  *     - status     : read prints IRAM header & ring counters
@@ -306,9 +307,9 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 		   le32_to_cpu(hdr.rx_prod), le32_to_cpu(hdr.rx_cons),
 		   le32_to_cpu(hdr.rx_reap), le32_to_cpu(hdr.rx_headroom),
 		   le32_to_cpu(hdr.rx_buf_size), le32_to_cpu(hdr.rx_active));
-	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
+	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu sta_matched=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
 		   sdev->rx.host_rx_packets, sdev->rx.host_rx_bytes,
-		   sdev->rx.host_rx_decrypted,
+		   sdev->rx.host_rx_decrypted, sdev->rx.host_rx_sta_matched,
 		   sdev->rx.host_rx_drops_alloc, sdev->rx.host_rx_drops_trunc,
 		   sdev->rx.host_rx_bad_id);
 
@@ -437,6 +438,15 @@ static int sfa28_dbg_keys_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_keys);
+
+static int sfa28_dbg_peers_show(struct seq_file *s, void *unused)
+{
+	struct sfa28_dev *sdev = s->private;
+
+	sfa28_sec_dump_peers(sdev, s);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_peers);
 
 static ssize_t sfa28_dbg_fault_write(struct file *file,
 				     const char __user *ubuf,
@@ -599,6 +609,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_tx_stats_fops);
 	debugfs_create_file("keys", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_keys_fops);
+	debugfs_create_file("peers", 0444, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_peers_fops);
 	debugfs_create_file("fault_test", 0200, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_fault_fops);
 	debugfs_create_file("crash_dump", 0444, sdev->dbg_dir, sdev,

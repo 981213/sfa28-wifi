@@ -462,36 +462,195 @@ int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out)
 	return 0;
 }
 
-int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 key_idx, u8 cipher,
-		      u8 vif_idx, u8 flags, const u8 *mac_addr,
-		      const u8 *key_data, u8 key_len)
+static int sfa28_fw_status_to_errno(s16 st)
+{
+	switch (st) {
+	case 0:
+		return 0;
+	case -2:
+		return -ENOENT;
+	case -5:
+		return -EIO;
+	case -16:
+		return -EBUSY;
+	case -17:
+		return -EEXIST;
+	case -22:
+		return -EINVAL;
+	case -28:
+		return -ENOSPC;
+	case -71:
+		return -EPROTO;
+	case -95:
+		return -EOPNOTSUPP;
+	case -110:
+		return -ETIMEDOUT;
+	default:
+		return -EIO;
+	}
+}
+
+int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 vif_idx, u8 sta_idx,
+		      u8 key_id, u8 cipher, u8 flags, const u8 *key_data,
+		      u8 key_len, u8 *hw_key_idx_out)
 {
 	struct sfa28_set_key_req req;
+	struct sfa28_set_key_resp kr;
 	struct sfa28_resp_desc resp;
 	s16 st;
 	int ret;
 
 	memset(&req, 0, sizeof(req));
 	req.op = op;
-	req.key_idx = key_idx;
-	req.cipher = cipher;
 	req.vif_idx = vif_idx;
+	req.sta_idx = sta_idx;
+	req.key_id = key_id;
+	req.cipher = cipher;
 	req.flags = flags;
 	req.key_len = key_len;
-	if (mac_addr)
-		memcpy(req.mac_addr, mac_addr, ETH_ALEN);
-	else
-		eth_broadcast_addr(req.mac_addr);
 	if (key_data && key_len > 0) {
 		if (key_len > sizeof(req.key))
 			return -EINVAL;
 		memcpy(req.key, key_data, key_len);
 	}
 
+	memset(&resp, 0, sizeof(resp));
 	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_KEY, &req, sizeof(req),
 			     &resp, SFA28_RPC_TIMEOUT_MS);
 	if (ret)
 		return ret;
 	st = (s16)le16_to_cpu(resp.status);
-	return st ? -EIO : 0;
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+	if (hw_key_idx_out && le16_to_cpu(resp.inline_len) >= sizeof(kr)) {
+		memcpy(&kr, resp.payload, sizeof(kr));
+		*hw_key_idx_out = kr.hw_key_idx;
+	}
+	return 0;
+}
+
+int sfa28_phy_sta_add(struct sfa28_dev *sdev,
+		      const struct sfa28_sta_add_req *req,
+		      u8 *sta_idx_out, u8 *hw_key_idx_out)
+{
+	struct sfa28_sta_add_resp sr;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_STA_ADD, req, sizeof(*req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+	if (le16_to_cpu(resp.inline_len) < sizeof(sr))
+		return -EIO;
+
+	memcpy(&sr, resp.payload, sizeof(sr));
+	if (sr.sta_idx >= SFA28_MAX_PEERS)
+		return -EIO;
+	if (sta_idx_out)
+		*sta_idx_out = sr.sta_idx;
+	if (hw_key_idx_out)
+		*hw_key_idx_out = sr.hw_key_idx;
+	return 0;
+}
+
+int sfa28_phy_sta_update(struct sfa28_dev *sdev,
+			 const struct sfa28_sta_update_req *req)
+{
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_STA_UPDATE, req, sizeof(*req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return sfa28_fw_status_to_errno(st);
+}
+
+int sfa28_phy_sta_del(struct sfa28_dev *sdev, u8 sta_idx, u8 vif_idx,
+		      u8 *deleted_out)
+{
+	struct sfa28_sta_del_req req;
+	struct sfa28_sta_del_resp dr;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.sta_idx = sta_idx;
+	req.vif_idx = vif_idx;
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_STA_DEL, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+	if (deleted_out && le16_to_cpu(resp.inline_len) >= sizeof(dr)) {
+		memcpy(&dr, resp.payload, sizeof(dr));
+		*deleted_out = dr.deleted_count;
+	}
+	return 0;
+}
+
+int sfa28_phy_get_peer_summary(struct sfa28_dev *sdev,
+			       struct sfa28_get_peer_summary_resp *out)
+{
+	struct sfa28_get_peer_info_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.sta_idx = SFA28_STA_IDX_NONE;
+	req.vif_idx = 0;
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_PEER_INFO, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+	if (le16_to_cpu(resp.inline_len) < sizeof(*out))
+		return -EIO;
+	memcpy(out, resp.payload, sizeof(*out));
+	return 0;
+}
+
+int sfa28_phy_get_peer_info(struct sfa28_dev *sdev, u8 sta_idx,
+			    struct sfa28_get_peer_info_resp *out)
+{
+	struct sfa28_get_peer_info_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.sta_idx = sta_idx;
+	req.vif_idx = 0;
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_PEER_INFO, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+	if (le16_to_cpu(resp.inline_len) < sizeof(*out))
+		return -EIO;
+	memcpy(out, resp.payload, sizeof(*out));
+	return 0;
 }

@@ -254,7 +254,7 @@ static void sfa28_ops_tx(struct ieee80211_hw *hw,
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 
-	sfa28_tx_submit(priv->sdev, skb);
+	sfa28_tx_submit(priv->sdev, control ? control->sta : NULL, skb);
 }
 
 static int sfa28_ops_start(struct ieee80211_hw *hw)
@@ -703,6 +703,80 @@ static int sfa28_ops_conf_tx(struct ieee80211_hw *hw,
 	return ret;
 }
 
+static void sfa28_fill_peer_caps(const struct ieee80211_sta *sta,
+				 enum ieee80211_sta_state state,
+				 u16 *flags_out, u32 *max_ampdu_out,
+				 u8 *spacing_out, u8 *max_bw_out,
+				 u8 *rx_nss_out)
+{
+	const struct ieee80211_sta_ht_cap *ht = &sta->deflink.ht_cap;
+	const struct ieee80211_sta_vht_cap *vht = &sta->deflink.vht_cap;
+	u16 flags = 0;
+	u32 max_ampdu = 0;
+	u8 spacing = 0;
+	u8 max_bw = SFA28_BW_20;
+	u8 rx_nss = clamp_t(u8, sta->deflink.rx_nss, 1U, 2U);
+
+	if (sta->wme)
+		flags |= SFA28_PEER_FLAG_QOS;
+	if (sta->mfp)
+		flags |= SFA28_PEER_FLAG_MFP;
+	if (state >= IEEE80211_STA_ASSOC)
+		flags |= SFA28_PEER_FLAG_ASSOC;
+	if (state >= IEEE80211_STA_AUTHORIZED)
+		flags |= SFA28_PEER_FLAG_AUTHORIZED;
+
+	if (ht->ht_supported) {
+		flags |= SFA28_PEER_FLAG_HT;
+		max_ampdu = (1U << (13U + (ht->ampdu_factor & 0x3U))) - 1U;
+		spacing = ht->ampdu_density & 0x7U;
+	}
+	if (vht->vht_supported) {
+		u32 vht_exp =
+			(vht->cap &
+			 IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
+			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
+		u32 vht_max = (1U << (13U + min_t(u32, vht_exp, 7U))) - 1U;
+
+		flags |= SFA28_PEER_FLAG_VHT;
+		if (vht_max > max_ampdu)
+			max_ampdu = vht_max;
+	}
+
+	switch (sta->deflink.bandwidth) {
+	case IEEE80211_STA_RX_BW_80:
+	case IEEE80211_STA_RX_BW_160:
+		max_bw = SFA28_BW_80;
+		break;
+	case IEEE80211_STA_RX_BW_40:
+		max_bw = SFA28_BW_40;
+		break;
+	default:
+		max_bw = SFA28_BW_20;
+		break;
+	}
+
+	*flags_out = flags;
+	*max_ampdu_out = max_ampdu;
+	*spacing_out = spacing;
+	*max_bw_out = max_bw;
+	*rx_nss_out = rx_nss;
+}
+
+static void sfa28_ops_sta_pre_rcu_remove(struct ieee80211_hw *hw,
+					 struct ieee80211_vif *vif,
+					 struct ieee80211_sta *sta)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+	if (sta_idx < SFA28_MAX_PEERS &&
+	    rcu_access_pointer(sdev->peers[sta_idx]) == sta)
+		rcu_assign_pointer(sdev->peers[sta_idx], NULL);
+}
+
 static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 			       struct ieee80211_vif *vif,
 			       struct ieee80211_sta *sta,
@@ -711,27 +785,177 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	int ret = 0;
 
 	mutex_lock(&sdev->mac_lock);
+
 	if (old_state == IEEE80211_STA_NOTEXIST &&
 	    new_state == IEEE80211_STA_NONE) {
-		sfa28_sec_sta_init(sta);
+		struct sfa28_sta_add_req req;
+		u16 pflags;
+		u32 max_ampdu;
+		u8 spacing, max_bw, rx_nss;
+		u8 sta_idx = SFA28_STA_IDX_NONE;
+		u8 hw_slot = SFA28_KEY_IDX_NONE;
+
+		WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
+		ssta->vif_idx = 0;
+		ssta->ptk_conf = NULL;
+
+		if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
+			mutex_unlock(&sdev->mac_lock);
+			return -EIO;
+		}
+		if (sdev->active_vif != vif) {
+			mutex_unlock(&sdev->mac_lock);
+			return -EINVAL;
+		}
+
+		sfa28_fill_peer_caps(sta, new_state, &pflags, &max_ampdu,
+				     &spacing, &max_bw, &rx_nss);
+		memset(&req, 0, sizeof(req));
+		req.vif_idx = 0;
+		req.min_mpdu_spacing = spacing;
+		req.max_bw = max_bw;
+		req.rx_nss = rx_nss;
+		ether_addr_copy(req.mac_addr, sta->addr);
+		req.aid = cpu_to_le16(sta->aid);
+		req.flags = cpu_to_le16(pflags);
+		req.max_ampdu_len = cpu_to_le32(max_ampdu);
+
+		ret = sfa28_phy_sta_add(sdev, &req, &sta_idx, &hw_slot);
+		if (ret) {
+			dev_err(sdev->dev,
+				"%s: STA_ADD failed for %pM: %d\n",
+				sdev->cfg->name, sta->addr, ret);
+			mutex_unlock(&sdev->mac_lock);
+			return ret;
+		}
+
+		WRITE_ONCE(ssta->sta_idx, sta_idx);
+		rcu_assign_pointer(sdev->peers[sta_idx], sta);
+		dev_info(sdev->dev,
+			 "%s: STA %pM added (sta_idx=%u hw_slot=%u)\n",
+			 sdev->cfg->name, sta->addr, sta_idx, hw_slot);
+		mutex_unlock(&sdev->mac_lock);
+		return 0;
 	}
+
 	if (old_state < IEEE80211_STA_ASSOC && new_state >= IEEE80211_STA_ASSOC) {
+		u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+		if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
+		    !READ_ONCE(sdev->crashed)) {
+			struct sfa28_sta_update_req req;
+			u16 pflags;
+			u32 max_ampdu;
+			u8 spacing, max_bw, rx_nss;
+
+			sfa28_fill_peer_caps(sta, new_state, &pflags, &max_ampdu,
+					     &spacing, &max_bw, &rx_nss);
+			memset(&req, 0, sizeof(req));
+			req.sta_idx = sta_idx;
+			req.min_mpdu_spacing = spacing;
+			req.max_bw = max_bw;
+			req.rx_nss = rx_nss;
+			req.changed_mask = cpu_to_le32(SFA28_STA_CHG_FLAGS |
+						       SFA28_STA_CHG_AID |
+						       SFA28_STA_CHG_AMPDU |
+						       SFA28_STA_CHG_PHY);
+			req.flags = cpu_to_le16(pflags);
+			req.aid = cpu_to_le16(sta->aid);
+			req.max_ampdu_len = cpu_to_le32(max_ampdu);
+			ret = sfa28_phy_sta_update(sdev, &req);
+			if (ret)
+				dev_warn(sdev->dev,
+					 "%s: STA_UPDATE(assoc) failed for %pM (sta_idx=%u): %d\n",
+					 sdev->cfg->name, sta->addr, sta_idx,
+					 ret);
+		}
 		sdev->assoc_sta_count++;
-		dev_info(sdev->dev, "%s: STA %pM associated (aid=%u, total=%u)\n",
-			 sdev->cfg->name, sta->addr, sta->aid,
-			 sdev->assoc_sta_count);
+		dev_info(sdev->dev,
+			 "%s: STA %pM associated (sta_idx=%u aid=%u total=%u)\n",
+			 sdev->cfg->name, sta->addr, READ_ONCE(ssta->sta_idx),
+			 sta->aid, sdev->assoc_sta_count);
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
-		sfa28_sec_sta_cleanup_locked(sdev, sta);
+		u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+		if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
+		    !READ_ONCE(sdev->crashed)) {
+			struct sfa28_sta_update_req req;
+			u16 pflags;
+			u32 max_ampdu;
+			u8 spacing, max_bw, rx_nss;
+
+			sfa28_fill_peer_caps(sta, new_state, &pflags, &max_ampdu,
+					     &spacing, &max_bw, &rx_nss);
+			memset(&req, 0, sizeof(req));
+			req.sta_idx = sta_idx;
+			req.changed_mask = cpu_to_le32(SFA28_STA_CHG_FLAGS |
+						       SFA28_STA_CHG_AID);
+			req.flags = cpu_to_le16(pflags);
+			req.aid = 0;
+			sfa28_phy_sta_update(sdev, &req);
+		}
 		if (sdev->assoc_sta_count > 0)
 			sdev->assoc_sta_count--;
-		dev_info(sdev->dev, "%s: STA %pM disassociated (total=%u)\n",
-			 sdev->cfg->name, sta->addr, sdev->assoc_sta_count);
+		dev_info(sdev->dev,
+			 "%s: STA %pM disassociated (sta_idx=%u total=%u)\n",
+			 sdev->cfg->name, sta->addr, sta_idx,
+			 sdev->assoc_sta_count);
+	} else if ((old_state == IEEE80211_STA_ASSOC &&
+		    new_state == IEEE80211_STA_AUTHORIZED) ||
+		   (old_state == IEEE80211_STA_AUTHORIZED &&
+		    new_state == IEEE80211_STA_ASSOC)) {
+		u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+		if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
+		    !READ_ONCE(sdev->crashed)) {
+			struct sfa28_sta_update_req req;
+			u16 pflags;
+			u32 max_ampdu;
+			u8 spacing, max_bw, rx_nss;
+
+			sfa28_fill_peer_caps(sta, new_state, &pflags, &max_ampdu,
+					     &spacing, &max_bw, &rx_nss);
+			memset(&req, 0, sizeof(req));
+			req.sta_idx = sta_idx;
+			req.changed_mask = cpu_to_le32(SFA28_STA_CHG_FLAGS);
+			req.flags = cpu_to_le16(pflags);
+			sfa28_phy_sta_update(sdev, &req);
+		}
 	}
-	if (new_state == IEEE80211_STA_NOTEXIST)
-		sfa28_sec_sta_cleanup_locked(sdev, sta);
+
+	if (new_state == IEEE80211_STA_NOTEXIST) {
+		u8 sta_idx = READ_ONCE(ssta->sta_idx);
+		bool cleared_late = false;
+
+		if (sta_idx < SFA28_MAX_PEERS) {
+			if (rcu_access_pointer(sdev->peers[sta_idx]) == sta) {
+				rcu_assign_pointer(sdev->peers[sta_idx], NULL);
+				cleared_late = true;
+			}
+			if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
+			    !READ_ONCE(sdev->crashed)) {
+				int dret = sfa28_phy_sta_del(sdev, sta_idx,
+							     ssta->vif_idx,
+							     NULL);
+				dev_info(sdev->dev,
+					 "%s: STA %pM removed (sta_idx=%u ret=%d)\n",
+					 sdev->cfg->name, sta->addr, sta_idx,
+					 dret);
+			}
+			WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
+			ssta->ptk_conf = NULL;
+		}
+		mutex_unlock(&sdev->mac_lock);
+		if (cleared_late)
+			synchronize_rcu();
+		return 0;
+	}
+
 	mutex_unlock(&sdev->mac_lock);
 	return 0;
 }
@@ -877,6 +1101,7 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.set_key = sfa28_sec_set_key,
 	.set_tim = sfa28_ops_set_tim,
 	.sta_state = sfa28_ops_sta_state,
+	.sta_pre_rcu_remove = sfa28_ops_sta_pre_rcu_remove,
 	.conf_tx = sfa28_ops_conf_tx,
 	.get_tsf = sfa28_ops_get_tsf,
 	.set_tsf = sfa28_ops_set_tsf,
