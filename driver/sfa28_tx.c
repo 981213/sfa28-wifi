@@ -128,7 +128,7 @@ static inline void sfa28_tx_free_slot_locked(struct sfa28_tx_ac_ring *ring,
 
 static u32 sfa28_encode_rate_step(struct sfa28_dev *sdev,
 				  const struct ieee80211_tx_info *info,
-				  const struct ieee80211_tx_rate *r,
+				  struct ieee80211_tx_rate *r,
 				  bool no_ack, bool no_cck)
 {
 	bool is_hb = (sdev->cfg->band == SFA28_BAND_HB);
@@ -181,6 +181,29 @@ static u32 sfa28_encode_rate_step(struct sfa28_dev *sdev,
 		if (hw_rate <= 3U &&
 		    (hw_rate == 0U || !(r->flags & IEEE80211_TX_RC_USE_SHORT_PREAMBLE)))
 			word |= SFA28_RCX_PRE_TYPE_LONG_BIT;
+	}
+
+	{
+		u32 cur_bw = READ_ONCE(sdev->cur_bw);
+
+		if (bw > cur_bw) {
+			bw = cur_bw;
+			r->flags &= ~(IEEE80211_TX_RC_80_MHZ_WIDTH |
+				      IEEE80211_TX_RC_40_MHZ_WIDTH);
+			if (bw == 1U)
+				r->flags |= IEEE80211_TX_RC_40_MHZ_WIDTH;
+		}
+		/*
+		 * VHT 20 MHz 1SS/2SS forbids MCS 9 (valid range is MCS 0..8);
+		 * normalize unconditionally for both MAC HW and TX status.
+		 */
+		if (format_mod == SFA28_FMT_VHT && bw == 0U &&
+		    (mcs_idx & 0xFU) == 9U) {
+			u8 nss = ieee80211_rate_get_vht_nss(r);
+
+			mcs_idx = (mcs_idx & ~0xFU) | 8U;
+			ieee80211_rate_set_vht(r, 8, nss ? nss : 1);
+		}
 	}
 
 	if (!no_ack) {
@@ -454,7 +477,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	no_cck = !!(info->flags & IEEE80211_TX_CTL_NO_CCK_RATE);
 
 	for (i = 0; i < 4 && i < IEEE80211_TX_MAX_RATES; i++) {
-		const struct ieee80211_tx_rate *r = &info->control.rates[i];
+		struct ieee80211_tx_rate *r = &info->control.rates[i];
 		u32 step = sfa28_encode_rate_step(sdev, info, r, no_ack, no_cck);
 		u32 tries;
 
