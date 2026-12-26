@@ -16,11 +16,13 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0005_0000` adds Slice 6 Hardware Security & Rate Control: online `SET_KEY` RPC for MAC Core
- * v10 Key Storage RAM (AES-CCMP-128 PTK/GTK + reserved `NULL_SLOT = 79`), per-frame TX CCMP/LDPC/
- * STBC flags for `minstrel_ht`, and `rx_drops_decr_err` telemetry.
+ * `0x0006_0000` moves peer & Key Storage RAM slot management into firmware: adds `STA_ADD` /
+ * `STA_UPDATE` / `STA_DEL` / `GET_PEER_INFO` RPCs, refactors `SET_KEY` and `TxMetaDesc` to pass
+ * `(sta_idx, vif_idx, key_id, tid)` instead of raw hardware Key RAM slot indices, adds firmware
+ * per-`(sta_idx, tid)` QoS SN assignment (`SFA28_TX_FLAG_ASSIGN_QOS_SEQ`), and carries matched
+ * `(sta_idx, vif_idx)` back in `RxDoneDesc`.
  */
-#define SFA28_ABI_VERSION 327680
+#define SFA28_ABI_VERSION 393216
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -145,7 +147,7 @@
 #define SFA28_TX_RES_DMA_ERR 6
 
 /**
- * Per-frame TX request flags (`TxMetaDesc::tx_flags`).
+ * Per-frame TX request flags (`TxMetaDesc::tx_flags`, 16-bit).
  */
 #define SFA28_TX_FLAG_NO_ACK (1 << 0)
 
@@ -162,6 +164,25 @@
 #define SFA28_TX_FLAG_LDPC (1 << 6)
 
 #define SFA28_TX_FLAG_STBC (1 << 7)
+
+#define SFA28_TX_FLAG_ASSIGN_QOS_SEQ (1 << 8)
+
+#define SFA28_TX_FLAG_KEY_PAIRWISE (1 << 9)
+
+/**
+ * Packed bitfield layout of [`TxMetaDesc::vif_key_tid`].
+ */
+#define SFA28_TX_VIF_SHIFT 0
+
+#define SFA28_TX_VIF_MASK 3
+
+#define SFA28_TX_KEY_ID_SHIFT 2
+
+#define SFA28_TX_KEY_ID_MASK 12
+
+#define SFA28_TX_TID_SHIFT 4
+
+#define SFA28_TX_TID_MASK 240
 
 /**
  * Default hardware TX queue watchdog timeout in microseconds (`200 ms`).
@@ -269,6 +290,8 @@
 
 #define SFA28_FW_FEAT_HW_CRYPTO (1 << 6)
 
+#define SFA28_FW_FEAT_PEER_TABLE (1 << 7)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -309,6 +332,14 @@
 #define SFA28_CMD_GET_BCN_STATS 18
 
 #define SFA28_CMD_SET_KEY 19
+
+#define SFA28_CMD_STA_ADD 20
+
+#define SFA28_CMD_STA_UPDATE 21
+
+#define SFA28_CMD_STA_DEL 22
+
+#define SFA28_CMD_GET_PEER_INFO 23
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -480,16 +511,28 @@
 #define SFA28_RX_FLAG_TRUNCATED (1 << 9)
 
 /**
- * Sentinel value for [`RxDoneDesc::key_idx`] / [`TxMetaDesc::key_idx`] when no hardware Key RAM
- * entry matched or no hardware encryption is requested.
+ * Sentinel values for unmatched hardware Key RAM / Peer / VIF indices.
  */
 #define SFA28_KEY_IDX_NONE 255
+
+#define SFA28_STA_IDX_NONE 255
+
+#define SFA28_VIF_IDX_NONE 255
+
+/**
+ * Firmware Peer Table and VIF capacities aligned with MAC Core v10 Key Storage RAM.
+ */
+#define SFA28_MAX_PEERS 63
+
+#define SFA28_MAX_VIFS 4
+
+#define SFA28_NUM_QOS_TIDS 8
 
 /**
  * MAC Core v10 Key Storage RAM slot boundaries (`ENCR_RAM_CONFIG = 0x0004_4F10`).
  *
  * - `0..15`: 4 default/GTK keys per VIF (`vif_idx * 4 + keyid`)
- * - `16..78`: 63 pairwise STA PTK slots
+ * - `16..78`: 63 pairwise STA slots (`16 + sta_idx`, 1:1 with firmware `PeerTable`)
  * - `79`: permanently `cType = NULL` sentinel slot used for plaintext/SW-encrypted TX frames
  *   so software-encrypted (`Protected=1`) MPDUs never collide with an installed GTK in slot 0.
  */
@@ -498,6 +541,32 @@
 #define SFA28_KEY_STA_END 78
 
 #define SFA28_KEY_IDX_NULL_SLOT 79
+
+/**
+ * Peer capability and lifecycle state flags (`StaAddReq::flags` / `StaUpdateReq::flags`).
+ */
+#define SFA28_PEER_FLAG_QOS (1 << 0)
+
+#define SFA28_PEER_FLAG_HT (1 << 1)
+
+#define SFA28_PEER_FLAG_VHT (1 << 2)
+
+#define SFA28_PEER_FLAG_MFP (1 << 3)
+
+#define SFA28_PEER_FLAG_ASSOC (1 << 4)
+
+#define SFA28_PEER_FLAG_AUTHORIZED (1 << 5)
+
+/**
+ * `StaUpdateReq::changed_mask` bitfield selectors.
+ */
+#define SFA28_STA_CHG_FLAGS (1 << 0)
+
+#define SFA28_STA_CHG_AID (1 << 1)
+
+#define SFA28_STA_CHG_AMPDU (1 << 2)
+
+#define SFA28_STA_CHG_PHY (1 << 3)
 
 /**
  * Key management RPC operations (`SetKeyReq::op`).
@@ -642,7 +711,9 @@ struct sfa28_rx_done_desc {
   uint8_t nss;
   uint8_t key_idx;
   uint8_t decr_status;
-  uint32_t reserved;
+  uint8_t sta_idx;
+  uint8_t vif_idx;
+  uint16_t reserved;
 };
 
 /**
@@ -680,14 +751,14 @@ struct sfa28_tx_sg_seg {
  */
 struct sfa28_tx_meta_desc {
   uint16_t total_len;
+  uint16_t tx_flags;
   uint8_t nr_segs;
-  uint8_t tx_flags;
   uint8_t power_idx;
   uint8_t short_retry;
   uint8_t long_retry;
-  uint8_t key_idx;
+  uint8_t sta_idx;
+  uint8_t vif_key_tid;
   uint16_t rts_thresh;
-  uint16_t reserved0;
   uint32_t ext_segs_dma_addr;
   uint32_t rate_steps[4];
   struct sfa28_tx_sg_seg segs[SFA28_TX_INLINE_SEGS];
@@ -1011,27 +1082,151 @@ struct sfa28_get_bcn_stats_resp {
 
 /**
  * Inline payload for [`opcode::SET_KEY`] requests (`32 B`, fully inline, zero DMA).
+ *
+ * Firmware resolves the hardware Key Storage RAM slot exclusively from `(vif_idx, sta_idx, key_id)`:
+ * - Pairwise PTK (`flags & PAIRWISE`): slot `16 + sta_idx` (peer must exist; `DEL` reverts to
+ *   `cType = NULL` while preserving the peer's MAC / `vlanID` / `spp` entry)
+ * - Group GTK (`!(flags & PAIRWISE)`): slot `vif_idx * 4 + key_id` (`0..=15`)
  */
 struct sfa28_set_key_req {
   uint8_t op;
-  uint8_t key_idx;
-  uint8_t cipher;
   uint8_t vif_idx;
+  uint8_t sta_idx;
+  uint8_t key_id;
+  uint8_t cipher;
   uint8_t flags;
   uint8_t key_len;
-  uint8_t mac_addr[6];
+  uint8_t reserved0;
   uint8_t key[16];
-  uint8_t reserved[4];
+  uint8_t reserved1[8];
 };
 
 /**
  * Inline payload for [`opcode::SET_KEY`] responses (`8 B`).
  */
 struct sfa28_set_key_resp {
-  uint8_t key_idx;
+  uint8_t hw_key_idx;
   uint8_t c_type;
   uint16_t reserved;
   uint32_t encr_cntrl;
+};
+
+/**
+ * Inline payload for [`opcode::STA_ADD`] requests (`24 B`).
+ */
+struct sfa28_sta_add_req {
+  uint8_t vif_idx;
+  uint8_t min_mpdu_spacing;
+  uint8_t max_bw;
+  uint8_t rx_nss;
+  uint8_t mac_addr[6];
+  uint16_t aid;
+  uint16_t flags;
+  uint16_t reserved0;
+  uint32_t max_ampdu_len;
+  uint32_t reserved1;
+};
+
+/**
+ * Inline payload for [`opcode::STA_ADD`] responses (`8 B`).
+ */
+struct sfa28_sta_add_resp {
+  uint8_t sta_idx;
+  uint8_t hw_key_idx;
+  uint16_t reserved;
+  uint32_t encr_cntrl;
+};
+
+/**
+ * Inline payload for [`opcode::STA_UPDATE`] requests (`20 B`).
+ */
+struct sfa28_sta_update_req {
+  uint8_t sta_idx;
+  uint8_t min_mpdu_spacing;
+  uint8_t max_bw;
+  uint8_t rx_nss;
+  uint32_t changed_mask;
+  uint16_t flags;
+  uint16_t aid;
+  uint32_t max_ampdu_len;
+  uint32_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::STA_UPDATE`] responses (`4 B`).
+ */
+struct sfa28_sta_update_resp {
+  uint8_t sta_idx;
+  uint8_t reserved[3];
+};
+
+/**
+ * Inline payload for [`opcode::STA_DEL`] requests (`4 B`).
+ *
+ * When `sta_idx < SFA28_MAX_PEERS`, deletes that single peer. When `sta_idx == SFA28_STA_IDX_NONE`,
+ * clears all peers belonging to `vif_idx` (or every VIF when `vif_idx == SFA28_VIF_IDX_NONE`).
+ */
+struct sfa28_sta_del_req {
+  uint8_t sta_idx;
+  uint8_t vif_idx;
+  uint16_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::STA_DEL`] responses (`4 B`).
+ */
+struct sfa28_sta_del_resp {
+  uint8_t sta_idx;
+  uint8_t deleted_count;
+  uint16_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::GET_PEER_INFO`] requests (`4 B`).
+ *
+ * - `sta_idx == SFA28_STA_IDX_NONE` (`0xFF`): returns [`GetPeerSummaryResp`] (`28 B`)
+ * - `sta_idx < SFA28_MAX_PEERS`: returns [`GetPeerInfoResp`] (`48 B`) for that peer (or `ENOENT`)
+ */
+struct sfa28_get_peer_info_req {
+  uint8_t sta_idx;
+  uint8_t vif_idx;
+  uint16_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::GET_PEER_INFO`] summary responses (`sta_idx == 0xFF`, `28 B`).
+ */
+struct sfa28_get_peer_summary_resp {
+  uint32_t active_mask_lo;
+  uint32_t active_mask_hi;
+  uint8_t active_peers;
+  uint8_t max_peers;
+  uint8_t null_slot;
+  uint8_t reserved;
+  uint8_t vif_gtk_cipher[SFA28_MAX_VIFS][4];
+};
+
+/**
+ * Inline payload for [`opcode::GET_PEER_INFO`] per-peer responses (`sta_idx < 63`, `48 B`).
+ */
+struct sfa28_get_peer_info_resp {
+  uint8_t sta_idx;
+  uint8_t vif_idx;
+  uint8_t hw_key_idx;
+  uint8_t ptk_cipher;
+  uint8_t ptk_key_id;
+  uint8_t ptk_spp;
+  uint16_t flags;
+  uint8_t mac_addr[6];
+  uint16_t aid;
+  uint32_t max_ampdu_len;
+  uint8_t min_mpdu_spacing;
+  uint8_t max_bw;
+  uint8_t rx_nss;
+  uint8_t tx_qos_seq_init;
+  uint16_t tx_qos_seq[SFA28_NUM_QOS_TIDS];
+  uint32_t tx_frames;
+  uint32_t rx_frames;
 };
 
 /**
@@ -1112,6 +1307,15 @@ static_assert(sizeof(struct sfa28_tsf_op_resp) == 8);
 static_assert(sizeof(struct sfa28_get_bcn_stats_resp) == 24);
 static_assert(sizeof(struct sfa28_set_key_req) == 32);
 static_assert(sizeof(struct sfa28_set_key_resp) == 8);
+static_assert(sizeof(struct sfa28_sta_add_req) == 24);
+static_assert(sizeof(struct sfa28_sta_add_resp) == 8);
+static_assert(sizeof(struct sfa28_sta_update_req) == 20);
+static_assert(sizeof(struct sfa28_sta_update_resp) == 4);
+static_assert(sizeof(struct sfa28_sta_del_req) == 4);
+static_assert(sizeof(struct sfa28_sta_del_resp) == 4);
+static_assert(sizeof(struct sfa28_get_peer_info_req) == 4);
+static_assert(sizeof(struct sfa28_get_peer_summary_resp) == 28);
+static_assert(sizeof(struct sfa28_get_peer_info_resp) == 48);
 static_assert(sizeof(struct sfa28_iram_layout) == 3328);
 static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
 static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);
