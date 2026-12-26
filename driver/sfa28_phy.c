@@ -12,18 +12,139 @@
 #include "sfa28_wifi.h"
 #include "sf_wifi_rf.h"
 
+static int sfa28_fw_status_to_errno(s16 st)
+{
+	switch (st) {
+	case 0:
+		return 0;
+	case -2:
+		return -ENOENT;
+	case -5:
+		return -EIO;
+	case -16:
+		return -EBUSY;
+	case -17:
+		return -EEXIST;
+	case -22:
+		return -EINVAL;
+	case -28:
+		return -ENOSPC;
+	case -71:
+		return -EPROTO;
+	case -95:
+		return -EOPNOTSUPP;
+	case -110:
+		return -ETIMEDOUT;
+	default:
+		return -EIO;
+	}
+}
+
+/*
+ * Executes an inline RPC and validates firmware status plus optional inline
+ * response length. When @out is non-NULL and @out_len > 0, copies the inline
+ * response payload into @out (or returns -EIO if truncated).
+ */
+static int sfa28_rpc_exec(struct sfa28_dev *sdev, u16 opcode,
+			  const void *req, size_t req_len,
+			  void *out, size_t out_len)
+{
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, opcode, req, req_len, &resp,
+			     SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+
+	if (out && out_len > 0) {
+		if (le16_to_cpu(resp.inline_len) < out_len)
+			return -EIO;
+		memcpy(out, resp.payload, out_len);
+	}
+	return 0;
+}
+
+/*
+ * Copies @data into a DMA-able buffer within M6251's 29-bit Host DMA window,
+ * executes a `HAS_DMA_IN` RPC, and quarantines the buffer (triggering recovery
+ * on latched Host DMA fault `-EIO`) if firmware failed to return ownership.
+ */
+static int sfa28_rpc_dma_in(struct sfa28_dev *sdev, u16 opcode,
+			    const void *req, size_t req_len,
+			    const void *data, size_t data_len,
+			    void *out, size_t out_len)
+{
+	struct sfa28_resp_desc resp;
+	bool ownership_returned = false;
+	void *buf;
+	dma_addr_t dma;
+	s16 st;
+	int ret;
+
+	buf = kmemdup(data, data_len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	dma = dma_map_single(sdev->dev, buf, data_len, DMA_TO_DEVICE);
+	if (dma_mapping_error(sdev->dev, dma) ||
+	    (u64)dma + data_len - 1 > 0x1FFFFFFFULL) {
+		if (!dma_mapping_error(sdev->dev, dma))
+			dma_unmap_single(sdev->dev, dma, data_len,
+					 DMA_TO_DEVICE);
+		kfree(buf);
+		return -ENOMEM;
+	}
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call_dma(sdev, opcode, SFA28_CMD_FLAG_HAS_DMA_IN,
+				 (u32)dma, (u32)data_len, req, req_len, &resp,
+				 SFA28_RPC_TIMEOUT_MS, &ownership_returned);
+
+	/*
+	 * Quarantine the source DMA buffer if firmware failed to confirm return
+	 * or reported a latched Host DMA fault (-EIO), since AXI transactions
+	 * are only guaranteed quiesced after WLAN reset.
+	 */
+	if (!ownership_returned ||
+	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
+		sfa28_dma_quarantine(sdev, buf, dma, data_len, DMA_TO_DEVICE);
+		if (ret == 0) {
+			WRITE_ONCE(sdev->crashed, true);
+			sfa28_schedule_recovery(sdev);
+		}
+	} else {
+		dma_unmap_single(sdev->dev, dma, data_len, DMA_TO_DEVICE);
+		kfree(buf);
+	}
+
+	if (ret)
+		return ret;
+
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+
+	if (out && out_len > 0) {
+		if (le16_to_cpu(resp.inline_len) < out_len)
+			return -EIO;
+		memcpy(out, resp.payload, out_len);
+	}
+	return 0;
+}
+
 static int sfa28_load_one_phy_ram(struct sfa28_dev *sdev, const char *fw_name,
 				  u32 target, size_t max_len)
 {
 	const struct firmware *fw;
 	struct sfa28_load_phy_ram_req req;
 	struct sfa28_load_phy_ram_resp lr;
-	struct sfa28_resp_desc resp;
-	bool ownership_returned = false;
-	void *buf;
-	size_t len;
-	dma_addr_t dma;
-	s16 st;
 	int ret;
 
 	ret = request_firmware(&fw, fw_name, sdev->dev);
@@ -39,58 +160,16 @@ static int sfa28_load_one_phy_ram(struct sfa28_dev *sdev, const char *fw_name,
 		return -EINVAL;
 	}
 
-	len = max_len;
-	buf = kmemdup(fw->data, len, GFP_KERNEL);
-	release_firmware(fw);
-	if (!buf)
-		return -ENOMEM;
-
-	dma = dma_map_single(sdev->dev, buf, len, DMA_TO_DEVICE);
-	if (dma_mapping_error(sdev->dev, dma)) {
-		kfree(buf);
-		return -ENOMEM;
-	}
-
 	req.target = cpu_to_le32(target);
-
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_LOAD_PHY_RAM,
-				 SFA28_CMD_FLAG_HAS_DMA_IN,
-				 (u32)dma, (u32)len,
-				 &req, sizeof(req), &resp,
-				 SFA28_RPC_TIMEOUT_MS, &ownership_returned);
-
-	/*
-	 * Quarantine the source DMA buffer if firmware failed to confirm return
-	 * or reported a latched Host DMA fault (-EIO), since AXI transactions
-	 * are only guaranteed quiesced after WLAN reset.
-	 */
-	if (!ownership_returned ||
-	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
-		sfa28_dma_quarantine(sdev, buf, dma, len, DMA_TO_DEVICE);
-		if (ret == 0) {
-			WRITE_ONCE(sdev->crashed, true);
-			sfa28_schedule_recovery(sdev);
-		}
-	} else {
-		dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
-		kfree(buf);
-	}
-
+	ret = sfa28_rpc_dma_in(sdev, SFA28_CMD_LOAD_PHY_RAM, &req, sizeof(req),
+			       fw->data, max_len, &lr, sizeof(lr));
+	release_firmware(fw);
 	if (ret) {
-		dev_err(sdev->dev, "CMD_LOAD_PHY_RAM(%s) rpc error %d\n",
+		dev_err(sdev->dev, "CMD_LOAD_PHY_RAM(%s) failed: %d\n",
 			fw_name, ret);
 		return ret;
 	}
 
-	st = (s16)le16_to_cpu(resp.status);
-	if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(lr)) {
-		dev_err(sdev->dev, "CMD_LOAD_PHY_RAM(%s) failed: status=%d\n",
-			fw_name, st);
-		return -EIO;
-	}
-
-	memcpy(&lr, resp.payload, sizeof(lr));
 	dev_info(sdev->dev, "loaded %s (%u B via host-dma, ticks=%u)\n",
 		 fw_name, le32_to_cpu(lr.bytes_written),
 		 le32_to_cpu(lr.elapsed_ticks));
@@ -114,7 +193,6 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 {
 	struct sfa28_dev *sdev = data;
 	struct sfa28_rf_event_req req;
-	struct sfa28_resp_desc resp;
 	int ret;
 
 	if (READ_ONCE(sdev->closing) || !READ_ONCE(sdev->dsp_running) ||
@@ -137,7 +215,6 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 		return RF_RET_OK;
 	}
 
-	memset(&resp, 0, sizeof(resp));
 	mutex_lock(&sdev->mac_lock);
 	if (READ_ONCE(sdev->closing) || !READ_ONCE(sdev->dsp_running) ||
 	    READ_ONCE(sdev->crashed) || READ_ONCE(sdev->recovering) ||
@@ -145,18 +222,12 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 		mutex_unlock(&sdev->mac_lock);
 		return RF_RET_OK;
 	}
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_RF_EVENT, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
+	ret = sfa28_rpc_exec(sdev, SFA28_CMD_RF_EVENT, &req, sizeof(req),
+			     NULL, 0);
 	mutex_unlock(&sdev->mac_lock);
 
 	if (ret) {
-		dev_warn(sdev->dev, "RF event %u rpc transport failed: %d\n",
-			 event, ret);
-		return RF_RET_FAILED;
-	}
-	if ((s16)le16_to_cpu(resp.status) != 0) {
-		dev_warn(sdev->dev, "RF event %u failed: status=%d\n",
-			 event, (s16)le16_to_cpu(resp.status));
+		dev_warn(sdev->dev, "RF event %u failed: %d\n", event, ret);
 		return RF_RET_FAILED;
 	}
 	return RF_RET_OK;
@@ -165,10 +236,8 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 int sfa28_phy_reinit(struct sfa28_dev *sdev)
 {
 	struct sfa28_phy_mac_init_req req;
-	struct sfa28_resp_desc resp;
 	int rf_feat_raw;
 	u32 rf_feat = 0;
-	s16 st;
 	int ret;
 
 	sdev->cur_prim20 = sdev->cfg->default_freq;
@@ -195,19 +264,13 @@ int sfa28_phy_reinit(struct sfa28_dev *sdev)
 	memcpy(req.mac_addr, sdev->mac_addr, ETH_ALEN);
 	req.rx_filter_flags = cpu_to_le32(sdev->cur_filter_flags);
 
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_PHY_MAC_INIT, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
+	ret = sfa28_rpc_exec(sdev, SFA28_CMD_PHY_MAC_INIT, &req, sizeof(req),
+			     &sdev->hw_info, sizeof(sdev->hw_info));
 	if (ret) {
-		dev_err(sdev->dev, "CMD_PHY_MAC_INIT rpc failed: %d\n", ret);
+		dev_err(sdev->dev, "CMD_PHY_MAC_INIT failed: %d\n", ret);
 		return ret;
 	}
 
-	st = (s16)le16_to_cpu(resp.status);
-	if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(sdev->hw_info)) {
-		dev_err(sdev->dev, "CMD_PHY_MAC_INIT failed: status=%d\n", st);
-		return -EIO;
-	}
-	memcpy(&sdev->hw_info, resp.payload, sizeof(sdev->hw_info));
 	sdev->max_tx_mpdu_len = le16_to_cpu(sdev->hw_info.max_tx_mpdu_len);
 	sdev->max_rx_mpdu_len = le16_to_cpu(sdev->hw_info.max_rx_mpdu_len);
 	sdev->shram_tx_be_bytes = le32_to_cpu(sdev->hw_info.shram_tx_be_bytes);
@@ -269,49 +332,32 @@ void sfa28_phy_fini(struct sfa28_dev *sdev)
 int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
 			    u32 filter_flags)
 {
-	struct sfa28_set_rx_config_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
+	struct sfa28_set_rx_config_req req = {
+		.enable = cpu_to_le32(enable ? 1U : 0U),
+		.rx_filter_flags = cpu_to_le32(filter_flags),
+	};
 
-	req.enable = cpu_to_le32(enable ? 1U : 0U);
-	req.rx_filter_flags = cpu_to_le32(filter_flags);
-	req.max_rx_len = 0;
-
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_RX_CONFIG, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	return st ? -EIO : 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_SET_RX_CONFIG, &req, sizeof(req),
+			      NULL, 0);
 }
 
 int sfa28_phy_set_tx_config(struct sfa28_dev *sdev, bool enable,
 			    u32 default_power_idx, u32 watchdog_timeout_us)
 {
-	struct sfa28_set_tx_config_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
+	struct sfa28_set_tx_config_req req = {
+		.enable = cpu_to_le32(enable ? 1U : 0U),
+		.default_power_idx = cpu_to_le32(default_power_idx),
+		.watchdog_timeout_us = cpu_to_le32(watchdog_timeout_us),
+	};
 
-	req.enable = cpu_to_le32(enable ? 1U : 0U);
-	req.default_power_idx = cpu_to_le32(default_power_idx);
-	req.watchdog_timeout_us = cpu_to_le32(watchdog_timeout_us);
-
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_TX_CONFIG, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	return st ? -EIO : 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_SET_TX_CONFIG, &req, sizeof(req),
+			      NULL, 0);
 }
 
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 			  u16 center2, u8 bw)
 {
 	struct sfa28_set_channel_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
 	int ret;
 
 	memset(&req, 0, sizeof(req));
@@ -320,13 +366,10 @@ int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 	req.center2_freq = cpu_to_le16(center2);
 	req.bw = bw;
 
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_CHANNEL, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
+	ret = sfa28_rpc_exec(sdev, SFA28_CMD_SET_CHANNEL, &req, sizeof(req),
+			     NULL, 0);
 	if (ret)
 		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st)
-		return st == -22 ? -EINVAL : -EIO;
 
 	sdev->cur_prim20 = prim20;
 	sdev->cur_center1 = center1;
@@ -338,50 +381,29 @@ int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 role, const u8 *mac_addr,
 		      const u8 *mac_mask)
 {
 	struct sfa28_set_vif_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
 
 	memset(&req, 0, sizeof(req));
 	req.vif_idx = 0;
 	req.role = role;
-	if (mac_addr)
-		memcpy(req.mac_addr, mac_addr, ETH_ALEN);
-	else
-		memcpy(req.mac_addr, sdev->mac_addr, ETH_ALEN);
+	memcpy(req.mac_addr, mac_addr ? mac_addr : sdev->mac_addr, ETH_ALEN);
 	if (mac_mask)
 		memcpy(req.mac_mask, mac_mask, ETH_ALEN);
 
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_VIF, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	return st ? -EIO : 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_SET_VIF, &req, sizeof(req),
+			      NULL, 0);
 }
 
 int sfa28_phy_set_bss_info(struct sfa28_dev *sdev,
 			   const struct sfa28_set_bss_info_req *req)
 {
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
-
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_BSS_INFO, req, sizeof(*req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	return st ? -EIO : 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_SET_BSS_INFO, req, sizeof(*req),
+			      NULL, 0);
 }
 
 int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
 		       u8 cw_min_exp, u8 cw_max_exp, u16 txop_limit_32us)
 {
 	struct sfa28_set_edca_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
 
 	memset(&req, 0, sizeof(req));
 	req.ac = ceva_ac;
@@ -390,12 +412,8 @@ int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
 	req.cw_max_exp = cw_max_exp;
 	req.txop_limit_32us = cpu_to_le16(txop_limit_32us);
 
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_EDCA, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	return st ? -EIO : 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_SET_EDCA, &req, sizeof(req),
+			      NULL, 0);
 }
 
 int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
@@ -403,42 +421,16 @@ int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
 			 u8 dtim_period, u32 rate_ctrl)
 {
 	struct sfa28_set_beacon_req req;
-	struct sfa28_resp_desc resp;
-	bool ownership_returned = false;
-	void *buf = NULL;
-	dma_addr_t dma = 0;
-	size_t len = 0;
-	s16 st;
-	int ret;
 
 	memset(&req, 0, sizeof(req));
 	if (!skb) {
 		req.enable = 0;
-		ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_BEACON,
-				     &req, sizeof(req), &resp,
-				     SFA28_RPC_TIMEOUT_MS);
-		if (ret)
-			return ret;
-		st = (s16)le16_to_cpu(resp.status);
-		return st ? -EIO : 0;
+		return sfa28_rpc_exec(sdev, SFA28_CMD_SET_BEACON,
+				      &req, sizeof(req), NULL, 0);
 	}
 
 	if (skb->len < 24U || skb->len > SFA28_BCN_MAX_LEN)
 		return -EINVAL;
-
-	len = skb->len;
-	buf = kmemdup(skb->data, len, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	dma = dma_map_single(sdev->dev, buf, len, DMA_TO_DEVICE);
-	if (dma_mapping_error(sdev->dev, dma) ||
-	    (u64)dma + len - 1 > 0x1FFFFFFFULL) {
-		if (!dma_mapping_error(sdev->dev, dma))
-			dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
-		kfree(buf);
-		return -ENOMEM;
-	}
 
 	req.enable = 1;
 	req.dtim_period = dtim_period ? dtim_period : 1;
@@ -448,85 +440,29 @@ int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
 	req.beacon_int = cpu_to_le16(beacon_int ? beacon_int : 100);
 	req.rate_ctrl = cpu_to_le32(rate_ctrl);
 
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_SET_BEACON,
-				 SFA28_CMD_FLAG_HAS_DMA_IN,
-				 (u32)dma, (u32)len,
-				 &req, sizeof(req), &resp,
-				 SFA28_RPC_TIMEOUT_MS, &ownership_returned);
-
-	if (!ownership_returned ||
-	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
-		sfa28_dma_quarantine(sdev, buf, dma, len, DMA_TO_DEVICE);
-		if (ret == 0) {
-			WRITE_ONCE(sdev->crashed, true);
-			sfa28_schedule_recovery(sdev);
-		}
-	} else {
-		dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
-		kfree(buf);
-	}
-
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	return st ? -EIO : 0;
+	return sfa28_rpc_dma_in(sdev, SFA28_CMD_SET_BEACON, &req, sizeof(req),
+				skb->data, skb->len, NULL, 0);
 }
 
 int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out)
 {
-	struct sfa28_tsf_op_req req;
+	struct sfa28_tsf_op_req req = {
+		.op = cpu_to_le32(op),
+		.tsf_lo = cpu_to_le32((u32)tsf_in),
+		.tsf_hi = cpu_to_le32((u32)(tsf_in >> 32)),
+	};
 	struct sfa28_tsf_op_resp tr;
-	struct sfa28_resp_desc resp;
-	s16 st;
 	int ret;
 
-	req.op = cpu_to_le32(op);
-	req.tsf_lo = cpu_to_le32((u32)tsf_in);
-	req.tsf_hi = cpu_to_le32((u32)(tsf_in >> 32));
-
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_TSF_OP, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
+	ret = sfa28_rpc_exec(sdev, SFA28_CMD_TSF_OP, &req, sizeof(req),
+			     &tr, sizeof(tr));
 	if (ret)
 		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st != 0 || le16_to_cpu(resp.inline_len) < sizeof(tr))
-		return -EIO;
 
-	if (tsf_out) {
-		memcpy(&tr, resp.payload, sizeof(tr));
+	if (tsf_out)
 		*tsf_out = ((u64)le32_to_cpu(tr.tsf_hi) << 32) |
 			   le32_to_cpu(tr.tsf_lo);
-	}
 	return 0;
-}
-
-static int sfa28_fw_status_to_errno(s16 st)
-{
-	switch (st) {
-	case 0:
-		return 0;
-	case -2:
-		return -ENOENT;
-	case -5:
-		return -EIO;
-	case -16:
-		return -EBUSY;
-	case -17:
-		return -EEXIST;
-	case -22:
-		return -EINVAL;
-	case -28:
-		return -ENOSPC;
-	case -71:
-		return -EPROTO;
-	case -95:
-		return -EOPNOTSUPP;
-	case -110:
-		return -ETIMEDOUT;
-	default:
-		return -EIO;
-	}
 }
 
 int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 vif_idx, u8 sta_idx,
@@ -535,8 +471,6 @@ int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 vif_idx, u8 sta_idx,
 {
 	struct sfa28_set_key_req req;
 	struct sfa28_set_key_resp kr;
-	struct sfa28_resp_desc resp;
-	s16 st;
 	int ret;
 
 	memset(&req, 0, sizeof(req));
@@ -553,18 +487,14 @@ int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 vif_idx, u8 sta_idx,
 		memcpy(req.key, key_data, key_len);
 	}
 
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_KEY, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
+	ret = sfa28_rpc_exec(sdev, SFA28_CMD_SET_KEY, &req, sizeof(req),
+			     hw_key_idx_out ? &kr : NULL,
+			     hw_key_idx_out ? sizeof(kr) : 0);
 	if (ret)
 		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st)
-		return sfa28_fw_status_to_errno(st);
-	if (hw_key_idx_out && le16_to_cpu(resp.inline_len) >= sizeof(kr)) {
-		memcpy(&kr, resp.payload, sizeof(kr));
+
+	if (hw_key_idx_out)
 		*hw_key_idx_out = kr.hw_key_idx;
-	}
 	return 0;
 }
 
@@ -573,22 +503,12 @@ int sfa28_phy_sta_add(struct sfa28_dev *sdev,
 		      u8 *sta_idx_out, u8 *hw_key_idx_out)
 {
 	struct sfa28_sta_add_resp sr;
-	struct sfa28_resp_desc resp;
-	s16 st;
 	int ret;
 
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_STA_ADD, req, sizeof(*req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
+	ret = sfa28_rpc_exec(sdev, SFA28_CMD_STA_ADD, req, sizeof(*req),
+			     &sr, sizeof(sr));
 	if (ret)
 		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st)
-		return sfa28_fw_status_to_errno(st);
-	if (le16_to_cpu(resp.inline_len) < sizeof(sr))
-		return -EIO;
-
-	memcpy(&sr, resp.payload, sizeof(sr));
 	if (sr.sta_idx >= SFA28_MAX_PEERS)
 		return -EIO;
 	if (sta_idx_out)
@@ -601,17 +521,8 @@ int sfa28_phy_sta_add(struct sfa28_dev *sdev,
 int sfa28_phy_sta_update(struct sfa28_dev *sdev,
 			 const struct sfa28_sta_update_req *req)
 {
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
-
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_STA_UPDATE, req, sizeof(*req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	return sfa28_fw_status_to_errno(st);
+	return sfa28_rpc_exec(sdev, SFA28_CMD_STA_UPDATE, req, sizeof(*req),
+			      NULL, 0);
 }
 
 int sfa28_phy_sta_del(struct sfa28_dev *sdev, u8 sta_idx, u8 vif_idx,
@@ -619,26 +530,20 @@ int sfa28_phy_sta_del(struct sfa28_dev *sdev, u8 sta_idx, u8 vif_idx,
 {
 	struct sfa28_sta_del_req req;
 	struct sfa28_sta_del_resp dr;
-	struct sfa28_resp_desc resp;
-	s16 st;
 	int ret;
 
 	memset(&req, 0, sizeof(req));
 	req.sta_idx = sta_idx;
 	req.vif_idx = vif_idx;
 
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_STA_DEL, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
+	ret = sfa28_rpc_exec(sdev, SFA28_CMD_STA_DEL, &req, sizeof(req),
+			     deleted_out ? &dr : NULL,
+			     deleted_out ? sizeof(dr) : 0);
 	if (ret)
 		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st)
-		return sfa28_fw_status_to_errno(st);
-	if (deleted_out && le16_to_cpu(resp.inline_len) >= sizeof(dr)) {
-		memcpy(&dr, resp.payload, sizeof(dr));
+
+	if (deleted_out)
 		*deleted_out = dr.deleted_count;
-	}
 	return 0;
 }
 
@@ -646,52 +551,26 @@ int sfa28_phy_get_peer_summary(struct sfa28_dev *sdev,
 			       struct sfa28_get_peer_summary_resp *out)
 {
 	struct sfa28_get_peer_info_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
 
 	memset(&req, 0, sizeof(req));
 	req.sta_idx = SFA28_STA_IDX_NONE;
 	req.vif_idx = 0;
 
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_PEER_INFO, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st)
-		return sfa28_fw_status_to_errno(st);
-	if (le16_to_cpu(resp.inline_len) < sizeof(*out))
-		return -EIO;
-	memcpy(out, resp.payload, sizeof(*out));
-	return 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_GET_PEER_INFO, &req, sizeof(req),
+			      out, sizeof(*out));
 }
 
 int sfa28_phy_get_peer_info(struct sfa28_dev *sdev, u8 sta_idx,
 			    struct sfa28_get_peer_info_resp *out)
 {
 	struct sfa28_get_peer_info_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
 
 	memset(&req, 0, sizeof(req));
 	req.sta_idx = sta_idx;
 	req.vif_idx = 0;
 
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_PEER_INFO, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st)
-		return sfa28_fw_status_to_errno(st);
-	if (le16_to_cpu(resp.inline_len) < sizeof(*out))
-		return -EIO;
-	memcpy(out, resp.payload, sizeof(*out));
-	return 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_GET_PEER_INFO, &req, sizeof(req),
+			      out, sizeof(*out));
 }
 
 int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
@@ -699,9 +578,6 @@ int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
 			struct sfa28_ba_action_resp *out)
 {
 	struct sfa28_ba_action_req req;
-	struct sfa28_resp_desc resp;
-	s16 st;
-	int ret;
 
 	memset(&req, 0, sizeof(req));
 	req.action = action;
@@ -711,26 +587,16 @@ int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
 	req.ssn = cpu_to_le16(ssn);
 	req.timeout_tu = cpu_to_le16(timeout_tu);
 
-	memset(&resp, 0, sizeof(resp));
-	ret = sfa28_rpc_call(sdev, SFA28_CMD_BA_ACTION, &req, sizeof(req),
-			     &resp, SFA28_RPC_TIMEOUT_MS);
-	if (ret)
-		return ret;
-	st = (s16)le16_to_cpu(resp.status);
-	if (st)
-		return sfa28_fw_status_to_errno(st);
-	if (out) {
-		if (le16_to_cpu(resp.inline_len) < sizeof(*out))
-			return -EIO;
-		memcpy(out, resp.payload, sizeof(*out));
-	}
-	return 0;
+	return sfa28_rpc_exec(sdev, SFA28_CMD_BA_ACTION, &req, sizeof(req),
+			      out, out ? sizeof(*out) : 0);
 }
 
 int sfa28_phy_get_prof_stats(struct sfa28_dev *sdev, bool reset,
 			     struct sfa28_prof_stats *out)
 {
-	struct sfa28_get_prof_stats_req req;
+	struct sfa28_get_prof_stats_req req = {
+		.reset = cpu_to_le32(reset ? 1U : 0U),
+	};
 	struct sfa28_resp_desc resp;
 	bool owner_back = true;
 	size_t len = sizeof(*out);
@@ -755,7 +621,6 @@ int sfa28_phy_get_prof_stats(struct sfa28_dev *sdev, bool reset,
 		return -ENOMEM;
 	}
 
-	req.reset = cpu_to_le32(reset ? 1U : 0U);
 	memset(&resp, 0, sizeof(resp));
 	ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_GET_PROF_STATS,
 				 SFA28_CMD_FLAG_HAS_DMA_OUT,
