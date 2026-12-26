@@ -153,10 +153,15 @@ struct sfa28_rx_ring {
 	u64 prof_napi_resched_race;
 };
 
+#define SFA28_TX_EXT_SEGS_MAX	(SFA28_TX_MAX_SEGS - SFA28_TX_INLINE_SEGS)
+#define SFA28_TX_EXT_SEG_STRIDE	ALIGN(SFA28_TX_EXT_SEGS_MAX * sizeof(struct sfa28_tx_sg_seg), 64U)
+
 struct sfa28_tx_slot {
 	struct sk_buff *skb;
 	struct sfa28_tx_meta_desc *meta_va;
 	dma_addr_t meta_dma;
+	struct sfa28_tx_sg_seg *ext_va;
+	dma_addr_t ext_dma;
 	dma_addr_t seg_dmas[SFA28_TX_MAX_SEGS];
 	u16 seg_lens[SFA28_TX_MAX_SEGS];
 	u32 seg_page_mask;
@@ -166,9 +171,6 @@ struct sfa28_tx_slot {
 	u8 credited_sta_idx;
 	u8 credited_tid;
 	u32 credited_sta_gen;
-	void *ext_segs_raw;
-	dma_addr_t ext_segs_dma;
-	size_t ext_segs_map_len;
 };
 
 struct sfa28_tx_ac_ring {
@@ -207,6 +209,10 @@ struct sfa28_tx_state {
 	struct sfa28_tx_meta_desc *meta_pool;
 	dma_addr_t meta_pool_dma;
 	size_t meta_pool_size;
+	void *ext_pool_raw;
+	void *ext_pool;
+	dma_addr_t ext_pool_dma;
+	size_t ext_pool_size;
 	struct sfa28_tx_ac_ring ac[SFA28_TX_AC_COUNT];
 	bool locks_inited;
 	bool running;

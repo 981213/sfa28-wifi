@@ -450,12 +450,10 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	}
 
 	/*
-	 * Deliver batched RX frames without WiFi-side software GRO: SF19A28's
-	 * DWMAC 3.73a lacks hardware TSO, so coalescing into GRO super-SKBs
-	 * forces immediate software skb_gso_segment() on WiFi->Eth forwarding.
+	 * Refill the IRAM RX ring and notify firmware BEFORE handing the batch
+	 * to the network stack (br_forward -> stmmac_xmit) so M6251 immediately
+	 * gets fresh buffers for the next A-MPDU burst while CPU 3 forwards.
 	 */
-	netif_receive_skb_list(&rx_list);
-
 	if (rx_done > 0) {
 		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
 			  rx->reap_idx);
@@ -463,6 +461,13 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 
 	if (sfa28_rx_refill_ring(sdev) > 0)
 		sfa28_ipc_trigger_rx_refill(sdev);
+
+	/*
+	 * Deliver batched RX frames without WiFi-side software GRO: SF19A28's
+	 * DWMAC 3.73a lacks hardware TSO, so coalescing into GRO super-SKBs
+	 * forces immediate software skb_gso_segment() on WiFi->Eth forwarding.
+	 */
+	netif_receive_skb_list(&rx_list);
 
 	/*
 	 * If allocation failure left the ring completely empty, schedule a

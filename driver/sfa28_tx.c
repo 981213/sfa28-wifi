@@ -295,15 +295,6 @@ static void sfa28_tx_unmap_slot(struct sfa28_dev *sdev,
 	}
 	slot->nr_segs = 0;
 	slot->seg_page_mask = 0;
-
-	if (slot->ext_segs_raw) {
-		dma_unmap_single(sdev->dev, slot->ext_segs_dma,
-				 slot->ext_segs_map_len, DMA_TO_DEVICE);
-		kfree(slot->ext_segs_raw);
-		slot->ext_segs_raw = NULL;
-		slot->ext_segs_dma = 0;
-		slot->ext_segs_map_len = 0;
-	}
 }
 
 static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
@@ -474,10 +465,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	u32 seg_page_mask = 0;
 	u32 nr_segs = 0;
 	u32 hdrlen, total_segs;
-	void *ext_raw = NULL;
-	struct sfa28_tx_sg_seg *ext_va = NULL;
 	dma_addr_t ext_dma = 0;
-	size_t ext_map_len = 0;
 	bool no_ack, no_cck, has_ht_vht = false, stbc_ok = true;
 	bool nested_frags = false, linearized = false;
 	u16 tx_flags;
@@ -645,45 +633,11 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		goto drop_free;
 	}
 
-	/* Allocate chained 64-byte-aligned extra SG segment table when nr_segs > 4. */
-	if (nr_segs > SFA28_TX_INLINE_SEGS) {
-		u32 extra_n = nr_segs - SFA28_TX_INLINE_SEGS;
-
-		ext_map_len = ALIGN(extra_n * sizeof(struct sfa28_tx_sg_seg), 64U);
-		ext_raw = kmalloc(ext_map_len + 64U, GFP_ATOMIC);
-		if (!ext_raw) {
-			atomic_inc(&tx->host_tx_drops_map);
-			goto err_unmap_segs;
-		}
-		ext_va = PTR_ALIGN(ext_raw, 64U);
-		memset(ext_va, 0, ext_map_len);
-		for (i = 0; i < extra_n; i++) {
-			ext_va[i].dma_addr =
-				cpu_to_le32((u32)seg_dmas[SFA28_TX_INLINE_SEGS + i]);
-			ext_va[i].len =
-				cpu_to_le16(seg_lens[SFA28_TX_INLINE_SEGS + i]);
-			ext_va[i].reserved = 0;
-		}
-		ext_dma = dma_map_single(sdev->dev, ext_va, ext_map_len,
-					 DMA_TO_DEVICE);
-		if (dma_mapping_error(sdev->dev, ext_dma) ||
-		    (ext_dma & 63U) != 0 ||
-		    (u64)ext_dma + ext_map_len - 1 > 0x1FFFFFFFULL) {
-			if (!dma_mapping_error(sdev->dev, ext_dma))
-				dma_unmap_single(sdev->dev, ext_dma, ext_map_len,
-						 DMA_TO_DEVICE);
-			kfree(ext_raw);
-			ext_raw = NULL;
-			atomic_inc(&tx->host_tx_drops_map);
-			goto err_unmap_segs;
-		}
-	}
-
 	spin_lock_irqsave(&ring->lock, flags);
 	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
 	    READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed)) {
 		spin_unlock_irqrestore(&ring->lock, flags);
-		goto err_unmap_all;
+		goto err_unmap_segs;
 	}
 
 	sub_idx = ring->sub_prod;
@@ -697,14 +651,14 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		}
 		spin_unlock_irqrestore(&ring->lock, flags);
 		atomic_inc(&tx->host_tx_drops_full);
-		goto err_unmap_all;
+		goto err_unmap_segs;
 	}
 
 	slot_id = sfa28_tx_alloc_slot_locked(ring);
 	if (unlikely(slot_id < 0)) {
 		spin_unlock_irqrestore(&ring->lock, flags);
 		atomic_inc(&tx->host_tx_drops_full);
-		goto err_unmap_all;
+		goto err_unmap_segs;
 	}
 
 	slot = &ring->slots[slot_id];
@@ -717,9 +671,24 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	memcpy(slot->rate_tries, rate_tries, sizeof(slot->rate_tries));
 	memcpy(slot->seg_dmas, seg_dmas, nr_segs * sizeof(dma_addr_t));
 	memcpy(slot->seg_lens, seg_lens, nr_segs * sizeof(u16));
-	slot->ext_segs_raw = ext_raw;
-	slot->ext_segs_dma = ext_dma;
-	slot->ext_segs_map_len = ext_map_len;
+
+	/* Fill pre-allocated 64-byte-aligned extra SG table when nr_segs > 4. */
+	if (nr_segs > SFA28_TX_INLINE_SEGS) {
+		u32 extra_n = nr_segs - SFA28_TX_INLINE_SEGS;
+		size_t ext_sync_len = ALIGN(extra_n * sizeof(struct sfa28_tx_sg_seg), 64U);
+		struct sfa28_tx_sg_seg *ext_va = slot->ext_va;
+
+		for (i = 0; i < extra_n; i++) {
+			ext_va[i].dma_addr =
+				cpu_to_le32((u32)seg_dmas[SFA28_TX_INLINE_SEGS + i]);
+			ext_va[i].len =
+				cpu_to_le16(seg_lens[SFA28_TX_INLINE_SEGS + i]);
+			ext_va[i].reserved = 0;
+		}
+		dma_sync_single_for_device(sdev->dev, slot->ext_dma,
+					   ext_sync_len, DMA_TO_DEVICE);
+		ext_dma = slot->ext_dma;
+	}
 
 	if (txq && txq->sta && sta_idx < SFA28_MAX_PEERS &&
 	    txq->tid < IEEE80211_NUM_TIDS) {
@@ -783,7 +752,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	ring->submitted++;
 	if (tx_flags & SFA28_TX_FLAG_CCMP)
 		ring->encrypted++;
-	if (ext_raw)
+	if (ext_dma)
 		ring->prof_ext_segs++;
 	if (linearized)
 		ring->prof_linearized++;
@@ -791,11 +760,6 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	spin_unlock_irqrestore(&ring->lock, flags);
 	return true;
 
-err_unmap_all:
-	if (ext_raw) {
-		dma_unmap_single(sdev->dev, ext_dma, ext_map_len, DMA_TO_DEVICE);
-		kfree(ext_raw);
-	}
 err_unmap_segs:
 	for (i = 0; i < nr_segs; i++) {
 		if (seg_page_mask & BIT(i))
@@ -1337,6 +1301,7 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 	struct sfa28_tx_state *tx = &sdev->tx;
 	size_t total_slots = SFA28_TX_AC_COUNT * SFA28_TX_RING_SIZE;
 	size_t pool_bytes = total_slots * sizeof(struct sfa28_tx_meta_desc);
+	size_t ext_bytes = total_slots * SFA28_TX_EXT_SEG_STRIDE;
 	u32 ac, i;
 
 	tx->deferred_cleanup = false;
@@ -1357,6 +1322,37 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 		if (!dma_mapping_error(sdev->dev, tx->meta_pool_dma))
 			dma_unmap_single(sdev->dev, tx->meta_pool_dma,
 					 pool_bytes, DMA_TO_DEVICE);
+		kfree(tx->meta_pool_raw);
+		tx->meta_pool_raw = NULL;
+		tx->meta_pool = NULL;
+		return -ENOMEM;
+	}
+
+	tx->ext_pool_raw = kzalloc(ext_bytes + 64U, GFP_KERNEL);
+	if (!tx->ext_pool_raw) {
+		dma_unmap_single(sdev->dev, tx->meta_pool_dma,
+				 pool_bytes, DMA_TO_DEVICE);
+		kfree(tx->meta_pool_raw);
+		tx->meta_pool_raw = NULL;
+		tx->meta_pool = NULL;
+		return -ENOMEM;
+	}
+
+	tx->ext_pool = PTR_ALIGN(tx->ext_pool_raw, 64U);
+	tx->ext_pool_size = ext_bytes;
+	tx->ext_pool_dma = dma_map_single(sdev->dev, tx->ext_pool, ext_bytes,
+					  DMA_TO_DEVICE);
+	if (dma_mapping_error(sdev->dev, tx->ext_pool_dma) ||
+	    (tx->ext_pool_dma & 63U) != 0 ||
+	    (u64)tx->ext_pool_dma + ext_bytes - 1 > 0x1FFFFFFFULL) {
+		if (!dma_mapping_error(sdev->dev, tx->ext_pool_dma))
+			dma_unmap_single(sdev->dev, tx->ext_pool_dma,
+					 ext_bytes, DMA_TO_DEVICE);
+		kfree(tx->ext_pool_raw);
+		tx->ext_pool_raw = NULL;
+		tx->ext_pool = NULL;
+		dma_unmap_single(sdev->dev, tx->meta_pool_dma,
+				 pool_bytes, DMA_TO_DEVICE);
 		kfree(tx->meta_pool_raw);
 		tx->meta_pool_raw = NULL;
 		tx->meta_pool = NULL;
@@ -1385,6 +1381,12 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 			ring->slots[i].meta_dma =
 				tx->meta_pool_dma +
 				flat * sizeof(struct sfa28_tx_meta_desc);
+			ring->slots[i].ext_va =
+				(struct sfa28_tx_sg_seg *)((u8 *)tx->ext_pool +
+							   flat * SFA28_TX_EXT_SEG_STRIDE);
+			ring->slots[i].ext_dma =
+				tx->ext_pool_dma +
+				flat * SFA28_TX_EXT_SEG_STRIDE;
 			ring->slots[i].credited_sta_idx = SFA28_STA_IDX_NONE;
 		}
 		spin_unlock_irqrestore(&ring->lock, flags);
@@ -1405,6 +1407,14 @@ static void sfa28_tx_destroy_resources(struct sfa28_dev *sdev)
 		return;
 
 	sfa28_tx_clear_all_rings(sdev);
+	if (tx->ext_pool_raw) {
+		dma_unmap_single(sdev->dev, tx->ext_pool_dma,
+				 tx->ext_pool_size, DMA_TO_DEVICE);
+		kfree(tx->ext_pool_raw);
+		tx->ext_pool_raw = NULL;
+		tx->ext_pool = NULL;
+		tx->ext_pool_dma = 0;
+	}
 	dma_unmap_single(sdev->dev, tx->meta_pool_dma,
 			 tx->meta_pool_size, DMA_TO_DEVICE);
 	kfree(tx->meta_pool_raw);
