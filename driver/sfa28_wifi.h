@@ -519,12 +519,32 @@ void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev);
 int sfa28_rx_start(struct sfa28_dev *sdev);
 void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_rx_irq_notify(struct sfa28_dev *sdev);
+/* sfa28_rx_ba.c */
 int sfa28_rx_ba_start(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		      u8 tid, u16 ssn, u16 win_size);
 void sfa28_rx_ba_stop(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		      u8 tid);
 void sfa28_rx_ba_stop_sta(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 void sfa28_rx_ba_stop_all(struct sfa28_dev *sdev);
+bool sfa28_rx_sync_key_gen_locked(struct sfa28_rx_ring *rx,
+				  struct sfa28_sta *ssta, u8 frame_gen);
+bool sfa28_rx_ccmp_pn_accept_locked(struct sfa28_sta *ssta, u8 tid, u64 pn);
+void sfa28_rx_ba_advance_to_locked(struct sfa28_dev *sdev,
+				   struct ieee80211_sta *pubsta,
+				   struct sfa28_rx_ba_session *ba,
+				   u8 tid, u16 target_sn,
+				   struct list_head *rx_list);
+void sfa28_rx_ba_reorder_locked(struct sfa28_dev *sdev,
+				struct ieee80211_sta *pubsta,
+				struct sfa28_sta *ssta,
+				struct sfa28_rx_ba_session *ba,
+				struct sk_buff *skb, u8 tid, u16 sn,
+				bool is_amsdu_sub, bool is_amsdu_last,
+				bool has_pn, u64 pn,
+				struct list_head *rx_list);
+void sfa28_rx_ba_flush_expired(struct sfa28_dev *sdev,
+			       struct list_head *rx_list);
+void sfa28_rx_ba_timer_fn(struct timer_list *t);
 
 /* sfa28_tx.c */
 int sfa28_tx_init(struct sfa28_dev *sdev);
