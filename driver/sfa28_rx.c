@@ -295,7 +295,6 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
 	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
-	struct sk_buff *gro_skb, *tmp;
 	LIST_HEAD(rx_list);
 	int tx_done = 0;
 	int rx_done = 0;
@@ -310,14 +309,12 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	}
 
 	/*
-	 * Share a single NAPI context for TX completions (ieee80211_tx_status_skb)
-	 * and RX delivery (ieee80211_rx_list) so mac80211's BH serialization
-	 * requirement holds across SMP VPEs without a tasklet bounce.
+	 * Share a single NAPI context on Core 1 for TX completions
+	 * (ieee80211_tx_status_skb) and RX delivery (ieee80211_rx_list) so
+	 * mac80211's BH serialization requirement holds across SMP VPEs.
 	 */
-	if (READ_ONCE(sdev->tx.running)) {
+	if (READ_ONCE(sdev->tx.running))
 		tx_done = sfa28_tx_poll(sdev, budget);
-		sfa28_tx_drain_wakes(sdev);
-	}
 
 	if (!READ_ONCE(rx->running)) {
 		if (tx_done < budget && napi_complete_done(napi, tx_done)) {
@@ -452,10 +449,12 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		rx_done++;
 	}
 
-	list_for_each_entry_safe(gro_skb, tmp, &rx_list, list) {
-		skb_list_del_init(gro_skb);
-		napi_gro_receive(napi, gro_skb);
-	}
+	/*
+	 * Deliver batched RX frames without WiFi-side software GRO: SF19A28's
+	 * DWMAC 3.73a lacks hardware TSO, so coalescing into GRO super-SKBs
+	 * forces immediate software skb_gso_segment() on WiFi->Eth forwarding.
+	 */
+	netif_receive_skb_list(&rx_list);
 
 	if (rx_done > 0) {
 		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
@@ -500,8 +499,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 				if (!(lf & SFA28_RX_RING_OWN_FW))
 					need_resched = true;
 			}
-			if (tx_active && (sfa28_tx_has_ready_slot(sdev) ||
-					  atomic_read(&sdev->tx.wake_ac_mask)))
+			if (tx_active && sfa28_tx_has_ready_slot(sdev))
 				need_resched = true;
 
 			if (need_resched) {

@@ -944,17 +944,30 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
 	sfa28_txq_schedule_from(sdev, ceva_ac, false);
 }
 
-void sfa28_tx_drain_wakes(struct sfa28_dev *sdev)
+static void sfa28_tx_wake_tasklet(struct tasklet_struct *t)
 {
-	u32 mask = (u32)atomic_xchg(&sdev->tx.wake_ac_mask, 0);
+	struct sfa28_tx_state *tx = from_tasklet(tx, t, wake_tasklet);
+	struct sfa28_dev *sdev = container_of(tx, struct sfa28_dev, tx);
+	u32 mask;
 	int ac;
 
-	if (!mask)
+	if (unlikely(!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running)))
 		return;
+
+	atomic_inc(&tx->wake_active);
+	/* Order wake_active++ before clearing wake_ac_mask for sfa28_tx_flush(). */
+	smp_mb__after_atomic();
+	mask = (u32)atomic_xchg(&tx->wake_ac_mask, 0);
 	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0; ac--) {
 		if (mask & BIT(ac))
 			sfa28_txq_schedule_from(sdev, (u32)ac, true);
 	}
+	smp_mb__before_atomic();
+	atomic_dec(&tx->wake_active);
+
+	if (atomic_read(&tx->wake_ac_mask) &&
+	    READ_ONCE(tx->accepting) && READ_ONCE(tx->running))
+		tasklet_schedule(&tx->wake_tasklet);
 }
 
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq)
@@ -966,18 +979,13 @@ void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq)
 		return;
 
 	/*
-	 * Defer TXQ dequeue to shared NAPI so packets arriving during an
-	 * eth0 NAPI poll burst coalesce in mac80211 fq_codel (enabling
-	 * zero-copy TX_AMSDU and batched IRAM doorbells) with zero added
-	 * timer delay.
+	 * Defer TXQ dequeue to a local tasklet on the caller's CPU (Core 0)
+	 * so frames arriving during an eth0 NAPI poll burst coalesce in
+	 * mac80211 fq_codel (enabling TX_AMSDU and batched IRAM doorbells)
+	 * without pulling Core 1's RX/TX-done NAPI onto Core 0.
 	 */
-	if (likely(READ_ONCE(sdev->rx.running) && sdev->rx.napi_dev)) {
-		atomic_or(BIT(ceva_ac), &sdev->tx.wake_ac_mask);
-		napi_schedule(&sdev->rx.napi);
-		return;
-	}
-
-	sfa28_txq_schedule_from(sdev, ceva_ac, true);
+	atomic_or(BIT(ceva_ac), &sdev->tx.wake_ac_mask);
+	tasklet_schedule(&sdev->tx.wake_tasklet);
 }
 
 void sfa28_tx_reset_prof(struct sfa28_dev *sdev)
@@ -1381,7 +1389,10 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 		}
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
-	tx->locks_inited = true;
+	if (!tx->locks_inited) {
+		tasklet_setup(&tx->wake_tasklet, sfa28_tx_wake_tasklet);
+		tx->locks_inited = true;
+	}
 
 	return 0;
 }
@@ -1450,6 +1461,8 @@ void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev)
 
 	WRITE_ONCE(tx->accepting, false);
 	atomic_set(&tx->wake_ac_mask, 0);
+	if (tx->locks_inited)
+		tasklet_kill(&tx->wake_tasklet);
 	/* Synchronize with any concurrent TXQ scheduler or direct submit. */
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		unsigned long flags;
@@ -1502,7 +1515,8 @@ static bool sfa28_tx_rings_empty(struct sfa28_dev *sdev)
 	struct sfa28_tx_state *tx = &sdev->tx;
 	u32 ac;
 
-	if (atomic_read(&tx->wake_ac_mask) != 0)
+	if (atomic_read(&tx->wake_ac_mask) != 0 ||
+	    atomic_read(&tx->wake_active) != 0)
 		return false;
 
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
@@ -1516,6 +1530,9 @@ static bool sfa28_tx_rings_empty(struct sfa28_dev *sdev)
 		if (!empty)
 			return false;
 	}
+	if (atomic_read(&tx->wake_ac_mask) != 0 ||
+	    atomic_read(&tx->wake_active) != 0)
+		return false;
 	return true;
 }
 
@@ -1533,6 +1550,8 @@ void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop)
 			dev_warn(sdev->dev, "tx flush timeout (drop=%d)\n", drop);
 			break;
 		}
+		if (atomic_read(&sdev->tx.wake_ac_mask) && sdev->tx.locks_inited)
+			tasklet_schedule(&sdev->tx.wake_tasklet);
 		if (sdev->rx.napi_dev)
 			napi_schedule(&sdev->rx.napi);
 		usleep_range(200, 500);

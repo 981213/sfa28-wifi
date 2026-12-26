@@ -12,6 +12,7 @@
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
 #include <linux/if_ether.h>
+#include <linux/interrupt.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -212,6 +213,8 @@ struct sfa28_tx_state {
 	bool accepting;
 	bool deferred_cleanup;
 	atomic_t wake_ac_mask;
+	atomic_t wake_active;
+	struct tasklet_struct wake_tasklet;
 
 	atomic_t host_tx_drops_full;
 	atomic_t host_tx_drops_invalid;
@@ -455,7 +458,6 @@ void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		     struct sk_buff *skb);
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq);
-void sfa28_tx_drain_wakes(struct sfa28_dev *sdev);
 void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
 void sfa28_tx_reset_prof(struct sfa28_dev *sdev);
 void sfa28_rx_reset_prof(struct sfa28_dev *sdev);
