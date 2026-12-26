@@ -16,11 +16,11 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0004_0000` adds Slice 5 Minimal `mac80211` SoftMAC: `SET_VIF`, `SET_BSS_INFO`, `SET_EDCA`,
- * `SET_BEACON` (firmware autonomous double-buffered SHRAM beacon + TBTT), `TSF_OP`, and
- * `GET_BCN_STATS` control RPCs plus extended STA/AP RX filter bits.
+ * `0x0005_0000` adds Slice 6 Hardware Security & Rate Control: online `SET_KEY` RPC for MAC Core
+ * v10 Key Storage RAM (AES-CCMP-128 PTK/GTK + reserved `NULL_SLOT = 79`), per-frame TX CCMP/LDPC/
+ * STBC flags for `minstrel_ht`, and `rx_drops_decr_err` telemetry.
  */
-#define SFA28_ABI_VERSION 262144
+#define SFA28_ABI_VERSION 327680
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -157,6 +157,12 @@
 
 #define SFA28_TX_FLAG_FIRST_FRAG (1 << 4)
 
+#define SFA28_TX_FLAG_CCMP (1 << 5)
+
+#define SFA28_TX_FLAG_LDPC (1 << 6)
+
+#define SFA28_TX_FLAG_STBC (1 << 7)
+
 /**
  * Default hardware TX queue watchdog timeout in microseconds (`200 ms`).
  */
@@ -261,6 +267,8 @@
 
 #define SFA28_FW_FEAT_SOFTMAC (1 << 5)
 
+#define SFA28_FW_FEAT_HW_CRYPTO (1 << 6)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -299,6 +307,8 @@
 #define SFA28_CMD_TSF_OP 17
 
 #define SFA28_CMD_GET_BCN_STATS 18
+
+#define SFA28_CMD_SET_KEY 19
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -470,9 +480,49 @@
 #define SFA28_RX_FLAG_TRUNCATED (1 << 9)
 
 /**
- * Sentinel value for [`RxDoneDesc::key_idx`] when no hardware Key RAM entry matched.
+ * Sentinel value for [`RxDoneDesc::key_idx`] / [`TxMetaDesc::key_idx`] when no hardware Key RAM
+ * entry matched or no hardware encryption is requested.
  */
 #define SFA28_KEY_IDX_NONE 255
+
+/**
+ * MAC Core v10 Key Storage RAM slot boundaries (`ENCR_RAM_CONFIG = 0x0004_4F10`).
+ *
+ * - `0..15`: 4 default/GTK keys per VIF (`vif_idx * 4 + keyid`)
+ * - `16..78`: 63 pairwise STA PTK slots
+ * - `79`: permanently `cType = NULL` sentinel slot used for plaintext/SW-encrypted TX frames
+ *   so software-encrypted (`Protected=1`) MPDUs never collide with an installed GTK in slot 0.
+ */
+#define SFA28_KEY_STA_START 16
+
+#define SFA28_KEY_STA_END 78
+
+#define SFA28_KEY_IDX_NULL_SLOT 79
+
+/**
+ * Key management RPC operations (`SetKeyReq::op`).
+ */
+#define SFA28_KEY_OP_DEL 0
+
+#define SFA28_KEY_OP_ADD 1
+
+#define SFA28_KEY_OP_CLEAR_ALL 2
+
+/**
+ * Key RAM cipher types (`SetKeyReq::cipher`, matching MAC Core v10 `ENCR_CNTRL.C_TYPE_RAM`).
+ */
+#define SFA28_KEY_CIPHER_NULL 0
+
+#define SFA28_KEY_CIPHER_CCMP_128 3
+
+/**
+ * Key management flags (`SetKeyReq::flags`).
+ */
+#define SFA28_KEY_FLAG_PAIRWISE (1 << 0)
+
+#define SFA28_KEY_FLAG_SPP_AMSDU (1 << 1)
+
+#define SFA28_KEY_FLAG_USE_DEF_KEY (1 << 2)
 
 /**
  * Unified IRAM header at offset `0x0000` of each band's 32 KiB uncached IRAM window (`256 B`).
@@ -502,7 +552,7 @@ struct sfa28_iram_header {
   uint32_t rx_frames_ok;
   uint32_t rx_drops_no_buf;
   uint32_t rx_drops_oversize;
-  uint32_t rx_drops_done_full;
+  uint32_t rx_drops_decr_err;
   uint32_t rx_hw_errors;
   uint32_t rx_dma_errors;
   uint32_t reserved1[4];
@@ -795,7 +845,7 @@ struct sfa28_get_rx_stats_resp {
   uint32_t rx_frames_ok;
   uint32_t rx_drops_no_buf;
   uint32_t rx_drops_oversize;
-  uint32_t rx_drops_done_full;
+  uint32_t rx_drops_decr_err;
   uint32_t rx_hw_errors;
   uint32_t rx_dma_errors;
   uint32_t mib_fcs_err;
@@ -960,6 +1010,31 @@ struct sfa28_get_bcn_stats_resp {
 };
 
 /**
+ * Inline payload for [`opcode::SET_KEY`] requests (`32 B`, fully inline, zero DMA).
+ */
+struct sfa28_set_key_req {
+  uint8_t op;
+  uint8_t key_idx;
+  uint8_t cipher;
+  uint8_t vif_idx;
+  uint8_t flags;
+  uint8_t key_len;
+  uint8_t mac_addr[6];
+  uint8_t key[16];
+  uint8_t reserved[4];
+};
+
+/**
+ * Inline payload for [`opcode::SET_KEY`] responses (`8 B`).
+ */
+struct sfa28_set_key_resp {
+  uint8_t key_idx;
+  uint8_t c_type;
+  uint16_t reserved;
+  uint32_t encr_cntrl;
+};
+
+/**
  * Complete unified IRAM layout mapped at `0x0000..0x0D00` (`3328 B`) of each band's 32 KiB window.
  */
 struct sfa28_iram_layout {
@@ -1024,6 +1099,19 @@ static_assert(sizeof(struct sfa28_get_rx_stats_resp) == 48);
 static_assert(sizeof(struct sfa28_set_tx_config_req) == 12);
 static_assert(sizeof(struct sfa28_set_tx_config_resp) == 8);
 static_assert(sizeof(struct sfa28_get_tx_stats_resp) == 48);
+static_assert(sizeof(struct sfa28_set_vif_req) == 16);
+static_assert(sizeof(struct sfa28_set_vif_resp) == 8);
+static_assert(sizeof(struct sfa28_set_bss_info_req) == 24);
+static_assert(sizeof(struct sfa28_set_bss_info_resp) == 12);
+static_assert(sizeof(struct sfa28_set_edca_req) == 8);
+static_assert(sizeof(struct sfa28_set_edca_resp) == 4);
+static_assert(sizeof(struct sfa28_set_beacon_req) == 16);
+static_assert(sizeof(struct sfa28_set_beacon_resp) == 8);
+static_assert(sizeof(struct sfa28_tsf_op_req) == 12);
+static_assert(sizeof(struct sfa28_tsf_op_resp) == 8);
+static_assert(sizeof(struct sfa28_get_bcn_stats_resp) == 24);
+static_assert(sizeof(struct sfa28_set_key_req) == 32);
+static_assert(sizeof(struct sfa28_set_key_resp) == 8);
 static_assert(sizeof(struct sfa28_iram_layout) == 3328);
 static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
 static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);
