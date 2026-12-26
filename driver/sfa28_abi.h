@@ -16,13 +16,11 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0006_0000` moves peer & Key Storage RAM slot management into firmware: adds `STA_ADD` /
- * `STA_UPDATE` / `STA_DEL` / `GET_PEER_INFO` RPCs, refactors `SET_KEY` and `TxMetaDesc` to pass
- * `(sta_idx, vif_idx, key_id, tid)` instead of raw hardware Key RAM slot indices, adds firmware
- * per-`(sta_idx, tid)` QoS SN assignment (`SFA28_TX_FLAG_ASSIGN_QOS_SEQ`), and carries matched
- * `(sta_idx, vif_idx)` back in `RxDoneDesc`.
+ * `0x0007_0000` splits IRAM TX into 128-slot per-AC submission (`TxSubDesc`, 8 B) and
+ * out-of-order completion (`TxCfmDesc`, 16 B) rings carrying per-(STA, TID) BAW credit
+ * releases (`credits_released`) and A-MPDU / per-stage rate statistics for `minstrel_ht`.
  */
-#define SFA28_ABI_VERSION 393216
+#define SFA28_ABI_VERSION 458752
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -64,7 +62,9 @@
 
 #define SFA28_IRAM_OFF_RX_RING 1792
 
-#define SFA28_IRAM_OFF_TX_RINGS 2816
+#define SFA28_IRAM_OFF_TX_SUB_RINGS 2816
+
+#define SFA28_IRAM_OFF_TX_CFM_RINGS 6912
 
 /**
  * Ring capacities (must be powers of two).
@@ -79,7 +79,14 @@
 
 #define SFA28_TX_AC_COUNT 4
 
-#define SFA28_TX_RING_SIZE 16
+#define SFA28_TX_RING_SIZE 128
+
+/**
+ * Per-TXQ flow-control credit limits shared between host TXQ scheduler and firmware BAW.
+ */
+#define SFA28_TX_NON_BA_CREDITS 16
+
+#define SFA28_TX_MAX_BA_WIN 64
 
 /**
  * Scatter-gather segment limits for [`TxMetaDesc`].
@@ -99,15 +106,26 @@
 #define SFA28_BCN_MAX_LEN 1536
 
 /**
- * Compact [`TxRingDesc::ctrl_status`] ownership, status, and retry bitfields.
+ * [`TxSubDesc::ctrl`] ownership, host slot ID, and byte-length bitfields.
  *
- * Host -> FW: `SFA28_TX_RING_OWN_FW | (total_len & 0xFFFF)`.
- * FW -> Host: `OWN_FW = 0`, status/result/retries packed directly into `[30:0]` so completion
- * requires zero DDR cache writeback.
+ * Host -> FW: `SFA28_TX_SUB_OWN_FW | ((slot_id & 0xFF) << 16) | (total_len & 0xFFFF)`.
+ * Firmware clears `OWN_FW` as soon as the submission is ingested into firmware queues.
  */
-#define SFA28_TX_RING_OWN_FW (1 << 31)
+#define SFA28_TX_SUB_OWN_FW (1 << 31)
 
-#define SFA28_TX_RING_LEN_MASK 65535
+#define SFA28_TX_SUB_SLOT_SHIFT 16
+
+#define SFA28_TX_SUB_SLOT_MASK (255 << SFA28_TX_SUB_SLOT_SHIFT)
+
+#define SFA28_TX_SUB_LEN_MASK 65535
+
+/**
+ * [`TxCfmDesc::status`] ownership, completion status, and retry bitfields.
+ *
+ * FW -> Host: `SFA28_TX_CFM_OWN_HOST` set by firmware when writing a completion entry;
+ * host clears `OWN_HOST` after reaping.
+ */
+#define SFA28_TX_CFM_OWN_HOST (1 << 31)
 
 #define SFA28_TX_DONE_ACKED (1 << 30)
 
@@ -128,6 +146,42 @@
 #define SFA28_TX_DONE_MPDU_RETRIES_MASK (255 << SFA28_TX_DONE_MPDU_RETRIES_SHIFT)
 
 #define SFA28_TX_DONE_RTS_RETRIES_MASK 255
+
+/**
+ * [`TxCfmDesc::slot_meta`] bitfields identifying the host slot, peer/TID, and BAW credit release.
+ */
+#define SFA28_TX_CFM_SLOT_SHIFT 0
+
+#define SFA28_TX_CFM_SLOT_MASK 255
+
+#define SFA28_TX_CFM_STA_SHIFT 8
+
+#define SFA28_TX_CFM_STA_MASK (255 << SFA28_TX_CFM_STA_SHIFT)
+
+#define SFA28_TX_CFM_TID_SHIFT 16
+
+#define SFA28_TX_CFM_TID_MASK (15 << SFA28_TX_CFM_TID_SHIFT)
+
+#define SFA28_TX_CFM_CREDITS_SHIFT 20
+
+#define SFA28_TX_CFM_CREDITS_MASK (127 << SFA28_TX_CFM_CREDITS_SHIFT)
+
+#define SFA28_TX_CFM_FLAG_NON_QOS (1 << 27)
+
+/**
+ * [`TxCfmDesc::ampdu_stat`] bitfields carrying A-MPDU feedback for `minstrel_ht`.
+ */
+#define SFA28_TX_CFM_AMPDU_VALID (1 << 31)
+
+#define SFA28_TX_CFM_AMPDU_LEN_SHIFT 0
+
+#define SFA28_TX_CFM_AMPDU_LEN_MASK 255
+
+#define SFA28_TX_CFM_AMPDU_ACK_SHIFT 8
+
+#define SFA28_TX_CFM_AMPDU_ACK_MASK (255 << SFA28_TX_CFM_AMPDU_ACK_SHIFT)
+
+#define SFA28_TX_CFM_STAGE_TRIES_VALID (1 << 30)
 
 /**
  * TX completion result codes encoded in `TxRingDesc::ctrl_status[25:22]`.
@@ -168,6 +222,8 @@
 #define SFA28_TX_FLAG_ASSIGN_QOS_SEQ (1 << 8)
 
 #define SFA28_TX_FLAG_KEY_PAIRWISE (1 << 9)
+
+#define SFA28_TX_FLAG_AMPDU (1 << 10)
 
 /**
  * Packed bitfield layout of [`TxMetaDesc::vif_key_tid`].
@@ -291,6 +347,8 @@
 #define SFA28_FW_FEAT_HW_CRYPTO (1 << 6)
 
 #define SFA28_FW_FEAT_PEER_TABLE (1 << 7)
+
+#define SFA28_FW_FEAT_STREAMING_DMA (1 << 8)
 
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
@@ -721,19 +779,33 @@ struct sfa28_rx_done_desc {
 };
 
 /**
- * Compact ownership-bit TX ring slot in uncached IRAM (`8 B`, 4 ACs × 16 slots = `512 B`).
+ * Host -> Firmware TX submission slot in uncached IRAM (`8 B`, 4 ACs × 128 slots = `4 KiB`).
  *
  * Ownership protocol:
- * - Host pre-populates `meta_dma_addr` once per slot pointing to a 64-byte-aligned cached DDR
- *   [`TxMetaDesc`].
- * - To submit a frame, Host writes `TxMetaDesc` (+ optional `ext_segs` + SKB SG fragments),
- *   syncs `DMA_TO_DEVICE`, and writes `ctrl_status = SFA28_TX_RING_OWN_FW | total_len`.
- * - On completion, firmware clears `OWN_FW` and packs full TX status (ACK, retry counts, BW,
- *   result code) directly into `ctrl_status[30:0]` with zero DDR writeback.
+ * - Host allocates a free `slot_id` (`0..127`) from its per-AC pool, populates the pre-mapped
+ *   64-byte cached DDR [`TxMetaDesc`] at `meta_dma_addr`, syncs `DMA_TO_DEVICE`, writes
+ *   `meta_dma_addr`, then publishes `ctrl = SFA28_TX_SUB_OWN_FW | (slot_id << 16) | total_len`.
+ * - Firmware ingests the submission into its internal queue and immediately clears `OWN_FW` so
+ *   the submission ring never stalls behind airtime retries.
  */
-struct sfa28_tx_ring_desc {
+struct sfa28_tx_sub_desc {
   uint32_t meta_dma_addr;
-  uint32_t ctrl_status;
+  uint32_t ctrl;
+};
+
+/**
+ * Firmware -> Host out-of-order TX completion slot in uncached IRAM (`16 B`, 4 ACs × 128 slots =
+ * `8 KiB`).
+ *
+ * Firmware appends completions strictly in completion order with `SFA28_TX_CFM_OWN_HOST` set in
+ * `status`, allowing the host to recycle `slot_id` out-of-order while applying exact BAW-advance
+ * `credits_released` (`0..=64`) to `(sta_idx, tid)` and feeding `minstrel_ht` A-MPDU statistics.
+ */
+struct sfa28_tx_cfm_desc {
+  uint32_t status;
+  uint32_t slot_meta;
+  uint32_t ampdu_stat;
+  uint32_t stage_tries;
 };
 
 /**
@@ -1234,7 +1306,7 @@ struct sfa28_get_peer_info_resp {
 };
 
 /**
- * Complete unified IRAM layout mapped at `0x0000..0x0D00` (`3328 B`) of each band's 32 KiB window.
+ * Complete unified IRAM layout mapped at `0x0000..0x3B00` (`15104 B`) of each band's 32 KiB window.
  */
 struct sfa28_iram_layout {
   struct sfa28_iram_header hdr;
@@ -1242,7 +1314,8 @@ struct sfa28_iram_layout {
   struct sfa28_resp_desc resp_ring[SFA28_RESP_RING_SIZE];
   struct sfa28_evt_desc evt_ring[SFA28_EVT_RING_SIZE];
   struct sfa28_rx_ring_desc rx_ring[SFA28_RX_RING_SIZE];
-  struct sfa28_tx_ring_desc tx_rings[SFA28_TX_AC_COUNT][SFA28_TX_RING_SIZE];
+  struct sfa28_tx_sub_desc tx_sub_rings[SFA28_TX_AC_COUNT][SFA28_TX_RING_SIZE];
+  struct sfa28_tx_cfm_desc tx_cfm_rings[SFA28_TX_AC_COUNT][SFA28_TX_RING_SIZE];
 };
 
 /**
@@ -1276,7 +1349,8 @@ static_assert(sizeof(struct sfa28_resp_desc) == 64);
 static_assert(sizeof(struct sfa28_evt_desc) == 32);
 static_assert(sizeof(struct sfa28_rx_ring_desc) == 8);
 static_assert(sizeof(struct sfa28_rx_done_desc) == 32);
-static_assert(sizeof(struct sfa28_tx_ring_desc) == 8);
+static_assert(sizeof(struct sfa28_tx_sub_desc) == 8);
+static_assert(sizeof(struct sfa28_tx_cfm_desc) == 16);
 static_assert(sizeof(struct sfa28_tx_sg_seg) == 8);
 static_assert(sizeof(struct sfa28_tx_meta_desc) == 64);
 static_assert(sizeof(struct sfa28_ping_req) == 16);
@@ -1320,12 +1394,13 @@ static_assert(sizeof(struct sfa28_sta_del_resp) == 4);
 static_assert(sizeof(struct sfa28_get_peer_info_req) == 4);
 static_assert(sizeof(struct sfa28_get_peer_summary_resp) == 28);
 static_assert(sizeof(struct sfa28_get_peer_info_resp) == 48);
-static_assert(sizeof(struct sfa28_iram_layout) == 3328);
+static_assert(sizeof(struct sfa28_iram_layout) == 15104);
 static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
 static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);
 static_assert(offsetof(struct sfa28_iram_layout, evt_ring) == 1280);
 static_assert(offsetof(struct sfa28_iram_layout, rx_ring) == 1792);
-static_assert(offsetof(struct sfa28_iram_layout, tx_rings) == 2816);
+static_assert(offsetof(struct sfa28_iram_layout, tx_sub_rings) == 2816);
+static_assert(offsetof(struct sfa28_iram_layout, tx_cfm_rings) == 6912);
 static_assert(sizeof(struct sfa28_crash_dump) == 704);
 
 #endif  /* _SFA28_ABI_H */
