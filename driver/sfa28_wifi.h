@@ -68,14 +68,37 @@ enum set_key_cmd;
 #define SFA28_NUM_RATES_2GHZ		12U
 #define SFA28_NUM_RATES_5GHZ		8U
 
+struct sfa28_rx_ba_session {
+	struct sk_buff_head slots[SFA28_TX_MAX_BA_WIN];
+	unsigned long slot_time[SFA28_TX_MAX_BA_WIN];
+	u64 slot_pn[SFA28_TX_MAX_BA_WIN];
+	u8 slot_has_pn[SFA28_TX_MAX_BA_WIN];
+	u8 slot_closed[SFA28_TX_MAX_BA_WIN];
+	u16 head_sn;
+	u16 win_size;
+	u16 stored;
+	bool cur_amsdu_active;
+	bool cur_amsdu_pn_ok;
+};
+
 struct sfa28_sta {
 	u8 sta_idx;
 	u8 vif_idx;
 	u8 ptk_keyidx;
+	u8 rx_key_gen;
+	u8 rx_ccmp_pn_valid;
+	u8 rx_amsdu_active;
+	u8 rx_amsdu_pn_ok;
+	u8 rx_last_sn_valid;
 	bool assoc;
+	bool decap_offload;
+	bool ps_sleeping;
 	bool ptk_hw_loaded;
 	u32 sta_gen;
 	const struct ieee80211_key_conf *ptk_conf;
+	u16 rx_last_sn[SFA28_NUM_QOS_TIDS];
+	u64 rx_ccmp_pn[SFA28_NUM_QOS_TIDS];
+	struct sfa28_rx_ba_session *rx_ba[SFA28_NUM_QOS_TIDS];
 };
 
 struct sfa28_txq {
@@ -132,8 +155,14 @@ struct sfa28_rx_ring {
 
 	/* In-progress multi-slot RX skb reassembly state (NAPI-only) */
 	struct sk_buff *frag_skb;
+	u16 frag_rx_flags;
 	u8 frag_sta_idx;
 	bool frag_drop;
+
+	/* Host-side RX BA reorder state for 802.3 decap offload */
+	spinlock_t ba_lock;
+	struct timer_list ba_timer;
+	u32 ba_stored_total;
 
 	/* Host-side RX telemetry counters */
 	u64 host_rx_packets;
@@ -141,6 +170,7 @@ struct sfa28_rx_ring {
 	u64 host_rx_decrypted;
 	u64 host_rx_sta_matched;
 	u64 host_rx_multi_frag;
+	u64 host_rx_decap_8023;
 	u32 host_rx_drops_alloc;
 	u32 host_rx_drops_trunc;
 	u32 host_rx_bad_id;
@@ -453,6 +483,12 @@ void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev);
 int sfa28_rx_start(struct sfa28_dev *sdev);
 void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_rx_irq_notify(struct sfa28_dev *sdev);
+int sfa28_rx_ba_start(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
+		      u8 tid, u16 ssn, u16 win_size);
+void sfa28_rx_ba_stop(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
+		      u8 tid);
+void sfa28_rx_ba_stop_sta(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
+void sfa28_rx_ba_stop_all(struct sfa28_dev *sdev);
 
 /* sfa28_tx.c */
 int sfa28_tx_init(struct sfa28_dev *sdev);

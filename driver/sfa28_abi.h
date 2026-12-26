@@ -16,10 +16,10 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0400` expands `SFA28_RX_RING_SIZE` from 128 to 256 slots (16 KiB IRAM total)
- * so multi-page 7.5 KiB RX A-MSDUs absorb full 64-MPDU VHT80 A-MPDU bursts without `no_buf`.
+ * `0x0007_0500` adds firmware RX 802.11 -> 802.3 decap and A-MSDU de-aggregation offload
+ * (`SFA28_RX_FLAG_DECAP_8023`, `SFA28_PEER_FLAG_DECAP_OFFLOAD`, `RxDoneDesc::qos_sn_tid`).
  */
-#define SFA28_ABI_VERSION 459776
+#define SFA28_ABI_VERSION 460032
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -612,6 +612,35 @@
 #define SFA28_RX_FLAG_TRUNCATED (1 << 9)
 
 /**
+ * Frame payload is a firmware-decapped 802.3 Ethernet frame (14 B `ethhdr` at
+ * `dma_addr + SFA28_RX_HEADROOM - 14`, L3 payload at `dma_addr + SFA28_RX_HEADROOM`).
+ */
+#define SFA28_RX_FLAG_DECAP_8023 (1 << 10)
+
+/**
+ * Decapped subframe came from an A-MSDU (multiple slots share one QoS `sn`).
+ */
+#define SFA28_RX_FLAG_AMSDU_SUB (1 << 11)
+
+/**
+ * Final subframe of a decapped A-MSDU (signals RX BA reorder window advance for `sn`).
+ */
+#define SFA28_RX_FLAG_AMSDU_LAST (1 << 12)
+
+/**
+ * 802.11 Frame Control Retry bit (used for non-BA duplicate filtering on decapped frames).
+ */
+#define SFA28_RX_FLAG_RETRY (1 << 13)
+
+/**
+ * 2-bit wrapping pairwise PTK generation stamped on decrypted unicast frames for exact
+ * zero-race CCMP PN replay baseline resets across live PTK0 rekeys.
+ */
+#define SFA28_RX_FLAG_KEY_GEN_SHIFT 14
+
+#define SFA28_RX_FLAG_KEY_GEN_MASK (3 << SFA28_RX_FLAG_KEY_GEN_SHIFT)
+
+/**
  * Sentinel values for unmatched hardware Key RAM / Peer / VIF indices.
  */
 #define SFA28_KEY_IDX_NONE 255
@@ -657,6 +686,8 @@
 #define SFA28_PEER_FLAG_ASSOC (1 << 4)
 
 #define SFA28_PEER_FLAG_AUTHORIZED (1 << 5)
+
+#define SFA28_PEER_FLAG_DECAP_OFFLOAD (1 << 6)
 
 /**
  * `StaUpdateReq::changed_mask` bitfield selectors.
@@ -808,8 +839,8 @@ struct sfa28_rx_ring_desc {
 };
 
 /**
- * Firmware -> Host pre-decoded RX completion metadata record (`32 B`), written by M6251 into the
- * first 64-byte cache line (`dma_addr + 0..32`) of each RX buffer ahead of the DMA payload.
+ * Firmware -> Host pre-decoded RX completion metadata record (`40 B`), written by M6251 into the
+ * first 64-byte cache line (`dma_addr + 0..40`) of each RX buffer ahead of the DMA payload.
  */
 struct sfa28_rx_done_desc {
   uint32_t rx_seq;
@@ -830,6 +861,18 @@ struct sfa28_rx_done_desc {
   uint8_t sta_idx;
   uint8_t vif_idx;
   uint16_t ampdu_ref;
+  /**
+   * Packed `(tid << 12) | (sn & 0x0FFF)` for `SFA28_RX_FLAG_DECAP_8023` BA reordering.
+   */
+  uint16_t qos_sn_tid;
+  /**
+   * Upper 16 bits of 48-bit CCMP PN for post-BA replay verification on host.
+   */
+  uint16_t ccmp_pn_hi;
+  /**
+   * Lower 32 bits of 48-bit CCMP PN for post-BA replay verification on host.
+   */
+  uint32_t ccmp_pn_lo;
 };
 
 /**
@@ -1490,7 +1533,10 @@ static_assert(sizeof(struct sfa28_cmd_desc) == 64);
 static_assert(sizeof(struct sfa28_resp_desc) == 64);
 static_assert(sizeof(struct sfa28_evt_desc) == 32);
 static_assert(sizeof(struct sfa28_rx_ring_desc) == 8);
-static_assert(sizeof(struct sfa28_rx_done_desc) == 32);
+static_assert(sizeof(struct sfa28_rx_done_desc) == 40);
+static_assert(offsetof(struct sfa28_rx_done_desc, qos_sn_tid) == 32);
+static_assert(offsetof(struct sfa28_rx_done_desc, ccmp_pn_hi) == 34);
+static_assert(offsetof(struct sfa28_rx_done_desc, ccmp_pn_lo) == 36);
 static_assert(sizeof(struct sfa28_tx_sub_desc) == 8);
 static_assert(sizeof(struct sfa28_tx_cfm_desc) == 16);
 static_assert(sizeof(struct sfa28_tx_sg_seg) == 8);
@@ -1540,6 +1586,9 @@ static_assert(sizeof(struct sfa28_ba_action_req) == 12);
 static_assert(sizeof(struct sfa28_ba_action_resp) == 8);
 static_assert(sizeof(struct sfa28_get_prof_stats_req) == 4);
 static_assert(sizeof(struct sfa28_prof_stats) == 320);
+static_assert(offsetof(struct sfa28_prof_stats, isr_calls) == 128);
+static_assert(offsetof(struct sfa28_prof_stats, isr_total_cycles) == 192);
+static_assert(offsetof(struct sfa28_prof_stats, tx_cycles_ingest) == 256);
 static_assert(sizeof(struct sfa28_iram_layout) == 16128);
 static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
 static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);

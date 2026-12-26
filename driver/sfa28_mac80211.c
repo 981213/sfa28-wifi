@@ -746,6 +746,8 @@ static void sfa28_fill_peer_caps(const struct ieee80211_sta *sta,
 	u8 max_bw = SFA28_BW_20;
 	u8 rx_nss = clamp_t(u8, sta->deflink.rx_nss, 1U, 2U);
 
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+
 	if (sta->wme)
 		flags |= SFA28_PEER_FLAG_QOS;
 	if (sta->mfp)
@@ -754,6 +756,8 @@ static void sfa28_fill_peer_caps(const struct ieee80211_sta *sta,
 		flags |= SFA28_PEER_FLAG_ASSOC;
 	if (state >= IEEE80211_STA_AUTHORIZED)
 		flags |= SFA28_PEER_FLAG_AUTHORIZED;
+	if (ssta->decap_offload)
+		flags |= SFA28_PEER_FLAG_DECAP_OFFLOAD;
 
 	if (ht->ht_supported) {
 		flags |= SFA28_PEER_FLAG_HT;
@@ -829,10 +833,18 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 		u8 hw_slot = SFA28_KEY_IDX_NONE;
 
 		sfa28_tx_reset_sta_txqs(sdev, sta);
+		sfa28_rx_ba_stop_sta(sdev, sta);
 		WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
 		ssta->vif_idx = 0;
 		ssta->ptk_keyidx = 0;
+		ssta->rx_key_gen = 0;
+		ssta->rx_ccmp_pn_valid = 0;
+		ssta->rx_amsdu_active = 0;
+		ssta->rx_amsdu_pn_ok = 0;
+		ssta->rx_last_sn_valid = 0;
 		ssta->assoc = false;
+		ssta->decap_offload = false;
+		ssta->ps_sleeping = false;
 		ssta->ptk_hw_loaded = false;
 		ssta->ptk_conf = NULL;
 
@@ -987,8 +999,10 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 					 dret);
 			}
 			sfa28_tx_reset_sta_txqs(sdev, sta);
+			sfa28_rx_ba_stop_sta(sdev, sta);
 			WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
 			ssta->assoc = false;
+			ssta->decap_offload = false;
 			ssta->ptk_hw_loaded = false;
 			ssta->ptk_conf = NULL;
 		}
@@ -1154,19 +1168,25 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 		u8 win = (u8)clamp_t(u16, params->buf_size, 1,
 				     SFA28_TX_MAX_BA_WIN);
 
+		ret = sfa28_rx_ba_start(sdev, sta, (u8)tid, params->ssn, win);
+		if (ret)
+			return ret;
 		mutex_lock(&sdev->mac_lock);
 		ret = sfa28_phy_ba_action(sdev, SFA28_BA_ACTION_RX_START,
 					  sta_idx, (u8)tid, win, params->ssn,
 					  params->timeout, NULL);
 		mutex_unlock(&sdev->mac_lock);
-		if (!ret)
-			dev_info(sdev->dev,
-				 "%s: BA RX_START sta_idx=%u tid=%u win=%u ssn=%u\n",
-				 sdev->cfg->name, sta_idx, tid, win,
-				 params->ssn);
-		return ret;
+		if (ret) {
+			sfa28_rx_ba_stop(sdev, sta, (u8)tid);
+			return ret;
+		}
+		dev_info(sdev->dev,
+			 "%s: BA RX_START sta_idx=%u tid=%u win=%u ssn=%u\n",
+			 sdev->cfg->name, sta_idx, tid, win, params->ssn);
+		return 0;
 	}
 	case IEEE80211_AMPDU_RX_STOP:
+		sfa28_rx_ba_stop(sdev, sta, (u8)tid);
 		mutex_lock(&sdev->mac_lock);
 		ret = sfa28_phy_ba_action(sdev, SFA28_BA_ACTION_RX_STOP,
 					  sta_idx, (u8)tid, 0, 0, 0, NULL);
@@ -1236,6 +1256,40 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 	}
 }
 
+static void sfa28_ops_sta_set_decap_offload(struct ieee80211_hw *hw,
+					    struct ieee80211_vif *vif,
+					    struct ieee80211_sta *sta,
+					    bool enabled)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	u8 sta_idx;
+
+	mutex_lock(&sdev->mac_lock);
+	ssta->decap_offload = enabled;
+	sta_idx = READ_ONCE(ssta->sta_idx);
+	if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
+	    !READ_ONCE(sdev->crashed)) {
+		struct sfa28_sta_update_req req;
+		u16 pflags;
+		u32 max_ampdu;
+		u8 spacing, max_bw, rx_nss;
+
+		sfa28_fill_peer_caps(sta,
+				     ssta->assoc ? IEEE80211_STA_AUTHORIZED :
+						   IEEE80211_STA_NONE,
+				     &pflags, &max_ampdu, &spacing, &max_bw,
+				     &rx_nss);
+		memset(&req, 0, sizeof(req));
+		req.sta_idx = sta_idx;
+		req.changed_mask = cpu_to_le32(SFA28_STA_CHG_FLAGS);
+		req.flags = cpu_to_le16(pflags);
+		sfa28_phy_sta_update(sdev, &req);
+	}
+	mutex_unlock(&sdev->mac_lock);
+}
+
 static bool sfa28_ops_can_aggregate_in_amsdu(struct ieee80211_hw *hw,
 					     struct sk_buff *head,
 					     struct sk_buff *skb)
@@ -1283,6 +1337,7 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.set_tim = sfa28_ops_set_tim,
 	.sta_state = sfa28_ops_sta_state,
 	.sta_pre_rcu_remove = sfa28_ops_sta_pre_rcu_remove,
+	.sta_set_decap_offload = sfa28_ops_sta_set_decap_offload,
 	.ampdu_action = sfa28_ops_ampdu_action,
 	.can_aggregate_in_amsdu = sfa28_ops_can_aggregate_in_amsdu,
 	.conf_tx = sfa28_ops_conf_tx,
@@ -1351,6 +1406,9 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	ieee80211_hw_set(hw, TX_AMSDU);
 	ieee80211_hw_set(hw, TX_FRAG_LIST);
 	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
+	ieee80211_hw_set(hw, AP_LINK_PS);
+	ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
+	ieee80211_hw_set(hw, SUPPORTS_REORDERING_BUFFER);
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
 
 	sband = devm_kzalloc(sdev->dev, sizeof(*sband), GFP_KERNEL);
