@@ -98,6 +98,36 @@ static inline void sfa28_tx_free_slot_locked(struct sfa28_tx_ac_ring *ring,
 		ring->in_flight--;
 }
 
+static inline void sfa28_tx_stop_linux_q_locked(struct sfa28_dev *sdev,
+						struct sfa28_tx_ac_ring *ring,
+						u16 linux_ac)
+{
+	u8 bit = BIT(min_t(u16, linux_ac, SFA28_TX_AC_COUNT - 1));
+
+	if (!(ring->stopped_q_mask & bit)) {
+		ring->stopped_q_mask |= bit;
+		if (sdev->hw)
+			ieee80211_stop_queue(sdev->hw, linux_ac);
+	}
+}
+
+static inline void sfa28_tx_wake_stopped_qs_locked(struct sfa28_dev *sdev,
+						   struct sfa28_tx_ac_ring *ring)
+{
+	u8 mask = ring->stopped_q_mask;
+	u16 q;
+
+	if (!mask)
+		return;
+	ring->stopped_q_mask = 0;
+	if (!sdev->hw)
+		return;
+	for (q = 0; q < SFA28_TX_AC_COUNT; q++) {
+		if (mask & BIT(q))
+			ieee80211_wake_queue(sdev->hw, q);
+	}
+}
+
 static u32 sfa28_encode_rate_step(struct sfa28_dev *sdev,
 				  const struct ieee80211_tx_info *info,
 				  struct ieee80211_tx_rate *r,
@@ -313,12 +343,7 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 		ring->sub_prod = 0;
 		ring->cfm_cons = 0;
 		ring->in_flight = 0;
-		if (ring->stopped) {
-			ring->stopped = false;
-			if (sdev->hw)
-				ieee80211_wake_queue(sdev->hw,
-						     sfa28_ceva_to_linux_ac(ac));
-		}
+		sfa28_tx_wake_stopped_qs_locked(sdev, ring);
 		spin_unlock_bh(&ring->lock);
 	}
 	rcu_read_unlock();
@@ -515,8 +540,9 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 					const dma_addr_t *seg_dmas,
 					const u16 *seg_lens, u32 seg_page_mask,
 					u32 nr_segs, u16 tx_flags, bool no_ack,
-					bool linearized, u8 sta_idx, u8 vif_idx,
-					u8 key_id, u8 tid)
+					bool linearized, u16 stop_linux_ac,
+					u8 sta_idx, u8 vif_idx, u8 key_id,
+					u8 tid)
 {
 	struct sfa28_tx_slot *slot = &ring->slots[slot_id];
 	struct sfa28_tx_meta_desc *meta = slot->meta_va;
@@ -614,14 +640,14 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	wmb();
 	ring->sub_prod = sub_idx + 1;
 
-	if (!txq && ring->in_flight >= SFA28_TX_RING_SIZE && !ring->stopped) {
-		ring->stopped = true;
-		ieee80211_stop_queue(sdev->hw, sfa28_ceva_to_linux_ac(ceva_ac));
-	}
+	if (!txq && ring->in_flight >= SFA28_TX_RING_SIZE)
+		sfa28_tx_stop_linux_q_locked(sdev, ring, stop_linux_ac);
 
 	ring->submitted++;
 	if (tx_flags & SFA28_TX_FLAG_CCMP)
 		ring->encrypted++;
+	if (tx_flags & SFA28_TX_FLAG_CAB)
+		ring->cab_submitted++;
 	if (ext_dma)
 		ring->prof_ext_segs++;
 	if (linearized)
@@ -656,7 +682,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	u32 nr_segs = 0;
 	u32 hdrlen, total_segs, sub_idx, off;
 	bool no_ack, no_cck, nested_frags = false, linearized = false;
-	u16 tx_flags;
+	u16 tx_flags, stop_linux_ac;
 	u8 sta_idx = SFA28_STA_IDX_NONE;
 	u8 vif_idx = 0, key_id = 0, tid = 0;
 	__le16 fc;
@@ -709,6 +735,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	}
 
 	no_ack = !!(info->flags & IEEE80211_TX_CTL_NO_ACK) ||
+		 !!(info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) ||
 		 is_multicast_ether_addr(hdr->addr1);
 	no_cck = !!(info->flags & IEEE80211_TX_CTL_NO_CCK_RATE);
 	sfa28_tx_prepare_rates(sdev, info, no_ack, no_cck, &plan);
@@ -731,7 +758,9 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		tx_flags |= SFA28_TX_FLAG_LDPC;
 	if (plan.has_ht_vht && plan.stbc_ok && (info->flags & IEEE80211_TX_CTL_STBC))
 		tx_flags |= SFA28_TX_FLAG_STBC;
-	if (info->flags & IEEE80211_TX_CTL_AMPDU)
+	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM)
+		tx_flags |= SFA28_TX_FLAG_CAB;
+	else if (info->flags & IEEE80211_TX_CTL_AMPDU)
 		tx_flags |= SFA28_TX_FLAG_AMPDU;
 
 	if (!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
@@ -775,14 +804,15 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 
 	sub_idx = ring->sub_prod;
 	off = tx_sub_slot_off(ceva_ac, sub_idx);
+	stop_linux_ac = (tx_flags & SFA28_TX_FLAG_CAB) ?
+			min_t(u16, skb_get_queue_mapping(skb),
+			      SFA28_TX_AC_COUNT - 1) :
+			sfa28_ceva_to_linux_ac(ceva_ac);
 	if (ring->in_flight >= SFA28_TX_RING_SIZE ||
 	    (sfa28_iram_rd32(sdev, off + offsetof(struct sfa28_tx_sub_desc, ctrl)) &
 	     SFA28_TX_SUB_OWN_FW)) {
-		if (!txq && !ring->stopped) {
-			ring->stopped = true;
-			ieee80211_stop_queue(sdev->hw,
-					     sfa28_ceva_to_linux_ac(ceva_ac));
-		}
+		if (!txq)
+			sfa28_tx_stop_linux_q_locked(sdev, ring, stop_linux_ac);
 		spin_unlock_bh(&ring->lock);
 		atomic_inc(&tx->host_tx_drops_full);
 		goto err_unmap_segs;
@@ -798,8 +828,8 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	sfa28_tx_commit_slot_locked(sdev, ring, ceva_ac, sub_idx, off,
 				    (u32)slot_id, sta, skb, txq, &plan, seg_dmas,
 				    seg_lens, seg_page_mask, nr_segs, tx_flags,
-				    no_ack, linearized, sta_idx, vif_idx,
-				    key_id, tid);
+				    no_ack, linearized, stop_linux_ac, sta_idx,
+				    vif_idx, key_id, tid);
 	spin_unlock_bh(&ring->lock);
 	return true;
 
@@ -813,9 +843,22 @@ drop_free:
 void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		     struct sk_buff *skb)
 {
-	u16 linux_ac = min_t(u16, skb_get_queue_mapping(skb),
-			     SFA28_TX_AC_COUNT - 1);
-	u32 ceva_ac = sfa28_linux_to_ceva_ac(linux_ac);
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	u32 ceva_ac;
+
+	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) {
+		/*
+		 * Route DTIM multicast/broadcast frames through AC3 IRAM ring;
+		 * firmware moves SFA28_TX_FLAG_CAB frames into its bounded CAB
+		 * FIFO at ingest and chains them onto TxQueue::Bcn after DTIM.
+		 */
+		ceva_ac = 3U;
+	} else {
+		u16 linux_ac = min_t(u16, skb_get_queue_mapping(skb),
+				     SFA28_TX_AC_COUNT - 1);
+
+		ceva_ac = sfa28_linux_to_ceva_ac(linux_ac);
+	}
 
 	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac))
 		sfa28_ipc_trigger_tx(sdev);
@@ -1333,12 +1376,9 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			ring->completed++;
 			ring->airtime_hw_us += airtime_us;
 			reaped_ac_mask |= BIT(ac);
-			if (ring->stopped &&
-			    ring->in_flight <= SFA28_TX_RING_SIZE - 4) {
-				ring->stopped = false;
-				ieee80211_wake_queue(sdev->hw,
-						     sfa28_ceva_to_linux_ac((u32)ac));
-			}
+			if (ring->stopped_q_mask &&
+			    ring->in_flight <= SFA28_TX_RING_SIZE - 4)
+				sfa28_tx_wake_stopped_qs_locked(sdev, ring);
 
 			acked = !!(st & SFA28_TX_DONE_ACKED);
 			retry_limit = !!(st & SFA28_TX_DONE_RETRY_LIMIT);
@@ -1467,7 +1507,7 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 		ring->sub_prod = 0;
 		ring->cfm_cons = 0;
 		ring->in_flight = 0;
-		ring->stopped = false;
+		ring->stopped_q_mask = 0;
 		for (i = 0; i < SFA28_TX_RING_SIZE; i++) {
 			size_t flat = ac * SFA28_TX_RING_SIZE + i;
 

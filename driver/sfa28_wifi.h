@@ -244,7 +244,7 @@ struct sfa28_tx_ac_ring {
 	u32 sub_prod;
 	u32 cfm_cons;
 	u32 in_flight;
-	bool stopped;
+	u8 stopped_q_mask;
 
 	/* Per-AC host TX counters */
 	u64 submitted;
@@ -253,6 +253,7 @@ struct sfa28_tx_ac_ring {
 	u64 no_ack_ok;
 	u64 failed;
 	u64 encrypted;
+	u64 cab_submitted;
 	u64 bytes;
 	u64 airtime_hw_us;
 	u64 airtime_sw_fb;

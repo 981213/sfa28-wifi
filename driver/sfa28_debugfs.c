@@ -369,28 +369,29 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
 		u32 sub_prod, cfm_cons, in_flight;
 		bool stopped;
-		u64 sub, comp, ack, noack, fail, enc, bytes, at_hw, at_fb;
+		u64 sub, comp, ack, noack, fail, enc, cab, bytes, at_hw, at_fb;
 
 		spin_lock_bh(&ring->lock);
 		sub_prod = ring->sub_prod;
 		cfm_cons = ring->cfm_cons;
 		in_flight = ring->in_flight;
-		stopped = ring->stopped;
+		stopped = (ring->stopped_q_mask != 0);
 		sub = ring->submitted;
 		comp = ring->completed;
 		ack = ring->acked;
 		noack = ring->no_ack_ok;
 		fail = ring->failed;
 		enc = ring->encrypted;
+		cab = ring->cab_submitted;
 		bytes = ring->bytes;
 		at_hw = ring->airtime_hw_us;
 		at_fb = ring->airtime_sw_fb;
 		spin_unlock_bh(&ring->lock);
 
 		seq_printf(s,
-			   "host_%s prod=%u reap=%u inflight=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu bytes=%llu at_hw=%llu at_fb=%llu\n",
+			   "host_%s prod=%u reap=%u inflight=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu cab=%llu bytes=%llu at_hw=%llu at_fb=%llu\n",
 			   ac_names[ac], sub_prod, cfm_cons, in_flight, stopped,
-			   sub, comp, ack, noack, fail, enc, bytes, at_hw,
+			   sub, comp, ack, noack, fail, enc, cab, bytes, at_hw,
 			   at_fb);
 	}
 
