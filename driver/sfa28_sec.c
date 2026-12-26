@@ -106,7 +106,8 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 
 	mutex_lock(&sdev->mac_lock);
-	if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
+	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
+	    READ_ONCE(sdev->recovering)) {
 		mutex_unlock(&sdev->mac_lock);
 		return (cmd == DISABLE_KEY) ? 0 : -EIO;
 	}

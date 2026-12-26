@@ -68,8 +68,10 @@ static int sfa28_load_one_phy_ram(struct sfa28_dev *sdev, const char *fw_name,
 	if (!ownership_returned ||
 	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
 		sfa28_dma_quarantine(sdev, buf, dma, len, DMA_TO_DEVICE);
-		if (ret == 0)
+		if (ret == 0) {
 			WRITE_ONCE(sdev->crashed, true);
+			sfa28_schedule_recovery(sdev);
+		}
 	} else {
 		dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
 		kfree(buf);
@@ -116,7 +118,8 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 	int ret;
 
 	if (READ_ONCE(sdev->closing) || !READ_ONCE(sdev->dsp_running) ||
-	    READ_ONCE(sdev->crashed) || !sdev->phy_ready)
+	    READ_ONCE(sdev->crashed) || READ_ONCE(sdev->recovering) ||
+	    !READ_ONCE(sdev->phy_ready))
 		return RF_RET_OK;
 
 	memset(&req, 0, sizeof(req));
@@ -136,6 +139,12 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 
 	memset(&resp, 0, sizeof(resp));
 	mutex_lock(&sdev->mac_lock);
+	if (READ_ONCE(sdev->closing) || !READ_ONCE(sdev->dsp_running) ||
+	    READ_ONCE(sdev->crashed) || READ_ONCE(sdev->recovering) ||
+	    !READ_ONCE(sdev->phy_ready)) {
+		mutex_unlock(&sdev->mac_lock);
+		return RF_RET_OK;
+	}
 	ret = sfa28_rpc_call(sdev, SFA28_CMD_RF_EVENT, &req, sizeof(req),
 			     &resp, SFA28_RPC_TIMEOUT_MS);
 	mutex_unlock(&sdev->mac_lock);
@@ -153,7 +162,7 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 	return RF_RET_OK;
 }
 
-int sfa28_phy_init(struct sfa28_dev *sdev)
+int sfa28_phy_reinit(struct sfa28_dev *sdev)
 {
 	struct sfa28_phy_mac_init_req req;
 	struct sfa28_resp_desc resp;
@@ -199,7 +208,7 @@ int sfa28_phy_init(struct sfa28_dev *sdev)
 		return -EIO;
 	}
 	memcpy(&sdev->hw_info, resp.payload, sizeof(sdev->hw_info));
-	sdev->phy_ready = true;
+	WRITE_ONCE(sdev->phy_ready, true);
 
 	dev_info(sdev->dev,
 		 "PHY/MAC ready (%s): mac_v1=0x%08x hdmcfg=0x%08x hdmver=0x%08x riu=0x%08x rf_feat=0x%x mac=%pM\n",
@@ -209,14 +218,32 @@ int sfa28_phy_init(struct sfa28_dev *sdev)
 		 le32_to_cpu(sdev->hw_info.mdm_hdmversion),
 		 le32_to_cpu(sdev->hw_info.riu_version),
 		 rf_feat, sdev->mac_addr);
+	return 0;
+}
 
-	ret = sf_wifi_rf_register(sdev->rf_phy, sfa28_rf_event_cb, sdev);
-	if (ret) {
-		dev_err(sdev->dev, "sf_wifi_rf_register failed: %d\n", ret);
-		sdev->phy_ready = false;
+int sfa28_phy_init(struct sfa28_dev *sdev)
+{
+	int ret;
+
+	ret = sfa28_phy_reinit(sdev);
+	if (ret)
 		return ret;
+
+	/*
+	 * Register the RF event callback once at probe time; single-band crash
+	 * recovery keeps the registration active (returning RF_RET_OK while
+	 * recovering) so we never acquire sfa28_rf's bb_mtx under mac_lock.
+	 */
+	if (!sdev->rf_registered) {
+		ret = sf_wifi_rf_register(sdev->rf_phy, sfa28_rf_event_cb, sdev);
+		if (ret) {
+			dev_err(sdev->dev, "sf_wifi_rf_register failed: %d\n",
+				ret);
+			WRITE_ONCE(sdev->phy_ready, false);
+			return ret;
+		}
+		sdev->rf_registered = true;
 	}
-	sdev->rf_registered = true;
 	return 0;
 }
 
@@ -226,7 +253,7 @@ void sfa28_phy_fini(struct sfa28_dev *sdev)
 		sf_wifi_rf_unregister(sdev->rf_phy);
 		sdev->rf_registered = false;
 	}
-	sdev->phy_ready = false;
+	WRITE_ONCE(sdev->phy_ready, false);
 }
 
 int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
@@ -421,8 +448,10 @@ int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
 	if (!ownership_returned ||
 	    (ret == 0 && (s16)le16_to_cpu(resp.status) == -EIO)) {
 		sfa28_dma_quarantine(sdev, buf, dma, len, DMA_TO_DEVICE);
-		if (ret == 0)
+		if (ret == 0) {
 			WRITE_ONCE(sdev->crashed, true);
+			sfa28_schedule_recovery(sdev);
+		}
 	} else {
 		dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
 		kfree(buf);

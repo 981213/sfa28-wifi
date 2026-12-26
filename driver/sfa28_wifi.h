@@ -182,6 +182,7 @@ struct sfa28_tx_state {
 	dma_addr_t meta_pool_dma;
 	size_t meta_pool_size;
 	struct sfa28_tx_ac_ring ac[SFA28_TX_AC_COUNT];
+	bool locks_inited;
 	bool running;
 	bool accepting;
 	bool deferred_cleanup;
@@ -232,6 +233,7 @@ struct sfa28_dev {
 	int ipc_irq;
 	bool irq_requested;
 	bool dsp_running;
+	bool removing;
 	bool closing;
 	bool hw_enabled;
 	bool iram_enabled;
@@ -259,9 +261,18 @@ struct sfa28_dev {
 	/* Streaming defmt log reader synchronization (refcounted across unbind) */
 	struct sfa28_log_stream *log_stream;
 
-	/* Crash dump state (one-shot, published via smp_store_release) */
+	/* Crash dump & single-band automatic recovery state */
+	struct mutex crash_lock;
 	struct work_struct crash_work;
+	struct work_struct recovery_work;
 	bool crashed;
+	bool recovering;
+	u32 boot_count;
+	u32 crash_captured_boot;
+	u32 last_crash_boot;
+	u32 recovery_count;
+	unsigned long recovery_window_start;
+	u32 recovery_window_count;
 	struct sfa28_crash_dump last_crash;
 	bool has_crash_dump;
 
@@ -304,11 +315,17 @@ struct sfa28_dev {
 	struct dentry *dbg_dir;
 };
 
+/* sfa28_main.c */
+bool sfa28_auto_recovery_enabled(void);
+void sfa28_schedule_recovery(struct sfa28_dev *sdev);
+
 /* sfa28_elf.c */
 int sfa28_elf_load_firmware(struct sfa28_dev *sdev);
 
 /* sfa28_ipc.c */
 int sfa28_ipc_init(struct sfa28_dev *sdev);
+void sfa28_ipc_capture_crash_and_clear_buf(struct sfa28_dev *sdev);
+void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev);
 void sfa28_ipc_detach_log_stream(struct sfa28_dev *sdev);
 void sfa28_ipc_fini(struct sfa28_dev *sdev);
 int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms);
@@ -341,6 +358,7 @@ u32 sfa28_log_avail(struct sfa28_dev *sdev);
 /* sfa28_phy.c */
 int sfa28_phy_load_microcode(struct sfa28_dev *sdev);
 int sfa28_phy_init(struct sfa28_dev *sdev);
+int sfa28_phy_reinit(struct sfa28_dev *sdev);
 void sfa28_phy_fini(struct sfa28_dev *sdev);
 int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
 			    u32 filter_flags);
@@ -410,6 +428,8 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
 void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 				struct ieee80211_txq *txq, u16 new_limit,
 				bool ba_active);
+void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev,
+			     struct ieee80211_sta *sta);
 int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);

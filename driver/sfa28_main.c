@@ -10,7 +10,9 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -19,10 +21,38 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/spinlock.h>
+#include <net/mac80211.h>
 
 #include "sfa28_wifi.h"
 
+#define SFA28_RECOVERY_MAX_PER_WINDOW	3U
+#define SFA28_RECOVERY_WINDOW_MS	60000U
+
+static bool auto_recovery = true;
+module_param(auto_recovery, bool, 0644);
+MODULE_PARM_DESC(auto_recovery,
+		 "Automatically reset, reload firmware, and restart mac80211 on single-band crash (default=1)");
+
 static DEFINE_SPINLOCK(sfa28_shram_mux_lock);
+
+bool sfa28_auto_recovery_enabled(void)
+{
+	return READ_ONCE(auto_recovery);
+}
+
+void sfa28_schedule_recovery(struct sfa28_dev *sdev)
+{
+	if (!sfa28_auto_recovery_enabled())
+		return;
+	if (READ_ONCE(sdev->removing) || READ_ONCE(sdev->closing) ||
+	    !READ_ONCE(sdev->hw_registered))
+		return;
+	/*
+	 * Run recovery on system_long_wq (separate from crash_work on system_wq)
+	 * so recovery_work can safely cancel_work_sync(&sdev->crash_work).
+	 */
+	queue_work(system_long_wq, &sdev->recovery_work);
+}
 
 static const struct sfa28_band_cfg sfa28_lb_cfg = {
 	.band = SFA28_BAND_LB,
@@ -242,6 +272,325 @@ static void sfa28_hw_disable(struct sfa28_dev *sdev)
 	}
 }
 
+/*
+ * Cold-reset a single WiFi band (LB or HB) without touching shared IRAM clocks
+ * or shared iram_reset so the sibling band stays live during dual-band traffic.
+ *
+ * SF19A28 hardware detail: pulsing SF_WIFI_{1,2}_SYSM_RESET resets the band's
+ * peripheral clock controller (REG_GATE and REG_BOE / Bus Output Enable) back
+ * to 0. We must therefore disable and re-enable this band's exclusive clocks
+ * around the SYSM_RESET pulse so CCF restores REG_GATE and REG_BOE before any
+ * wlan_base MMIO access (reading wlan_base with BOE=0 hangs the CPU bus).
+ */
+static int sfa28_hw_reset_band(struct sfa28_dev *sdev)
+{
+	u32 sig;
+	int ret;
+
+	/* Stop M6251 strictly via POR_RESETN=0 (never ARESETN alone). */
+	sfa28_dsp_stop(sdev);
+
+	/* Assert exclusive WLAN reset and gate per-band clocks before SYSM_RESET. */
+	ret = reset_control_assert(sdev->wlan_reset);
+	if (ret) {
+		dev_err(sdev->dev, "single-band wlan_reset assert failed: %d\n",
+			ret);
+		return ret;
+	}
+	writel(BIT(1), sdev->mem_ctrl);
+	wmb();
+	udelay(20);
+
+	clk_disable_unprepare(sdev->dsp_clk);
+	clk_disable_unprepare(sdev->axis_clk);
+	clk_disable_unprepare(sdev->bus_clk);
+	clk_disable_unprepare(sdev->wlan_clk);
+	sdev->hw_enabled = false;
+
+	/* Exit internal SRAM power-down and pulse SYSM_RESET (0 -> 1). */
+	writel(0, sdev->mem_ctrl);
+	wmb();
+	writew(0, sdev->sysm_reset);
+	wmb();
+	udelay(10);
+	writew(1, sdev->sysm_reset);
+	wmb();
+	udelay(10);
+	writel(0, sdev->mem_ctrl);
+	wmb();
+
+	/* Re-enable per-band clocks so CCF restores REG_GATE + REG_BOE. */
+	ret = clk_set_rate(sdev->wlan_clk, 375000000);
+	if (ret) {
+		dev_err(sdev->dev, "single-band wlan_clk set_rate failed: %d\n",
+			ret);
+		goto err_sys_clk;
+	}
+	ret = clk_prepare_enable(sdev->wlan_clk);
+	if (ret)
+		goto err_sys_clk;
+
+	ret = clk_prepare_enable(sdev->bus_clk);
+	if (ret)
+		goto err_wlan_clk;
+
+	ret = clk_prepare_enable(sdev->axis_clk);
+	if (ret)
+		goto err_bus_clk;
+
+	ret = clk_prepare_enable(sdev->dsp_clk);
+	if (ret)
+		goto err_axis_clk;
+
+	if (sdev->cfg->band == SFA28_BAND_LB) {
+		ret = clk_set_rate(sdev->wlan_clk, 300000000);
+		if (ret)
+			goto err_dsp_clk;
+		ret = clk_set_rate(sdev->bus_clk, 300000000);
+		if (ret)
+			goto err_dsp_clk;
+		ret = clk_set_rate(sdev->dsp_clk, 375000000);
+		if (ret)
+			goto err_dsp_clk;
+	}
+
+	ret = reset_control_deassert(sdev->wlan_reset);
+	if (ret) {
+		dev_err(sdev->dev,
+			"single-band wlan_reset deassert failed: %d\n", ret);
+		goto err_dsp_clk;
+	}
+	udelay(20);
+
+	sdev->hw_enabled = true;
+	sfa28_configure_shram_mux(sdev);
+
+	sig = readl(sdev->wlan_base + SFA28_IPC_APP_SIGNATURE);
+	if (sig != SFA28_IPC_SIGNATURE_VAL) {
+		dev_err(sdev->dev,
+			"IPC signature mismatch after single-band reset: 0x%08x\n",
+			sig);
+		return -ENODEV;
+	}
+	return 0;
+
+err_dsp_clk:
+	clk_disable_unprepare(sdev->dsp_clk);
+err_axis_clk:
+	clk_disable_unprepare(sdev->axis_clk);
+err_bus_clk:
+	clk_disable_unprepare(sdev->bus_clk);
+err_wlan_clk:
+	clk_disable_unprepare(sdev->wlan_clk);
+err_sys_clk:
+	writel(BIT(1), sdev->mem_ctrl);
+	clk_disable_unprepare(sdev->system_clk);
+	return ret;
+}
+
+static void sfa28_recovery_work_fn(struct work_struct *work)
+{
+	struct sfa28_dev *sdev = container_of(work, struct sfa28_dev,
+					      recovery_work);
+	unsigned long now = jiffies;
+	bool need_restart;
+	int ret;
+
+	if (READ_ONCE(sdev->removing) || READ_ONCE(sdev->closing) ||
+	    !READ_ONCE(sdev->hw_registered) || !sfa28_auto_recovery_enabled() ||
+	    !READ_ONCE(sdev->crashed))
+		return;
+
+	/*
+	 * Serialize recovery with mac80211 interface lifecycle under wiphy_lock
+	 * (same lock order as mac80211 callbacks: wiphy_lock -> mac_lock) so an
+	 * idle PHY cannot open an interface concurrently with restart replay.
+	 */
+	wiphy_lock(sdev->hw->wiphy);
+
+	if (READ_ONCE(sdev->removing) || READ_ONCE(sdev->closing) ||
+	    !READ_ONCE(sdev->hw_registered) || !sfa28_auto_recovery_enabled() ||
+	    !READ_ONCE(sdev->crashed)) {
+		wiphy_unlock(sdev->hw->wiphy);
+		return;
+	}
+
+	/* Bound recovery loops to 3 attempts per 60 seconds. */
+	if (sdev->recovery_window_count == 0 ||
+	    time_after(now, sdev->recovery_window_start +
+			    msecs_to_jiffies(SFA28_RECOVERY_WINDOW_MS))) {
+		sdev->recovery_window_start = now;
+		sdev->recovery_window_count = 0;
+	}
+	if (sdev->recovery_window_count >= SFA28_RECOVERY_MAX_PER_WINDOW) {
+		dev_err(sdev->dev,
+			"%s: automatic crash recovery rate-limited (%u crashes in %u ms); halting band\n",
+			sdev->cfg->name, sdev->recovery_window_count,
+			SFA28_RECOVERY_WINDOW_MS);
+		wiphy_unlock(sdev->hw->wiphy);
+		return;
+	}
+	sdev->recovery_window_count++;
+
+	dev_warn(sdev->dev,
+		 "%s: starting single-band automatic crash recovery (attempt #%u)\n",
+		 sdev->cfg->name, sdev->recovery_count + 1U);
+
+	WRITE_ONCE(sdev->recovering, true);
+	WRITE_ONCE(sdev->phy_ready, false);
+	cancel_work_sync(&sdev->tim_work);
+
+	mutex_lock(&sdev->mac_lock);
+
+	need_restart = sdev->active_vif != NULL || sdev->mon_count > 0 ||
+		       READ_ONCE(sdev->rx.running) ||
+		       READ_ONCE(sdev->tx.running);
+
+	/* Quiesce host data plane and mask all IPC IRQs for this band. */
+	sfa28_tx_quiesce_submit(sdev);
+	sfa28_ipc_tx_irq_disable(sdev);
+	sfa28_rx_fini_pre_reset(sdev);
+	sfa28_tx_fini_pre_reset(sdev);
+
+	if (sdev->hw_enabled) {
+		writel(0xFFFFFFFFU,
+		       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+		writel(0xFFFFFFFFU, sdev->wlan_base + SFA28_IPC_EMB2APP_ACK);
+		wmb();
+	}
+	if (sdev->irq_requested)
+		synchronize_irq(sdev->ipc_irq);
+
+	/*
+	 * Drain any pre-reset crash_work (on system_wq) now that IRQs are
+	 * masked so a delayed old crash notification cannot fault the new boot.
+	 */
+	cancel_work_sync(&sdev->crash_work);
+
+	/* Ensure crash dump is captured before resetting DSP/IRAM/crash_buf. */
+	sfa28_ipc_capture_crash_and_clear_buf(sdev);
+
+	/* Cold-reset this band only (shared IRAM stays live for sibling band). */
+	ret = sfa28_hw_reset_band(sdev);
+	if (ret) {
+		dev_err(sdev->dev, "%s: single-band reset failed: %d\n",
+			sdev->cfg->name, ret);
+		goto err_unlock;
+	}
+
+	/* M6251 & Host DMA are now quiesced: safe to release deferred DMA rings. */
+	sfa28_tx_fini_post_reset(sdev);
+	sfa28_rx_fini_post_reset(sdev);
+	sfa28_dma_release_quarantine(sdev);
+
+	/*
+	 * Reset driver SoftMAC mirrors because ieee80211_restart_hw() replays
+	 * start -> add_interface -> config -> sta_state -> set_key -> start_ap
+	 * without invoking ops->stop() or remove_interface() first.
+	 */
+	sdev->active_vif = NULL;
+	sdev->vif_role = SFA28_VIF_ROLE_NONE;
+	sdev->mon_count = 0;
+	sdev->assoc_sta_count = 0;
+	sdev->beacon_enabled = false;
+	eth_zero_addr(sdev->active_bssid);
+	sfa28_sec_clear_all_locked(sdev);
+
+	/*
+	 * Reset IRAM IPC rings (preserving fw_boot_count) and advance the host
+	 * boot generation BEFORE restarting M6251 so any new-boot crash during
+	 * initialization is captured and never discarded.
+	 */
+	sfa28_ipc_reset_for_recovery(sdev);
+
+	ret = sfa28_elf_load_firmware(sdev);
+	if (ret) {
+		dev_err(sdev->dev, "%s: recovery ELF load failed: %d\n",
+			sdev->cfg->name, ret);
+		goto err_dsp_stop;
+	}
+
+	sfa28_dsp_start(sdev);
+
+	ret = sfa28_ipc_wait_ready(sdev, SFA28_BOOT_TIMEOUT_MS);
+	if (ret) {
+		dev_err(sdev->dev, "%s: recovery firmware boot timeout: %d\n",
+			sdev->cfg->name, ret);
+		goto err_dsp_stop;
+	}
+
+	ret = sfa28_phy_load_microcode(sdev);
+	if (ret) {
+		dev_err(sdev->dev, "%s: recovery PHY microcode load failed: %d\n",
+			sdev->cfg->name, ret);
+		goto err_dsp_stop;
+	}
+
+	ret = sfa28_phy_reinit(sdev);
+	if (ret) {
+		dev_err(sdev->dev, "%s: recovery PHY/MAC init failed: %d\n",
+			sdev->cfg->name, ret);
+		goto err_dsp_stop;
+	}
+
+	ret = sfa28_rx_init(sdev);
+	if (ret) {
+		dev_err(sdev->dev, "%s: recovery RX init failed: %d\n",
+			sdev->cfg->name, ret);
+		goto err_dsp_stop;
+	}
+
+	ret = sfa28_tx_init(sdev);
+	if (ret) {
+		dev_err(sdev->dev, "%s: recovery TX init failed: %d\n",
+			sdev->cfg->name, ret);
+		sfa28_rx_fini_pre_reset(sdev);
+		goto err_dsp_stop;
+	}
+
+	/* Verify the newly booted firmware did not crash during init. */
+	if (READ_ONCE(sdev->crashed)) {
+		dev_err(sdev->dev,
+			"%s: firmware crashed during recovery initialization\n",
+			sdev->cfg->name);
+		sfa28_rx_fini_pre_reset(sdev);
+		sfa28_tx_fini_pre_reset(sdev);
+		goto err_dsp_stop;
+	}
+
+	WRITE_ONCE(sdev->recovery_count, READ_ONCE(sdev->recovery_count) + 1U);
+	WRITE_ONCE(sdev->recovering, false);
+	mutex_unlock(&sdev->mac_lock);
+
+	if (need_restart && !READ_ONCE(sdev->removing) &&
+	    !READ_ONCE(sdev->closing) && READ_ONCE(sdev->hw_registered)) {
+		dev_info(sdev->dev,
+			 "%s: firmware reloaded (boot_count=%u recoveries=%u), invoking ieee80211_restart_hw\n",
+			 sdev->cfg->name, READ_ONCE(sdev->boot_count),
+			 READ_ONCE(sdev->recovery_count));
+		ieee80211_restart_hw(sdev->hw);
+	} else {
+		dev_info(sdev->dev,
+			 "%s: idle firmware reloaded (boot_count=%u recoveries=%u)\n",
+			 sdev->cfg->name, READ_ONCE(sdev->boot_count),
+			 READ_ONCE(sdev->recovery_count));
+	}
+	wiphy_unlock(sdev->hw->wiphy);
+	return;
+
+err_dsp_stop:
+	sfa28_dsp_stop(sdev);
+	sfa28_rx_fini_post_reset(sdev);
+	sfa28_tx_fini_post_reset(sdev);
+	/* Keep any newly quarantined DMA buffers until a future wlan_reset or remove(). */
+err_unlock:
+	WRITE_ONCE(sdev->phy_ready, false);
+	WRITE_ONCE(sdev->crashed, true);
+	WRITE_ONCE(sdev->recovering, false);
+	mutex_unlock(&sdev->mac_lock);
+	wiphy_unlock(sdev->hw->wiphy);
+}
+
 static int sfa28_wifi_probe(struct platform_device *pdev)
 {
 	const struct sfa28_band_cfg *cfg = of_device_get_match_data(&pdev->dev);
@@ -261,6 +610,7 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	sdev->dev = &pdev->dev;
 	sdev->cfg = cfg;
 	mutex_init(&sdev->mac_lock);
+	INIT_WORK(&sdev->recovery_work, sfa28_recovery_work_fn);
 	platform_set_drvdata(pdev, sdev);
 
 	if (of_get_mac_address(sdev->dev->of_node, sdev->mac_addr)) {
@@ -449,6 +799,13 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 {
 	struct sfa28_dev *sdev = platform_get_drvdata(pdev);
 
+	/*
+	 * Block and drain automatic crash recovery before unregistering
+	 * mac80211 so ieee80211_restart_hw() can never race with teardown.
+	 */
+	WRITE_ONCE(sdev->removing, true);
+	cancel_work_sync(&sdev->recovery_work);
+
 	sfa28_mac80211_unregister(sdev);
 	/* Stop shared NAPI via rx_fini_pre_reset() before tearing down TX state. */
 	sfa28_rx_fini_pre_reset(sdev);
@@ -467,6 +824,7 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 
 	sfa28_dsp_stop(sdev);
 	sfa28_ipc_fini(sdev);
+	cancel_work_sync(&sdev->recovery_work);
 	sfa28_hw_disable(sdev);
 	/* Both M6251 (POR_RESETN=0) and Host DMA (wlan_reset) are now quiesced. */
 	sfa28_tx_fini_post_reset(sdev);

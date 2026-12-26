@@ -905,6 +905,37 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 	}
 }
 
+void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
+{
+	u16 tid;
+
+	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
+		struct ieee80211_txq *txq = sta->txq[tid];
+		struct sfa28_tx_ac_ring *ring;
+		struct sfa28_txq *stxq;
+		unsigned long flags;
+
+		if (!txq)
+			continue;
+		ring = &sdev->tx.ac[linux_to_ceva_ac(txq->ac)];
+		stxq = (struct sfa28_txq *)txq->drv_priv;
+		spin_lock_irqsave(&ring->lock, flags);
+		stxq->credit_limit = SFA28_TX_NON_BA_CREDITS;
+		stxq->credits = SFA28_TX_NON_BA_CREDITS;
+		stxq->ba_active = false;
+		stxq->initialized = true;
+		spin_unlock_irqrestore(&ring->lock, flags);
+
+		/*
+		 * Re-arm surviving TXQs with mac80211's scheduler so any queue
+		 * that was parked at zero credits before recovery resumes TX.
+		 */
+		local_bh_disable();
+		ieee80211_return_txq(sdev->hw, txq, false);
+		local_bh_enable();
+	}
+}
+
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
@@ -1187,9 +1218,13 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
+		unsigned long flags;
 
-		spin_lock_init(&ring->sched_lock);
-		spin_lock_init(&ring->lock);
+		if (!tx->locks_inited) {
+			spin_lock_init(&ring->sched_lock);
+			spin_lock_init(&ring->lock);
+		}
+		spin_lock_irqsave(&ring->lock, flags);
 		ring->free_mask[0] = ~0ULL;
 		ring->free_mask[1] = ~0ULL;
 		ring->sub_prod = 0;
@@ -1205,7 +1240,9 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 				flat * sizeof(struct sfa28_tx_meta_desc);
 			ring->slots[i].credited_sta_idx = SFA28_STA_IDX_NONE;
 		}
+		spin_unlock_irqrestore(&ring->lock, flags);
 	}
+	tx->locks_inited = true;
 
 	return 0;
 }

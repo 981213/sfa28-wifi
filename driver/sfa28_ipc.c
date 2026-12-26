@@ -109,6 +109,7 @@ static void sfa28_drain_resp_ring(struct sfa28_dev *sdev)
 		WRITE_ONCE(sdev->crashed, true);
 		sfa28_abort_pending_rpcs(sdev, -EPROTO);
 		sfa28_log_wake(sdev, true);
+		sfa28_schedule_recovery(sdev);
 		return;
 	}
 
@@ -161,6 +162,7 @@ static void sfa28_drain_evt_ring(struct sfa28_dev *sdev)
 		WRITE_ONCE(sdev->crashed, true);
 		sfa28_abort_pending_rpcs(sdev, -EPROTO);
 		sfa28_log_wake(sdev, true);
+		sfa28_schedule_recovery(sdev);
 		return;
 	}
 
@@ -183,25 +185,22 @@ static void sfa28_drain_evt_ring(struct sfa28_dev *sdev)
 	}
 }
 
-static void sfa28_crash_work_fn(struct work_struct *work)
+static void sfa28_capture_crash_dump_locked(struct sfa28_dev *sdev)
 {
-	struct sfa28_dev *sdev = container_of(work, struct sfa28_dev, crash_work);
 	struct sfa28_crash_dump dump;
-	u32 valid, reason;
+	u32 valid, reason, cur_boot;
 	int i;
+
+	lockdep_assert_held(&sdev->crash_lock);
+
+	cur_boot = READ_ONCE(sdev->boot_count);
+	if (sdev->crash_captured_boot == cur_boot)
+		return;
 
 	rmb();
 	valid = iram_rd32(sdev, offsetof(struct sfa28_iram_header, crash_valid));
 	reason = iram_rd32(sdev, offsetof(struct sfa28_iram_header, crash_reason));
-
-	WRITE_ONCE(sdev->crashed, true);
-	complete(&sdev->ready_comp);
-	sfa28_abort_pending_rpcs(sdev, -EIO);
-	sfa28_log_wake(sdev, true);
-
-	/* One-shot capture per boot to keep last_crash immutable for readers. */
-	if (smp_load_acquire(&sdev->has_crash_dump))
-		return;
+	sdev->crash_captured_boot = cur_boot;
 
 	if (valid != SFA28_CRASH_MAGIC) {
 		dev_err(sdev->dev,
@@ -218,6 +217,7 @@ static void sfa28_crash_work_fn(struct work_struct *work)
 	}
 
 	sdev->last_crash = dump;
+	sdev->last_crash_boot = cur_boot;
 	smp_store_release(&sdev->has_crash_dump, true);
 
 	dev_err(sdev->dev,
@@ -257,6 +257,43 @@ static void sfa28_crash_work_fn(struct work_struct *work)
 		}
 	}
 #endif
+}
+
+static void sfa28_crash_work_fn(struct work_struct *work)
+{
+	struct sfa28_dev *sdev = container_of(work, struct sfa28_dev, crash_work);
+
+	if (READ_ONCE(sdev->closing))
+		return;
+
+	WRITE_ONCE(sdev->crashed, true);
+	complete(&sdev->ready_comp);
+	sfa28_abort_pending_rpcs(sdev, -EIO);
+	sfa28_log_wake(sdev, true);
+
+	mutex_lock(&sdev->crash_lock);
+	if (!READ_ONCE(sdev->closing))
+		sfa28_capture_crash_dump_locked(sdev);
+	mutex_unlock(&sdev->crash_lock);
+
+	if (!READ_ONCE(sdev->recovering))
+		sfa28_schedule_recovery(sdev);
+}
+
+void sfa28_ipc_capture_crash_and_clear_buf(struct sfa28_dev *sdev)
+{
+	mutex_lock(&sdev->crash_lock);
+	if (sdev->iram_enabled && sdev->crash_buf) {
+		if (sdev->crash_captured_boot != READ_ONCE(sdev->boot_count)) {
+			u32 valid = iram_rd32(sdev,
+					      offsetof(struct sfa28_iram_header,
+						       crash_valid));
+			if (valid == SFA28_CRASH_MAGIC)
+				sfa28_capture_crash_dump_locked(sdev);
+		}
+		memset(sdev->crash_buf, 0, sdev->crash_size);
+	}
+	mutex_unlock(&sdev->crash_lock);
 }
 
 static irqreturn_t sfa28_ipc_irq_handler(int irq, void *dev_id)
@@ -383,8 +420,14 @@ int sfa28_ipc_init(struct sfa28_dev *sdev)
 
 	INIT_WORK(&sdev->crash_work, sfa28_crash_work_fn);
 	INIT_LIST_HEAD(&sdev->dma_quarantine);
+	mutex_init(&sdev->crash_lock);
 	WRITE_ONCE(sdev->closing, false);
+	WRITE_ONCE(sdev->removing, false);
 	WRITE_ONCE(sdev->crashed, false);
+	WRITE_ONCE(sdev->recovering, false);
+	WRITE_ONCE(sdev->boot_count, 1);
+	sdev->crash_captured_boot = 0;
+	sdev->last_crash_boot = 0;
 	smp_store_release(&sdev->has_crash_dump, false);
 
 	ret = dma_set_mask_and_coherent(sdev->dev, DMA_BIT_MASK(29));
@@ -476,6 +519,78 @@ err_free_stream:
 	sfa28_log_stream_put(sdev->log_stream);
 	sdev->log_stream = NULL;
 	return ret;
+}
+
+void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev)
+{
+	struct sfa28_log_stream *stream = sdev->log_stream;
+	unsigned long flags;
+	u32 prev_boots;
+	int i;
+
+	/*
+	 * Serialize log_buf/IRAM reset with defmt readers, crash dump capture,
+	 * pending RPC waiters, and CMD ring publishers. Advance boot_count
+	 * BEFORE clearing `crashed` or starting M6251 so stale pre-reset RPC
+	 * waiters cannot publish into the new IRAM or fault the new boot.
+	 */
+	if (stream)
+		mutex_lock(&stream->lock);
+	mutex_lock(&sdev->crash_lock);
+
+	spin_lock_irqsave(&sdev->rpc_lock, flags);
+	for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
+		struct sfa28_rpc_waiter *w = &sdev->waiters[i];
+
+		if (w->state == SFA28_WAITER_PENDING) {
+			w->err = -EIO;
+			w->state = SFA28_WAITER_DONE;
+			complete(&w->done);
+		}
+	}
+	WRITE_ONCE(sdev->boot_count, READ_ONCE(sdev->boot_count) + 1U);
+	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+
+	reinit_completion(&sdev->ready_comp);
+
+	spin_lock_irqsave(&sdev->cmd_lock, flags);
+	prev_boots = iram_rd32(sdev,
+			       offsetof(struct sfa28_iram_header, fw_boot_count));
+	if (sdev->log_buf)
+		memset(sdev->log_buf, 0, sdev->log_size);
+
+	memset_io(sdev->iram_base, 0, sizeof(struct sfa28_iram_layout));
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, magic),
+		  SFA28_ABI_MAGIC);
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, abi_version),
+		  SFA28_ABI_VERSION);
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, host_band),
+		  sdev->cfg->band);
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, fw_boot_count),
+		  prev_boots);
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_dma_addr),
+		  (u32)sdev->log_dma);
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_size),
+		  sdev->log_size);
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_dma_addr),
+		  (u32)sdev->crash_dma);
+	iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_size),
+		  sdev->crash_size);
+	wmb();
+
+	WRITE_ONCE(sdev->crashed, false);
+
+	/* Clear stale doorbells and unmask control-plane IPC IRQs before M6251 start. */
+	writel(0xFFFFFFFFU, sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+	writel(0xFFFFFFFFU, sdev->wlan_base + SFA28_IPC_EMB2APP_ACK);
+	writel(SFA28_E2A_MASK_ALL & ~(SFA28_E2A_BIT_RX | SFA28_E2A_BIT_TX_DONE),
+	       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_SET);
+	wmb();
+	spin_unlock_irqrestore(&sdev->cmd_lock, flags);
+
+	mutex_unlock(&sdev->crash_lock);
+	if (stream)
+		mutex_unlock(&stream->lock);
 }
 
 void sfa28_ipc_detach_log_stream(struct sfa28_dev *sdev)
@@ -644,7 +759,8 @@ int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 	bool has_dma = !!(cmd_flags &
 			  (SFA28_CMD_FLAG_HAS_DMA_IN | SFA28_CMD_FLAG_HAS_DMA_OUT));
 	unsigned long flags;
-	u32 seq, head, tail, slot, off;
+	u32 seq, boot_gen, head, tail, slot, off;
+	bool sched_recovery = false;
 	long rem;
 	int i, ret;
 
@@ -665,6 +781,7 @@ int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 		spin_unlock_irqrestore(&sdev->rpc_lock, flags);
 		return -EIO;
 	}
+	boot_gen = READ_ONCE(sdev->boot_count);
 	for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
 		if (sdev->waiters[i].state == SFA28_WAITER_FREE) {
 			waiter = &sdev->waiters[i];
@@ -691,6 +808,13 @@ int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 		memcpy(cmd.payload, req_payload, req_len);
 
 	spin_lock_irqsave(&sdev->cmd_lock, flags);
+	if (READ_ONCE(sdev->boot_count) != boot_gen ||
+	    READ_ONCE(sdev->closing) || !READ_ONCE(sdev->dsp_running) ||
+	    READ_ONCE(sdev->crashed)) {
+		spin_unlock_irqrestore(&sdev->cmd_lock, flags);
+		ret = -EIO;
+		goto out_release_waiter;
+	}
 	head = iram_rd32(sdev, offsetof(struct sfa28_iram_header, cmd_head));
 	tail = iram_rd32(sdev, offsetof(struct sfa28_iram_header, cmd_tail));
 	if ((u32)(head - tail) >= SFA28_CMD_RING_SIZE) {
@@ -732,11 +856,16 @@ int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 	waiter->state = SFA28_WAITER_FREE;
 	if (has_dma && ret != 0) {
 		/* Firmware did not acknowledge return of the DMA buffer. */
-		WRITE_ONCE(sdev->crashed, true);
 		if (ownership_returned)
 			*ownership_returned = false;
+		if (READ_ONCE(sdev->boot_count) == boot_gen) {
+			WRITE_ONCE(sdev->crashed, true);
+			sched_recovery = true;
+		}
 	}
 	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+	if (sched_recovery)
+		sfa28_schedule_recovery(sdev);
 	return ret;
 
 out_release_waiter:

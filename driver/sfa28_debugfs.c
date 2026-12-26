@@ -499,19 +499,22 @@ static const struct file_operations sfa28_dbg_fault_fops = {
 static int sfa28_dbg_crash_show(struct seq_file *s, void *unused)
 {
 	struct sfa28_dev *sdev = s->private;
-	const struct sfa28_crash_dump *d = &sdev->last_crash;
+	const struct sfa28_crash_dump *d;
 	u32 sw_len;
 	int i;
 
+	mutex_lock(&sdev->crash_lock);
 	if (!smp_load_acquire(&sdev->has_crash_dump)) {
+		mutex_unlock(&sdev->crash_lock);
 		seq_puts(s, "none\n");
 		return 0;
 	}
+	d = &sdev->last_crash;
 
-	seq_printf(s, "magic=0x%08x version=%u reason=%u band=%u vector=%u\n",
+	seq_printf(s, "magic=0x%08x version=%u reason=%u band=%u vector=%u boot=%u\n",
 		   le32_to_cpu(d->magic), le32_to_cpu(d->version),
 		   le32_to_cpu(d->reason), le32_to_cpu(d->band),
-		   le32_to_cpu(d->vector));
+		   le32_to_cpu(d->vector), sdev->last_crash_boot);
 	seq_printf(s, "Status=0x%08x Cause=0x%08x EPC=0x%08x BadVAddr=0x%08x ErrorEPC=0x%08x PRId=0x%08x\n",
 		   le32_to_cpu(d->cp0_status), le32_to_cpu(d->cp0_cause),
 		   le32_to_cpu(d->cp0_epc), le32_to_cpu(d->cp0_badvaddr),
@@ -544,6 +547,7 @@ static int sfa28_dbg_crash_show(struct seq_file *s, void *unused)
 		}
 		seq_puts(s, "\n");
 	}
+	mutex_unlock(&sdev->crash_lock);
 
 	return 0;
 }
@@ -557,9 +561,10 @@ static int sfa28_dbg_status_show(struct seq_file *s, void *unused)
 	memcpy_fromio(&hdr, sdev->iram_base, sizeof(hdr));
 	rmb();
 
-	seq_printf(s, "band=%s fw=%s dsp_running=%d crashed=%d vif_role=%u assoc_stas=%u bcn=%d bssid=%pM\n",
+	seq_printf(s, "band=%s fw=%s dsp_running=%d crashed=%d recovering=%d recoveries=%u vif_role=%u assoc_stas=%u bcn=%d bssid=%pM\n",
 		   sdev->cfg->name, sdev->cfg->fw_name,
 		   READ_ONCE(sdev->dsp_running), READ_ONCE(sdev->crashed),
+		   READ_ONCE(sdev->recovering), READ_ONCE(sdev->recovery_count),
 		   sdev->vif_role, sdev->assoc_sta_count, sdev->beacon_enabled,
 		   sdev->active_bssid);
 	if (sdev->build_id_len > 0)

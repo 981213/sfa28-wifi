@@ -272,9 +272,28 @@ static int sfa28_ops_start(struct ieee80211_hw *hw)
 	int ret;
 
 	mutex_lock(&sdev->mac_lock);
-	if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
+	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
+	    READ_ONCE(sdev->recovering)) {
 		mutex_unlock(&sdev->mac_lock);
 		return -EIO;
+	}
+
+	/* Guard against double start (which would BUG_ON in napi_enable). */
+	if (READ_ONCE(sdev->rx.running) || READ_ONCE(sdev->tx.running)) {
+		bool tx_q = false, rx_q = false;
+
+		if (READ_ONCE(sdev->tx.running)) {
+			sfa28_tx_quiesce_submit(sdev);
+			tx_q = (sfa28_phy_set_tx_config(sdev, false, 0, 0) == 0);
+			sfa28_ipc_tx_irq_disable(sdev);
+		}
+		if (READ_ONCE(sdev->rx.running)) {
+			rx_q = (sfa28_phy_set_rx_config(sdev, false,
+							sdev->cur_filter_flags) == 0);
+			sfa28_rx_stop(sdev, rx_q);
+		}
+		if (READ_ONCE(sdev->tx.running))
+			sfa28_tx_stop(sdev, tx_q);
 	}
 
 	ret = sfa28_tx_start(sdev);
@@ -386,7 +405,8 @@ static int sfa28_ops_add_interface(struct ieee80211_hw *hw,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&sdev->mac_lock);
-	if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
+	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
+	    READ_ONCE(sdev->recovering)) {
 		mutex_unlock(&sdev->mac_lock);
 		return -EIO;
 	}
@@ -479,7 +499,8 @@ static int sfa28_ops_change_interface(struct ieee80211_hw *hw,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&sdev->mac_lock);
-	if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
+	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
+	    READ_ONCE(sdev->recovering)) {
 		mutex_unlock(&sdev->mac_lock);
 		return -EIO;
 	}
@@ -807,6 +828,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 		u8 sta_idx = SFA28_STA_IDX_NONE;
 		u8 hw_slot = SFA28_KEY_IDX_NONE;
 
+		sfa28_tx_reset_sta_txqs(sdev, sta);
 		WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
 		ssta->vif_idx = 0;
 		ssta->ptk_keyidx = 0;
@@ -964,6 +986,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 					 sdev->cfg->name, sta->addr, sta_idx,
 					 dret);
 			}
+			sfa28_tx_reset_sta_txqs(sdev, sta);
 			WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
 			ssta->assoc = false;
 			ssta->ptk_hw_loaded = false;
@@ -1119,7 +1142,8 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 	if (tid >= IEEE80211_NUM_TIDS || sta_idx >= SFA28_MAX_PEERS)
 		return -EINVAL;
 
-	if (READ_ONCE(sdev->crashed) || !sdev->phy_ready) {
+	if (READ_ONCE(sdev->crashed) || READ_ONCE(sdev->recovering) ||
+	    !READ_ONCE(sdev->phy_ready)) {
 		if (params->action == IEEE80211_AMPDU_TX_STOP_CONT)
 			ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
 		return 0;
@@ -1212,11 +1236,25 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 	}
 }
 
+static void sfa28_ops_reconfig_complete(struct ieee80211_hw *hw,
+					enum ieee80211_reconfig_type reconfig_type)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+
+	dev_info(sdev->dev, "%s: mac80211 reconfig complete (type=%u)\n",
+		 sdev->cfg->name, reconfig_type);
+
+	if (reconfig_type == IEEE80211_RECONFIG_TYPE_RESTART)
+		sfa28_tx_resume_submit(sdev);
+}
+
 static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.tx = sfa28_ops_tx,
 	.wake_tx_queue = sfa28_ops_wake_tx_queue,
 	.start = sfa28_ops_start,
 	.stop = sfa28_ops_stop,
+	.reconfig_complete = sfa28_ops_reconfig_complete,
 	.add_interface = sfa28_ops_add_interface,
 	.change_interface = sfa28_ops_change_interface,
 	.remove_interface = sfa28_ops_remove_interface,
@@ -1323,7 +1361,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 		dev_err(sdev->dev, "ieee80211_register_hw failed: %d\n", ret);
 		goto err_free_hw;
 	}
-	sdev->hw_registered = true;
+	WRITE_ONCE(sdev->hw_registered, true);
 
 	dev_info(sdev->dev, "registered mac80211 PHY %s (%s)\n",
 		 wiphy_name(hw->wiphy), sdev->cfg->name);
@@ -1337,11 +1375,11 @@ err_free_hw:
 
 void sfa28_mac80211_unregister(struct sfa28_dev *sdev)
 {
-	if (sdev->hw_registered) {
+	if (READ_ONCE(sdev->hw_registered)) {
 		cancel_work_sync(&sdev->tim_work);
 		ieee80211_unregister_hw(sdev->hw);
 		cancel_work_sync(&sdev->tim_work);
-		sdev->hw_registered = false;
+		WRITE_ONCE(sdev->hw_registered, false);
 	}
 }
 
