@@ -322,7 +322,7 @@ static int sfa28_ops_start(struct ieee80211_hw *hw)
 		return ret;
 	}
 
-	ret = sfa28_phy_set_tx_config(sdev, true, 0,
+	ret = sfa28_phy_set_tx_config(sdev, true, READ_ONCE(sdev->tx_power_override),
 				      SFA28_TX_DEFAULT_WATCHDOG_US);
 	if (ret) {
 		bool tx_q = !READ_ONCE(sdev->crashed) &&

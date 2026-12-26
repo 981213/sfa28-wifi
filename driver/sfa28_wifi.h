@@ -337,6 +337,7 @@ struct sfa28_dev {
 	u16 max_tx_mpdu_len;
 	u16 max_rx_mpdu_len;
 	u32 shram_tx_be_bytes;
+	u32 tx_power_override;
 	struct ieee80211_sta __rcu *peers[SFA28_MAX_PEERS];
 	u32 next_sta_gen;
 	const struct ieee80211_key_conf *gtk_conf[4];

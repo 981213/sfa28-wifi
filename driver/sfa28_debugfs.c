@@ -749,6 +749,56 @@ static const struct file_operations sfa28_dbg_prof_fops = {
 	.release = single_release,
 };
 
+static int sfa28_dbg_tx_power_show(struct seq_file *s, void *unused)
+{
+	struct sfa28_dev *sdev = s->private;
+
+	seq_printf(s, "%u\n", READ_ONCE(sdev->tx_power_override));
+	return 0;
+}
+
+static int sfa28_dbg_tx_power_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sfa28_dbg_tx_power_show, inode->i_private);
+}
+
+static ssize_t sfa28_dbg_tx_power_write(struct file *file,
+					const char __user *ubuf,
+					size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct sfa28_dev *sdev = s->private;
+	char buf[16];
+	u32 val;
+	int ret;
+
+	if (count == 0 || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	ret = kstrtou32(strim(buf), 0, &val);
+	if (ret || val > 31U)
+		return -EINVAL;
+
+	mutex_lock(&sdev->mac_lock);
+	WRITE_ONCE(sdev->tx_power_override, val);
+	if (READ_ONCE(sdev->tx.running) && !READ_ONCE(sdev->crashed))
+		ret = sfa28_phy_set_tx_config(sdev, true, val,
+					      SFA28_TX_DEFAULT_WATCHDOG_US);
+	mutex_unlock(&sdev->mac_lock);
+	return ret ? ret : count;
+}
+
+static const struct file_operations sfa28_dbg_tx_power_fops = {
+	.owner = THIS_MODULE,
+	.open = sfa28_dbg_tx_power_open,
+	.read = seq_read,
+	.write = sfa28_dbg_tx_power_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 void sfa28_debugfs_global_init(void)
 {
 	sfa28_dbg_root = debugfs_create_dir("sfa28_wifi", NULL);
@@ -791,6 +841,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_status_fops);
 	debugfs_create_file("prof_stats", 0644, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_prof_fops);
+	debugfs_create_file("tx_power", 0644, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_tx_power_fops);
 }
 
 void sfa28_debugfs_fini(struct sfa28_dev *sdev)
