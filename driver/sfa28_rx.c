@@ -168,6 +168,10 @@ static void sfa28_fill_rx_status(struct sfa28_dev *sdev,
 		st->flag |= RX_FLAG_DECRYPTED | RX_FLAG_MIC_STRIPPED;
 		sdev->rx.host_rx_decrypted++;
 	}
+	if (flags & SFA28_RX_FLAG_AMPDU) {
+		st->flag |= RX_FLAG_AMPDU_DETAILS;
+		st->ampdu_reference = le16_to_cpu(d->ampdu_ref);
+	}
 
 	switch (d->bw) {
 	case SFA28_BW_40:

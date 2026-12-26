@@ -369,6 +369,9 @@ int sfa28_phy_get_peer_summary(struct sfa28_dev *sdev,
 			       struct sfa28_get_peer_summary_resp *out);
 int sfa28_phy_get_peer_info(struct sfa28_dev *sdev, u8 sta_idx,
 			    struct sfa28_get_peer_info_resp *out);
+int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
+			u8 win_size, u16 ssn, u16 timeout_tu,
+			struct sfa28_ba_action_resp *out);
 
 /* sfa28_sec.c */
 void sfa28_sec_init(struct sfa28_dev *sdev);
@@ -399,6 +402,9 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		     struct sk_buff *skb);
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq);
 void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
+void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
+				struct ieee80211_txq *txq, u16 new_limit,
+				bool ba_active);
 int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);

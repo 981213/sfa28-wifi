@@ -844,6 +844,44 @@ void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq)
 	sfa28_txq_schedule(sdev, ceva_ac);
 }
 
+void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
+				struct ieee80211_txq *txq, u16 new_limit,
+				bool ba_active)
+{
+	struct sfa28_tx_ac_ring *ring;
+	struct sfa28_txq *stxq;
+	unsigned long flags;
+	u32 ceva_ac;
+	bool wake = false;
+
+	if (!txq)
+		return;
+	ceva_ac = linux_to_ceva_ac(txq->ac);
+	ring = &sdev->tx.ac[ceva_ac];
+	stxq = (struct sfa28_txq *)txq->drv_priv;
+
+	spin_lock_irqsave(&ring->lock, flags);
+	sfa28_txq_ensure_init_locked(stxq);
+	if (stxq->credit_limit != new_limit) {
+		int delta = (int)new_limit - (int)stxq->credit_limit;
+		int old_credits = stxq->credits;
+
+		stxq->credits += delta;
+		stxq->credit_limit = new_limit;
+		if (old_credits <= 0 && stxq->credits > 0)
+			wake = true;
+	}
+	stxq->ba_active = ba_active;
+	spin_unlock_irqrestore(&ring->lock, flags);
+
+	if (wake) {
+		local_bh_disable();
+		ieee80211_return_txq(sdev->hw, txq, false);
+		sfa28_txq_schedule(sdev, ceva_ac);
+		local_bh_enable();
+	}
+}
+
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
@@ -1021,21 +1059,23 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			}
 
 			if (ampdu_stat & SFA28_TX_CFM_STAGE_TRIES_VALID) {
-				u32 i;
+				u32 i, dst = 0;
 
 				rate_stages = min_t(u8, rate_stages,
 						    min_t(u8, 4U, IEEE80211_TX_MAX_RATES));
 				for (i = 0; i < rate_stages; i++) {
 					u8 cnt = (u8)((stage_tries >> (i * 8U)) & 0xFFU);
 
-					if (cnt == 0) {
-						info->status.rates[i].idx = -1;
-						break;
-					}
-					info->status.rates[i].count = cnt;
+					if (cnt == 0)
+						continue;
+					if (dst != i)
+						info->status.rates[dst] =
+							info->status.rates[i];
+					info->status.rates[dst].count = cnt;
+					dst++;
 				}
-				if (i < IEEE80211_TX_MAX_RATES)
-					info->status.rates[i].idx = -1;
+				if (dst < IEEE80211_TX_MAX_RATES)
+					info->status.rates[dst].idx = -1;
 			} else if (!acked && res != SFA28_TX_RES_NO_ACK_OK &&
 				   !retry_limit &&
 				   mpdu_retries == 0 && rts_retries == 0) {

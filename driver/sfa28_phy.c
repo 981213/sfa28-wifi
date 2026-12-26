@@ -654,3 +654,36 @@ int sfa28_phy_get_peer_info(struct sfa28_dev *sdev, u8 sta_idx,
 	memcpy(out, resp.payload, sizeof(*out));
 	return 0;
 }
+
+int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
+			u8 win_size, u16 ssn, u16 timeout_tu,
+			struct sfa28_ba_action_resp *out)
+{
+	struct sfa28_ba_action_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.action = action;
+	req.sta_idx = sta_idx;
+	req.tid = tid;
+	req.win_size = win_size;
+	req.ssn = cpu_to_le16(ssn);
+	req.timeout_tu = cpu_to_le16(timeout_tu);
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_BA_ACTION, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	if (st)
+		return sfa28_fw_status_to_errno(st);
+	if (out) {
+		if (le16_to_cpu(resp.inline_len) < sizeof(*out))
+			return -EIO;
+		memcpy(out, resp.payload, sizeof(*out));
+	}
+	return 0;
+}
