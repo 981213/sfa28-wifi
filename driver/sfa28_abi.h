@@ -17,10 +17,10 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0700` packs MAC HW v10 TX `mediumtimeused` (16-bit µs) and
- * `SFA28_TX_CFM_FLAG_AIRTIME_VALID` into `TxCfmDesc`.
+ * `0x0007_0800` adds `SFA28_TX_FLAG_CAB` for firmware CABQ / DTIM multicast
+ * & broadcast draining onto `TxQueue::Bcn`.
  */
-#define SFA28_ABI_VERSION 460544
+#define SFA28_ABI_VERSION 460800
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -236,6 +236,11 @@
 #define SFA28_TX_FLAG_KEY_PAIRWISE (1 << 9)
 
 #define SFA28_TX_FLAG_AMPDU (1 << 10)
+
+/**
+ * Hold frame in firmware CAB FIFO and chain onto `TxQueue::Bcn` after next DTIM beacon.
+ */
+#define SFA28_TX_FLAG_CAB (1 << 11)
 
 /**
  * Packed bitfield layout of [`TxMetaDesc::vif_key_tid`].
