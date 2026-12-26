@@ -16,11 +16,10 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0000` splits IRAM TX into 128-slot per-AC submission (`TxSubDesc`, 8 B) and
- * out-of-order completion (`TxCfmDesc`, 16 B) rings carrying per-(STA, TID) BAW credit
- * releases (`credits_released`) and A-MPDU / per-stage rate statistics for `minstrel_ht`.
+ * `0x0007_0100` adds `CMD_BA_ACTION` (`BaActionReq`/`BaActionResp`), `FW_FEAT_AMPDU`, and
+ * `RxDoneDesc::ampdu_ref` on top of the v7.0 split TX submission/completion rings.
  */
-#define SFA28_ABI_VERSION 458752
+#define SFA28_ABI_VERSION 459008
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -350,6 +349,8 @@
 
 #define SFA28_FW_FEAT_STREAMING_DMA (1 << 8)
 
+#define SFA28_FW_FEAT_AMPDU (1 << 9)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -398,6 +399,8 @@
 #define SFA28_CMD_STA_DEL 22
 
 #define SFA28_CMD_GET_PEER_INFO 23
+
+#define SFA28_CMD_BA_ACTION 24
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -656,6 +659,21 @@
 #define SFA28_KEY_FLAG_USE_DEF_KEY (1 << 2)
 
 /**
+ * BlockAck session lifecycle actions (`BaActionReq::action`).
+ */
+#define SFA28_BA_ACTION_RX_START 0
+
+#define SFA28_BA_ACTION_RX_STOP 1
+
+#define SFA28_BA_ACTION_TX_START 2
+
+#define SFA28_BA_ACTION_TX_OPERATIONAL 3
+
+#define SFA28_BA_ACTION_TX_STOP_CONT 4
+
+#define SFA28_BA_ACTION_TX_STOP_FLUSH 5
+
+/**
  * Unified IRAM header at offset `0x0000` of each band's 32 KiB uncached IRAM window (`256 B`).
  */
 struct sfa28_iram_header {
@@ -775,7 +793,7 @@ struct sfa28_rx_done_desc {
   uint8_t decr_status;
   uint8_t sta_idx;
   uint8_t vif_idx;
-  uint16_t reserved;
+  uint16_t ampdu_ref;
 };
 
 /**
@@ -1303,6 +1321,29 @@ struct sfa28_get_peer_info_resp {
   uint16_t tx_qos_seq[SFA28_NUM_QOS_TIDS];
   uint32_t tx_frames;
   uint32_t rx_frames;
+};
+
+/**
+ * Inline payload for [`opcode::BA_ACTION`] requests (`12 B`).
+ */
+struct sfa28_ba_action_req {
+  uint8_t action;
+  uint8_t sta_idx;
+  uint8_t tid;
+  uint8_t win_size;
+  uint16_t ssn;
+  uint16_t timeout_tu;
+  uint32_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::BA_ACTION`] responses (`8 B`).
+ */
+struct sfa28_ba_action_resp {
+  uint16_t ssn;
+  uint8_t win_size;
+  uint8_t active;
+  uint32_t reserved;
 };
 
 /**
