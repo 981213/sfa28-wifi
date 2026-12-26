@@ -257,6 +257,14 @@ static void sfa28_ops_tx(struct ieee80211_hw *hw,
 	sfa28_tx_submit(priv->sdev, control ? control->sta : NULL, skb);
 }
 
+static void sfa28_ops_wake_tx_queue(struct ieee80211_hw *hw,
+				    struct ieee80211_txq *txq)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+
+	sfa28_tx_wake_tx_queue(priv->sdev, txq);
+}
+
 static int sfa28_ops_start(struct ieee80211_hw *hw)
 {
 	struct sfa28_mac_priv *priv = hw->priv;
@@ -833,6 +841,8 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 			return ret;
 		}
 
+		WRITE_ONCE(ssta->sta_gen, ++sdev->next_sta_gen);
+		smp_wmb();
 		WRITE_ONCE(ssta->sta_idx, sta_idx);
 		rcu_assign_pointer(sdev->peers[sta_idx], sta);
 		dev_info(sdev->dev,
@@ -1086,7 +1096,7 @@ static void sfa28_ops_configure_filter(struct ieee80211_hw *hw,
 
 static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.tx = sfa28_ops_tx,
-	.wake_tx_queue = ieee80211_handle_wake_tx_queue,
+	.wake_tx_queue = sfa28_ops_wake_tx_queue,
 	.start = sfa28_ops_start,
 	.stop = sfa28_ops_stop,
 	.add_interface = sfa28_ops_add_interface,
@@ -1142,6 +1152,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	hw->max_rates = 4;
 	hw->max_rate_tries = 7;
 	hw->sta_data_size = sizeof(struct sfa28_sta);
+	hw->txq_data_size = sizeof(struct sfa28_txq);
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
 				     BIT(NL80211_IFTYPE_AP) |
 				     BIT(NL80211_IFTYPE_MONITOR);

@@ -31,6 +31,7 @@
 struct ieee80211_hw;
 struct ieee80211_key_conf;
 struct ieee80211_sta;
+struct ieee80211_txq;
 struct ieee80211_vif;
 struct page;
 struct page_pool;
@@ -69,7 +70,15 @@ enum set_key_cmd;
 struct sfa28_sta {
 	u8 sta_idx;
 	u8 vif_idx;
+	u32 sta_gen;
 	const struct ieee80211_key_conf *ptk_conf;
+};
+
+struct sfa28_txq {
+	int credits;
+	u16 credit_limit;
+	bool initialized;
+	bool ba_active;
 };
 
 struct sfa28_band_cfg {
@@ -136,16 +145,22 @@ struct sfa28_tx_slot {
 	u8 nr_segs;
 	u8 rate_stages;
 	u8 rate_tries[4];
+	u8 credited_sta_idx;
+	u8 credited_tid;
+	u32 credited_sta_gen;
 	void *ext_segs_raw;
 	dma_addr_t ext_segs_dma;
 	size_t ext_segs_map_len;
 };
 
 struct sfa28_tx_ac_ring {
+	spinlock_t sched_lock;
 	spinlock_t lock;
 	struct sfa28_tx_slot slots[SFA28_TX_RING_SIZE];
-	u32 prod_idx;
-	u32 reap_idx;
+	u64 free_mask[2];
+	u32 sub_prod;
+	u32 cfm_cons;
+	u32 in_flight;
 	bool stopped;
 
 	/* Per-AC host TX counters */
@@ -277,6 +292,7 @@ struct sfa28_dev {
 	u32 cur_filter_flags;
 	struct sfa28_phy_mac_init_resp hw_info;
 	struct ieee80211_sta __rcu *peers[SFA28_MAX_PEERS];
+	u32 next_sta_gen;
 	const struct ieee80211_key_conf *gtk_conf[4];
 	struct sfa28_rx_ring rx;
 	struct sfa28_tx_state tx;
@@ -381,6 +397,8 @@ void sfa28_tx_resume_submit(struct sfa28_dev *sdev);
 void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		     struct sk_buff *skb);
+void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq);
+void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
 int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);

@@ -364,13 +364,14 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
 		unsigned long flags;
-		u32 prod, reap;
+		u32 sub_prod, cfm_cons, in_flight;
 		bool stopped;
 		u64 sub, comp, ack, noack, fail, enc, bytes;
 
 		spin_lock_irqsave(&ring->lock, flags);
-		prod = ring->prod_idx;
-		reap = ring->reap_idx;
+		sub_prod = ring->sub_prod;
+		cfm_cons = ring->cfm_cons;
+		in_flight = ring->in_flight;
 		stopped = ring->stopped;
 		sub = ring->submitted;
 		comp = ring->completed;
@@ -382,9 +383,9 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 		spin_unlock_irqrestore(&ring->lock, flags);
 
 		seq_printf(s,
-			   "host_%s prod=%u reap=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu bytes=%llu\n",
-			   ac_names[ac], prod, reap, stopped, sub, comp, ack,
-			   noack, fail, enc, bytes);
+			   "host_%s prod=%u reap=%u inflight=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu bytes=%llu\n",
+			   ac_names[ac], sub_prod, cfm_cons, in_flight, stopped,
+			   sub, comp, ack, noack, fail, enc, bytes);
 	}
 
 	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_TX_STATS, NULL, 0, &resp,
