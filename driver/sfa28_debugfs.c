@@ -9,7 +9,7 @@
  *     - tx_stats   : read prints host/firmware per-AC TX & MAC MIB counters
  *     - keys       : read prints firmware-authoritative active Key RAM slots
  *     - peers      : read prints firmware PeerTable entries, capabilities & QoS SNs
- *     - fault_test : write "exc"|"0" or "panic"|"1" triggers CMD_FAULT_TEST
+ *     - fault_test : write exc, panic, mac or dma to exercise firmware fault paths
  *     - crash_dump : read prints captured CrashDump registers & panic string
  *     - status     : read prints IRAM header & ring counters
  */
@@ -471,6 +471,10 @@ static ssize_t sfa28_dbg_fault_write(struct file *file,
 		mode = SFA28_FAULT_MODE_CPU_EXC;
 	else if (strcmp(trimmed, "panic") == 0 || strcmp(trimmed, "1") == 0)
 		mode = SFA28_FAULT_MODE_RUST_PANIC;
+	else if (!strcmp(trimmed, "mac"))
+		mode = SFA28_FAULT_MODE_MAC_RECOVERY;
+	else if (!strcmp(trimmed, "dma"))
+		mode = SFA28_FAULT_MODE_DMA_FATAL;
 	else
 		return -EINVAL;
 
@@ -480,6 +484,8 @@ static ssize_t sfa28_dbg_fault_write(struct file *file,
 	if (ret)
 		return ret;
 
+	if (le16_to_cpu(resp.status))
+		return -EIO;
 	return count;
 }
 

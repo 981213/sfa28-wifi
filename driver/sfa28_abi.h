@@ -362,6 +362,10 @@
 
 #define SFA28_FAULT_MODE_RUST_PANIC 1
 
+#define SFA28_FAULT_MODE_MAC_RECOVERY 2
+
+#define SFA28_FAULT_MODE_DMA_FATAL 3
+
 /**
  * Crash reason codes (`IramHeader::crash_reason` / `CrashDump::reason`).
  */
