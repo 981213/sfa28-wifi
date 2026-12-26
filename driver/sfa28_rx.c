@@ -130,6 +130,9 @@ static void sfa28_rx_ring_clear_all(struct sfa28_dev *sdev)
 	rx->frag_sta_idx = SFA28_STA_IDX_NONE;
 	rx->frag_rx_flags = 0;
 	rx->frag_drop = false;
+	rx->airtime_last_ampdu_ref = 0;
+	rx->airtime_last_ampdu_valid = false;
+	rx->airtime_last_amsdu_active = false;
 
 	rx->reap_idx = 0;
 	rx->refill_idx = 0;
@@ -265,6 +268,68 @@ void sfa28_rx_reset_prof(struct sfa28_dev *sdev)
 	rx->prof_napi_resched_race = 0;
 }
 
+/*
+ * Account RX airtime for associated STAs.
+ *
+ * mac80211's ieee80211_calc_rx_airtime() adds fixed HT/VHT PHY preamble
+ * overhead (36 + 4 * nss us) on every call, regardless of RX_FLAG_AMPDU_DETAILS.
+ * Strip duplicate PHY overhead on trailing MPDUs sharing the same ampdu_reference
+ * and on trailing decapped subframes of a non-AMPDU A-MSDU so each PPDU only
+ * pays PHY overhead once while preserving per-subframe payload duration.
+ */
+static inline void sfa28_rx_account_airtime(struct sfa28_dev *sdev,
+					    struct ieee80211_sta *pubsta,
+					    const struct sfa28_sta *ssta,
+					    struct sk_buff *skb, u8 tid,
+					    bool is_amsdu_sub,
+					    bool is_amsdu_last)
+{
+	struct sfa28_rx_ring *rx = &sdev->rx;
+	struct ieee80211_rx_status *st = IEEE80211_SKB_RXCB(skb);
+	bool is_ampdu = !!(st->flag & RX_FLAG_AMPDU_DETAILS);
+	bool skip_overhead = false;
+	u32 airtime;
+
+	if (unlikely(!READ_ONCE(ssta->assoc) ||
+		     (st->flag & (RX_FLAG_FAILED_FCS_CRC |
+				  RX_FLAG_FAILED_PLCP_CRC))))
+		return;
+
+	if (is_ampdu) {
+		if (rx->airtime_last_ampdu_valid &&
+		    st->ampdu_reference == rx->airtime_last_ampdu_ref)
+			skip_overhead = true;
+		rx->airtime_last_ampdu_ref = st->ampdu_reference;
+		rx->airtime_last_ampdu_valid = true;
+		rx->airtime_last_amsdu_active = false;
+	} else {
+		rx->airtime_last_ampdu_valid = false;
+		if (is_amsdu_sub) {
+			if (rx->airtime_last_amsdu_active)
+				skip_overhead = true;
+			rx->airtime_last_amsdu_active = !is_amsdu_last;
+		} else {
+			rx->airtime_last_amsdu_active = false;
+		}
+	}
+
+	airtime = ieee80211_calc_rx_airtime(sdev->hw, st, skb->len);
+	if (skip_overhead && airtime > 0 &&
+	    (st->encoding == RX_ENC_HT || st->encoding == RX_ENC_VHT)) {
+		u32 streams = (st->encoding == RX_ENC_VHT) ?
+			      max_t(u32, st->nss, 1U) :
+			      ((u32)(st->rate_idx >> 3) + 1U);
+		u32 overhead = 36U + (streams << 2);
+
+		airtime = (airtime > overhead) ? (airtime - overhead) : 0;
+	}
+
+	if (likely(airtime > 0)) {
+		ieee80211_sta_register_airtime(pubsta, tid, 0, airtime);
+		rx->host_rx_airtime_us += airtime;
+	}
+}
+
 static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 				   const struct sfa28_rx_done_desc *desc,
 				   struct list_head *rx_list)
@@ -302,6 +367,8 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 
 	rx->host_rx_sta_matched++;
 	ssta = (struct sfa28_sta *)pubsta->drv_priv;
+	sfa28_rx_account_airtime(sdev, pubsta, ssta, skb, tid & 0x07U,
+				 is_amsdu_sub, is_amsdu_last);
 	if (unlikely(ssta->ps_sleeping) && sdev->vif_role == SFA28_VIF_ROLE_AP) {
 		ssta->ps_sleeping = false;
 		ieee80211_sta_ps_transition(pubsta, false);
@@ -456,6 +523,20 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 			const struct ieee80211_hdr *hdr =
 				(const struct ieee80211_hdr *)skb->data;
 			__le16 fc = hdr->frame_control;
+			u8 rx_tid;
+
+			if ((ieee80211_is_data_qos(fc) ||
+			     ieee80211_is_qos_nullfunc(fc)) &&
+			    skb_headlen(skb) >= ieee80211_hdrlen(fc))
+				rx_tid = ieee80211_get_tid(
+					(struct ieee80211_hdr *)hdr) & 0x07U;
+			else if (ieee80211_is_mgmt(fc) || ieee80211_is_ctl(fc))
+				rx_tid = 6;
+			else
+				rx_tid = 0;
+
+			sfa28_rx_account_airtime(sdev, pubsta, ssta, skb,
+						 rx_tid, false, false);
 
 			if (sdev->vif_role == SFA28_VIF_ROLE_AP) {
 				if (unlikely(ieee80211_is_pspoll(fc))) {

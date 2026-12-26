@@ -309,10 +309,11 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 		   le32_to_cpu(hdr.rx_prod), le32_to_cpu(hdr.rx_cons),
 		   le32_to_cpu(hdr.rx_reap), le32_to_cpu(hdr.rx_headroom),
 		   le32_to_cpu(hdr.rx_buf_size), le32_to_cpu(hdr.rx_active));
-	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu sta_matched=%llu decap_8023=%llu multi_frag=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
+	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu sta_matched=%llu decap_8023=%llu multi_frag=%llu airtime_us=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
 		   sdev->rx.host_rx_packets, sdev->rx.host_rx_bytes,
 		   sdev->rx.host_rx_decrypted, sdev->rx.host_rx_sta_matched,
 		   sdev->rx.host_rx_decap_8023, sdev->rx.host_rx_multi_frag,
+		   sdev->rx.host_rx_airtime_us,
 		   sdev->rx.host_rx_drops_alloc, sdev->rx.host_rx_drops_trunc,
 		   sdev->rx.host_rx_bad_id);
 
@@ -368,7 +369,7 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
 		u32 sub_prod, cfm_cons, in_flight;
 		bool stopped;
-		u64 sub, comp, ack, noack, fail, enc, bytes;
+		u64 sub, comp, ack, noack, fail, enc, bytes, at_hw, at_fb;
 
 		spin_lock_bh(&ring->lock);
 		sub_prod = ring->sub_prod;
@@ -382,12 +383,15 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 		fail = ring->failed;
 		enc = ring->encrypted;
 		bytes = ring->bytes;
+		at_hw = ring->airtime_hw_us;
+		at_fb = ring->airtime_sw_fb;
 		spin_unlock_bh(&ring->lock);
 
 		seq_printf(s,
-			   "host_%s prod=%u reap=%u inflight=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu bytes=%llu\n",
+			   "host_%s prod=%u reap=%u inflight=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu bytes=%llu at_hw=%llu at_fb=%llu\n",
 			   ac_names[ac], sub_prod, cfm_cons, in_flight, stopped,
-			   sub, comp, ack, noack, fail, enc, bytes);
+			   sub, comp, ack, noack, fail, enc, bytes, at_hw,
+			   at_fb);
 	}
 
 	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_TX_STATS, NULL, 0, &resp,

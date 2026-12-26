@@ -185,6 +185,11 @@ struct sfa28_rx_ring {
 	u8 frag_sta_idx;
 	bool frag_drop;
 
+	/* Per-PPDU RX airtime overhead deduplication state (NAPI-only) */
+	u16 airtime_last_ampdu_ref;
+	bool airtime_last_ampdu_valid;
+	bool airtime_last_amsdu_active;
+
 	/* Host-side RX BA reorder state for 802.3 decap offload */
 	spinlock_t ba_lock;
 	struct timer_list ba_timer;
@@ -197,6 +202,7 @@ struct sfa28_rx_ring {
 	u64 host_rx_sta_matched;
 	u64 host_rx_multi_frag;
 	u64 host_rx_decap_8023;
+	u64 host_rx_airtime_us;
 	u32 host_rx_drops_alloc;
 	u32 host_rx_drops_trunc;
 	u32 host_rx_bad_id;
@@ -224,9 +230,10 @@ struct sfa28_tx_slot {
 	u8 nr_segs;
 	u8 rate_stages;
 	u8 rate_tries[4];
-	u8 credited_sta_idx;
-	u8 credited_tid;
-	u32 credited_sta_gen;
+	u8 sta_idx;
+	u8 tid;
+	bool txq_credited;
+	u32 sta_gen;
 };
 
 struct sfa28_tx_ac_ring {
@@ -247,6 +254,8 @@ struct sfa28_tx_ac_ring {
 	u64 failed;
 	u64 encrypted;
 	u64 bytes;
+	u64 airtime_hw_us;
+	u64 airtime_sw_fb;
 
 	/* Per-AC TXQ scheduler profiling (updated under sched_lock / lock) */
 	u64 prof_sched_wake;

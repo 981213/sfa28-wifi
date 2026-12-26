@@ -23,6 +23,20 @@
 
 #define SFA28_TXQ_SCHED_BURST_MAX	32
 
+static inline u8 sfa28_ceva_ac_to_tid(u32 ceva_ac)
+{
+	switch (ceva_ac) {
+	case 0:
+		return 1; /* BK */
+	case 2:
+		return 4; /* VI */
+	case 3:
+		return 6; /* VO */
+	default:
+		return 0; /* BE */
+	}
+}
+
 static inline u32 tx_sub_slot_off(u32 ac, u32 idx)
 {
 	u32 slot = idx & (SFA28_TX_RING_SIZE - 1);
@@ -271,24 +285,26 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 
 			if (!skb)
 				continue;
-			if (slot->credited_sta_idx < SFA28_MAX_PEERS &&
-			    slot->credited_tid < IEEE80211_NUM_TIDS) {
+			if (slot->txq_credited &&
+			    slot->sta_idx < SFA28_MAX_PEERS &&
+			    slot->tid < IEEE80211_NUM_TIDS) {
 				struct ieee80211_sta *pubsta =
-					rcu_dereference(sdev->peers[slot->credited_sta_idx]);
-				if (pubsta && pubsta->txq[slot->credited_tid]) {
+					rcu_dereference(sdev->peers[slot->sta_idx]);
+				if (pubsta && pubsta->txq[slot->tid]) {
 					struct sfa28_sta *ssta =
 						(struct sfa28_sta *)pubsta->drv_priv;
 
 					if (READ_ONCE(ssta->sta_gen) ==
-					    slot->credited_sta_gen) {
+					    slot->sta_gen) {
 						struct sfa28_txq *stxq =
-							(struct sfa28_txq *)pubsta->txq[slot->credited_tid]->drv_priv;
+							(struct sfa28_txq *)pubsta->txq[slot->tid]->drv_priv;
 						stxq->credits = stxq->credit_limit;
 					}
 				}
 			}
 			slot->skb = NULL;
-			slot->credited_sta_idx = SFA28_STA_IDX_NONE;
+			slot->sta_idx = SFA28_STA_IDX_NONE;
+			slot->txq_credited = false;
 			sfa28_tx_unmap_slot(sdev, slot);
 			ieee80211_free_txskb(sdev->hw, skb);
 		}
@@ -492,7 +508,8 @@ static int sfa28_tx_map_sg(struct sfa28_dev *sdev, struct sk_buff *skb,
 static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 					struct sfa28_tx_ac_ring *ring,
 					u32 ceva_ac, u32 sub_idx, u32 off,
-					u32 slot_id, struct sk_buff *skb,
+					u32 slot_id, struct ieee80211_sta *sta,
+					struct sk_buff *skb,
 					struct ieee80211_txq *txq,
 					const struct sfa28_tx_rate_plan *plan,
 					const dma_addr_t *seg_dmas,
@@ -534,20 +551,28 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 		ext_dma = slot->ext_dma;
 	}
 
-	if (txq && txq->sta && sta_idx < SFA28_MAX_PEERS &&
-	    txq->tid < IEEE80211_NUM_TIDS) {
-		struct sfa28_txq *stxq = (struct sfa28_txq *)txq->drv_priv;
-		struct sfa28_sta *ssta = (struct sfa28_sta *)txq->sta->drv_priv;
+	if (sta && sta_idx < SFA28_MAX_PEERS) {
+		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
 
-		sfa28_txq_ensure_init_locked(stxq);
-		stxq->credits--;
-		slot->credited_sta_idx = sta_idx;
-		slot->credited_tid = txq->tid;
-		slot->credited_sta_gen = READ_ONCE(ssta->sta_gen);
+		slot->sta_idx = sta_idx;
+		slot->sta_gen = READ_ONCE(ssta->sta_gen);
+		if (txq && txq->sta && txq->tid < IEEE80211_NUM_TIDS) {
+			struct sfa28_txq *stxq = (struct sfa28_txq *)txq->drv_priv;
+
+			sfa28_txq_ensure_init_locked(stxq);
+			stxq->credits--;
+			slot->tid = txq->tid;
+			slot->txq_credited = true;
+		} else {
+			slot->tid = (tx_flags & SFA28_TX_FLAG_ASSIGN_QOS_SEQ) ?
+				    tid : sfa28_ceva_ac_to_tid(ceva_ac);
+			slot->txq_credited = false;
+		}
 	} else {
-		slot->credited_sta_idx = SFA28_STA_IDX_NONE;
-		slot->credited_tid = 0;
-		slot->credited_sta_gen = 0;
+		slot->sta_idx = SFA28_STA_IDX_NONE;
+		slot->tid = 0;
+		slot->txq_credited = false;
+		slot->sta_gen = 0;
 	}
 
 	rts_thresh = (sdev->hw && sdev->hw->wiphy &&
@@ -771,7 +796,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	}
 
 	sfa28_tx_commit_slot_locked(sdev, ring, ceva_ac, sub_idx, off,
-				    (u32)slot_id, skb, txq, &plan, seg_dmas,
+				    (u32)slot_id, sta, skb, txq, &plan, seg_dmas,
 				    seg_lens, seg_page_mask, nr_segs, tx_flags,
 				    no_ack, linearized, sta_idx, vif_idx,
 				    key_id, tid);
@@ -877,7 +902,7 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 
 		burst = min3(avail_credits, ring_free,
 			     SFA28_TXQ_SCHED_BURST_MAX - pushed_total);
-		while (burst > 0) {
+		while (burst > 0 && ieee80211_txq_airtime_check(hw, txq)) {
 			struct sk_buff *skb = ieee80211_tx_dequeue(hw, txq);
 
 			if (!skb)
@@ -1079,25 +1104,32 @@ bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
 	return false;
 }
 
-static struct ieee80211_txq *
-sfa28_tx_restore_credits_locked(struct sfa28_dev *sdev, u32 credits_released,
-				u8 sta_idx, u8 tid, u32 sta_gen)
+static struct ieee80211_sta *
+sfa28_tx_lookup_peer_rcu(struct sfa28_dev *sdev, u8 sta_idx, u32 sta_gen)
 {
 	struct ieee80211_sta *pubsta;
 	struct sfa28_sta *ssta;
-	struct ieee80211_txq *txq;
-	struct sfa28_txq *stxq;
-	bool was_starved;
 
-	if (credits_released == 0 || sta_idx >= SFA28_MAX_PEERS ||
-	    tid >= IEEE80211_NUM_TIDS)
+	if (sta_idx >= SFA28_MAX_PEERS)
 		return NULL;
-
 	pubsta = rcu_dereference(sdev->peers[sta_idx]);
 	if (!pubsta)
 		return NULL;
 	ssta = (struct sfa28_sta *)pubsta->drv_priv;
 	if (READ_ONCE(ssta->sta_gen) != sta_gen)
+		return NULL;
+	return pubsta;
+}
+
+static struct ieee80211_txq *
+sfa28_tx_restore_credits_locked(struct ieee80211_sta *pubsta,
+				u32 credits_released, u8 tid)
+{
+	struct ieee80211_txq *txq;
+	struct sfa28_txq *stxq;
+	bool was_starved;
+
+	if (!pubsta || credits_released == 0 || tid >= IEEE80211_NUM_TIDS)
 		return NULL;
 
 	txq = pubsta->txq[tid];
@@ -1111,13 +1143,22 @@ sfa28_tx_restore_credits_locked(struct sfa28_dev *sdev, u32 credits_released,
 	return (was_starved && stxq->credits > 0) ? txq : NULL;
 }
 
-static void sfa28_tx_report_status(struct sfa28_dev *sdev, struct sk_buff *skb,
+static void sfa28_tx_report_status(struct sfa28_dev *sdev,
+				   struct sfa28_tx_ac_ring *ring,
+				   struct ieee80211_sta *pubsta,
+				   struct sk_buff *skb, u8 tid,
 				   bool acked, bool retry_limit, u8 res,
 				   u8 mpdu_retries, u8 rts_retries,
 				   u32 ampdu_stat, u32 stage_tries,
+				   bool airtime_valid, u16 airtime_us,
 				   u8 rate_stages, const u8 rate_tries[4])
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_tx_status status = {
+		.sta = pubsta,
+		.info = info,
+		.skb = skb,
+	};
 	u8 max_stages = min_t(u8, rate_stages,
 			      min_t(u8, 4U, IEEE80211_TX_MAX_RATES));
 
@@ -1187,7 +1228,29 @@ static void sfa28_tx_report_status(struct sfa28_dev *sdev, struct sk_buff *skb,
 		}
 	}
 
-	ieee80211_tx_status_skb(sdev->hw, skb);
+	if (pubsta) {
+		u32 tx_airtime = airtime_us;
+
+		if (unlikely(!airtime_valid &&
+			     (acked || res == SFA28_TX_RES_NO_ACK_OK ||
+			      retry_limit || mpdu_retries > 0 ||
+			      rts_retries > 0))) {
+			u32 est = ieee80211_calc_tx_airtime(sdev->hw, info,
+							    skb->len);
+
+			if (est > 0) {
+				tx_airtime += est;
+				spin_lock(&ring->lock);
+				ring->airtime_sw_fb++;
+				spin_unlock(&ring->lock);
+			}
+		}
+		if (tx_airtime > 0)
+			ieee80211_sta_register_airtime(pubsta, tid,
+						       tx_airtime, 0);
+	}
+
+	ieee80211_tx_status_ext(sdev->hw, &status);
 }
 
 int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
@@ -1205,15 +1268,18 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 		while (work_done < budget) {
 			struct sfa28_tx_slot *slot;
 			struct sk_buff *skb = NULL;
+			struct ieee80211_sta *pubsta = NULL;
 			struct ieee80211_txq *wake_txq = NULL;
 			u32 cfm_idx, off, st, slot_meta, ampdu_stat, stage_tries;
 			u32 slot_id, credits_released;
+			u16 airtime_us;
 			u8 res, mpdu_retries, rts_retries;
 			u8 rate_stages = 0, rate_tries[4] = { 0, 0, 0, 0 };
-			u8 credited_sta_idx = SFA28_STA_IDX_NONE;
-			u8 credited_tid = 0;
-			u32 credited_sta_gen = 0;
-			bool acked, retry_limit;
+			u8 slot_sta_idx = SFA28_STA_IDX_NONE;
+			u8 slot_tid = 0;
+			bool slot_txq_credited = false;
+			u32 slot_sta_gen = 0;
+			bool acked, retry_limit, airtime_valid;
 
 			spin_lock(&ring->lock);
 			cfm_idx = ring->cfm_cons;
@@ -1243,6 +1309,9 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 				  SFA28_TX_CFM_SLOT_SHIFT;
 			credits_released = (slot_meta & SFA28_TX_CFM_CREDITS_MASK) >>
 					   SFA28_TX_CFM_CREDITS_SHIFT;
+			airtime_valid = !!(slot_meta & SFA28_TX_CFM_FLAG_AIRTIME_VALID);
+			airtime_us = (u16)((ampdu_stat & SFA28_TX_CFM_AIRTIME_MASK) >>
+					   SFA28_TX_CFM_AIRTIME_SHIFT);
 
 			if (likely(slot_id < SFA28_TX_RING_SIZE)) {
 				slot = &ring->slots[slot_id];
@@ -1251,15 +1320,18 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 				rate_stages = slot->rate_stages;
 				memcpy(rate_tries, slot->rate_tries,
 				       sizeof(rate_tries));
-				credited_sta_idx = slot->credited_sta_idx;
-				credited_tid = slot->credited_tid;
-				credited_sta_gen = slot->credited_sta_gen;
-				slot->credited_sta_idx = SFA28_STA_IDX_NONE;
+				slot_sta_idx = slot->sta_idx;
+				slot_tid = slot->tid;
+				slot_txq_credited = slot->txq_credited;
+				slot_sta_gen = slot->sta_gen;
+				slot->sta_idx = SFA28_STA_IDX_NONE;
+				slot->txq_credited = false;
 				sfa28_tx_unmap_slot(sdev, slot);
 				sfa28_tx_free_slot_locked(ring, slot_id);
 			}
 
 			ring->completed++;
+			ring->airtime_hw_us += airtime_us;
 			reaped_ac_mask |= BIT(ac);
 			if (ring->stopped &&
 			    ring->in_flight <= SFA28_TX_RING_SIZE - 4) {
@@ -1282,9 +1354,11 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			else
 				ring->failed++;
 
-			wake_txq = sfa28_tx_restore_credits_locked(
-				sdev, credits_released, credited_sta_idx,
-				credited_tid, credited_sta_gen);
+			pubsta = sfa28_tx_lookup_peer_rcu(sdev, slot_sta_idx,
+							  slot_sta_gen);
+			if (slot_txq_credited)
+				wake_txq = sfa28_tx_restore_credits_locked(
+					pubsta, credits_released, slot_tid);
 			spin_unlock(&ring->lock);
 
 			if (wake_txq)
@@ -1295,9 +1369,11 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 				continue;
 			}
 
-			sfa28_tx_report_status(sdev, skb, acked, retry_limit,
+			sfa28_tx_report_status(sdev, ring, pubsta, skb,
+					       slot_tid, acked, retry_limit,
 					       res, mpdu_retries, rts_retries,
 					       ampdu_stat, stage_tries,
+					       airtime_valid, airtime_us,
 					       rate_stages, rate_tries);
 			work_done++;
 		}
@@ -1405,7 +1481,8 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 			ring->slots[i].ext_dma =
 				tx->ext_pool_dma +
 				flat * SFA28_TX_EXT_SEG_STRIDE;
-			ring->slots[i].credited_sta_idx = SFA28_STA_IDX_NONE;
+			ring->slots[i].sta_idx = SFA28_STA_IDX_NONE;
+			ring->slots[i].txq_credited = false;
 		}
 		spin_unlock_bh(&ring->lock);
 	}

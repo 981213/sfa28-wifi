@@ -800,7 +800,7 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 	ssta->rx_amsdu_active = 0;
 	ssta->rx_amsdu_pn_ok = 0;
 	ssta->rx_last_sn_valid = 0;
-	ssta->assoc = false;
+	WRITE_ONCE(ssta->assoc, false);
 	ssta->decap_offload = false;
 	ssta->ps_sleeping = false;
 	ssta->ptk_hw_loaded = false;
@@ -899,7 +899,7 @@ static bool sfa28_sta_remove_locked(struct sfa28_dev *sdev,
 	sfa28_tx_reset_sta_txqs(sdev, sta);
 	sfa28_rx_ba_stop_sta(sdev, sta);
 	WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
-	ssta->assoc = false;
+	WRITE_ONCE(ssta->assoc, false);
 	ssta->decap_offload = false;
 	ssta->ptk_hw_loaded = false;
 	ssta->ptk_conf = NULL;
@@ -937,7 +937,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 				 "%s: STA_UPDATE(assoc) failed for %pM (sta_idx=%u): %d\n",
 				 sdev->cfg->name, sta->addr,
 				 READ_ONCE(ssta->sta_idx), ret);
-		ssta->assoc = true;
+		WRITE_ONCE(ssta->assoc, true);
 		sdev->assoc_sta_count++;
 		dev_info(sdev->dev,
 			 "%s: STA %pM associated (sta_idx=%u aid=%u total=%u)\n",
@@ -945,7 +945,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 			 sta->aid, sdev->assoc_sta_count);
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
-		ssta->assoc = false;
+		WRITE_ONCE(ssta->assoc, false);
 		sfa28_sec_flush_deferred_ptk_locked(sdev, sta);
 		sfa28_sta_update_locked(sdev, sta, new_state,
 					SFA28_STA_CHG_FLAGS | SFA28_STA_CHG_AID,
@@ -1228,8 +1228,8 @@ static void sfa28_ops_sta_set_decap_offload(struct ieee80211_hw *hw,
 	mutex_lock(&sdev->mac_lock);
 	ssta->decap_offload = enabled;
 	sfa28_sta_update_locked(sdev, sta,
-				ssta->assoc ? IEEE80211_STA_AUTHORIZED :
-					      IEEE80211_STA_NONE,
+				READ_ONCE(ssta->assoc) ? IEEE80211_STA_AUTHORIZED :
+							 IEEE80211_STA_NONE,
 				SFA28_STA_CHG_FLAGS, false);
 	mutex_unlock(&sdev->mac_lock);
 }
@@ -1354,6 +1354,8 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
 	ieee80211_hw_set(hw, SUPPORTS_REORDERING_BUFFER);
 	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
+	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_AQL);
+	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_AIRTIME_FAIRNESS);
 
 	sband = devm_kzalloc(sdev->dev, sizeof(*sband), GFP_KERNEL);
 	if (!sband) {
