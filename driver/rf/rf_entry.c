@@ -1667,7 +1667,7 @@ static int sfax8_get_thermal_change_power_from_cooling_state(unsigned long state
     int states = (int)state;
     int default_thermal_state = DEFAULT_THERMAL_STATE;
 #ifdef  CFG_DUAL_ANTENNA_CALIBRATE
-    int hb_base_gain = RF_HB_BASE_GAIN;
+    int hb_base_gain = pl_ctx->hb_ex_pa_exist ? RF_HB_BASE_GAIN : 16;
     int hb_base_gain_diff = RF_HB_BASE_GAIN_DIFF;
 #endif
     if(thermal_state > 0 )

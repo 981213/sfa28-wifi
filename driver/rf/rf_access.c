@@ -423,8 +423,9 @@ static int rf_app_prepare(uint8_t trx_path_config)
         rf_set_property(NEW_TXCMD_API_VER, 1);
         //set lb base_power
         rf_set_property(LB_BASE_GAIN, RF_LB_BASE_GAIN);
-        //set hb base_power
-        rf_set_property(HB_BASE_GAIN, RF_HB_BASE_GAIN);
+        //set hb base_power (iPA boards need upper gain table 16..31; EXPA uses 10..25)
+        rf_set_property(HB_BASE_GAIN,
+                        g_rf_pl_ctx->hb_ex_pa_exist ? RF_HB_BASE_GAIN : 16);
     }
     else {
         rf_set_property(NEW_TXCMD_API_VER, 0);
