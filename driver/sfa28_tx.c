@@ -21,16 +21,6 @@
 
 #define SFA28_TXQ_SCHED_BURST_MAX	32
 
-static inline u32 iram_rd32(struct sfa28_dev *sdev, u32 off)
-{
-	return readl(sdev->iram_base + off);
-}
-
-static inline void iram_wr32(struct sfa28_dev *sdev, u32 off, u32 val)
-{
-	writel(val, sdev->iram_base + off);
-}
-
 static inline u32 tx_sub_slot_off(u32 ac, u32 idx)
 {
 	u32 slot = idx & (SFA28_TX_RING_SIZE - 1);
@@ -47,22 +37,6 @@ static inline u32 tx_cfm_slot_off(u32 ac, u32 idx)
 	return SFA28_IRAM_OFF_TX_CFM_RINGS +
 	       (ac * SFA28_TX_RING_SIZE + slot) *
 	       sizeof(struct sfa28_tx_cfm_desc);
-}
-
-/*
- * Linux mac80211 queue mapping: 0=VO, 1=VI, 2=BE, 3=BK.
- * CEVA MAC HW v10 AC numbering: 0=BK, 1=BE, 2=VI, 3=VO.
- */
-static inline u32 linux_to_ceva_ac(u16 linux_q)
-{
-	u32 q = min_t(u32, linux_q, SFA28_TX_AC_COUNT - 1);
-
-	return (SFA28_TX_AC_COUNT - 1) - q;
-}
-
-static inline u16 ceva_to_linux_ac(u32 ceva_ac)
-{
-	return (u16)((SFA28_TX_AC_COUNT - 1) - ceva_ac);
 }
 
 static inline void sfa28_txq_ensure_init_locked(struct sfa28_txq *stxq)
@@ -325,7 +299,7 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 			ring->stopped = false;
 			if (sdev->hw)
 				ieee80211_wake_queue(sdev->hw,
-						     ceva_to_linux_ac(ac));
+						     sfa28_ceva_to_linux_ac(ac));
 		}
 		spin_unlock_bh(&ring->lock);
 	}
@@ -337,10 +311,10 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 				u32 soff = tx_sub_slot_off(ac, i);
 				u32 coff = tx_cfm_slot_off(ac, i);
 
-				iram_wr32(sdev,
+				sfa28_iram_wr32(sdev,
 					  soff + offsetof(struct sfa28_tx_sub_desc, ctrl),
 					  0);
-				iram_wr32(sdev,
+				sfa28_iram_wr32(sdev,
 					  coff + offsetof(struct sfa28_tx_cfm_desc, status),
 					  0);
 			}
@@ -436,7 +410,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	struct sfa28_tx_state *tx = &sdev->tx;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	const struct ieee80211_hdr *hdr;
-	u16 linux_ac = ceva_to_linux_ac(ceva_ac);
+	u16 linux_ac = sfa28_ceva_to_linux_ac(ceva_ac);
 	struct sfa28_tx_ac_ring *ring = &tx->ac[ceva_ac];
 	struct sfa28_tx_slot *slot;
 	struct sfa28_tx_meta_desc *meta;
@@ -623,7 +597,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	sub_idx = ring->sub_prod;
 	off = tx_sub_slot_off(ceva_ac, sub_idx);
 	if (ring->in_flight >= SFA28_TX_RING_SIZE ||
-	    (iram_rd32(sdev, off + offsetof(struct sfa28_tx_sub_desc, ctrl)) &
+	    (sfa28_iram_rd32(sdev, off + offsetof(struct sfa28_tx_sub_desc, ctrl)) &
 	     SFA28_TX_SUB_OWN_FW)) {
 		if (!txq && !ring->stopped) {
 			ring->stopped = true;
@@ -714,10 +688,10 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	dma_sync_single_for_device(sdev->dev, slot->meta_dma, sizeof(*meta),
 				   DMA_TO_DEVICE);
 
-	iram_wr32(sdev, off + offsetof(struct sfa28_tx_sub_desc, meta_dma_addr),
+	sfa28_iram_wr32(sdev, off + offsetof(struct sfa28_tx_sub_desc, meta_dma_addr),
 		  (u32)slot->meta_dma);
 	wmb();
-	iram_wr32(sdev, off + offsetof(struct sfa28_tx_sub_desc, ctrl),
+	sfa28_iram_wr32(sdev, off + offsetof(struct sfa28_tx_sub_desc, ctrl),
 		  SFA28_TX_SUB_OWN_FW |
 		  (((u32)slot_id & 0xFFU) << SFA28_TX_SUB_SLOT_SHIFT) |
 		  ((u32)skb->len & SFA28_TX_SUB_LEN_MASK));
@@ -759,7 +733,7 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 {
 	u16 linux_ac = min_t(u16, skb_get_queue_mapping(skb),
 			     SFA28_TX_AC_COUNT - 1);
-	u32 ceva_ac = linux_to_ceva_ac(linux_ac);
+	u32 ceva_ac = sfa28_linux_to_ceva_ac(linux_ac);
 
 	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac))
 		sfa28_ipc_trigger_tx(sdev);
@@ -799,7 +773,7 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 		return;
 
 	ring = &tx->ac[ceva_ac];
-	linux_ac = ceva_to_linux_ac(ceva_ac);
+	linux_ac = sfa28_ceva_to_linux_ac(ceva_ac);
 
 	rcu_read_lock();
 	spin_lock_bh(&ring->sched_lock);
@@ -915,7 +889,7 @@ static void sfa28_tx_wake_tasklet(struct tasklet_struct *t)
 
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq)
 {
-	u32 ceva_ac = linux_to_ceva_ac(txq->ac);
+	u32 ceva_ac = sfa28_linux_to_ceva_ac(txq->ac);
 
 	if (unlikely(!READ_ONCE(sdev->tx.accepting) ||
 		     !READ_ONCE(sdev->tx.running)))
@@ -967,7 +941,7 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 
 	if (!txq)
 		return;
-	ceva_ac = linux_to_ceva_ac(txq->ac);
+	ceva_ac = sfa28_linux_to_ceva_ac(txq->ac);
 	ring = &sdev->tx.ac[ceva_ac];
 	stxq = (struct sfa28_txq *)txq->drv_priv;
 
@@ -1004,7 +978,7 @@ void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 
 		if (!txq)
 			continue;
-		ring = &sdev->tx.ac[linux_to_ceva_ac(txq->ac)];
+		ring = &sdev->tx.ac[sfa28_linux_to_ceva_ac(txq->ac)];
 		stxq = (struct sfa28_txq *)txq->drv_priv;
 		spin_lock_bh(&ring->lock);
 		stxq->credit_limit = SFA28_TX_NON_BA_CREDITS;
@@ -1035,7 +1009,7 @@ bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
 		spin_lock_bh(&ring->lock);
 		{
 			u32 off = tx_cfm_slot_off((u32)ac, ring->cfm_cons);
-			u32 st = iram_rd32(sdev,
+			u32 st = sfa28_iram_rd32(sdev,
 					   off + offsetof(struct sfa28_tx_cfm_desc, status));
 
 			if (st & SFA28_TX_CFM_OWN_HOST)
@@ -1077,7 +1051,7 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			spin_lock(&ring->lock);
 			cfm_idx = ring->cfm_cons;
 			off = tx_cfm_slot_off((u32)ac, cfm_idx);
-			st = iram_rd32(sdev,
+			st = sfa28_iram_rd32(sdev,
 				       off + offsetof(struct sfa28_tx_cfm_desc, status));
 			if (!(st & SFA28_TX_CFM_OWN_HOST)) {
 				spin_unlock(&ring->lock);
@@ -1085,14 +1059,14 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			}
 			rmb();
 
-			slot_meta = iram_rd32(sdev,
+			slot_meta = sfa28_iram_rd32(sdev,
 					      off + offsetof(struct sfa28_tx_cfm_desc, slot_meta));
-			ampdu_stat = iram_rd32(sdev,
+			ampdu_stat = sfa28_iram_rd32(sdev,
 					       off + offsetof(struct sfa28_tx_cfm_desc, ampdu_stat));
-			stage_tries = iram_rd32(sdev,
+			stage_tries = sfa28_iram_rd32(sdev,
 						off + offsetof(struct sfa28_tx_cfm_desc, stage_tries));
 			rmb();
-			iram_wr32(sdev,
+			sfa28_iram_wr32(sdev,
 				  off + offsetof(struct sfa28_tx_cfm_desc, status),
 				  0);
 			wmb();
@@ -1124,7 +1098,7 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			    ring->in_flight <= SFA28_TX_RING_SIZE - 4) {
 				ring->stopped = false;
 				ieee80211_wake_queue(sdev->hw,
-						     ceva_to_linux_ac((u32)ac));
+						     sfa28_ceva_to_linux_ac((u32)ac));
 			}
 
 			acked = !!(st & SFA28_TX_DONE_ACKED);

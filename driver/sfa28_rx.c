@@ -18,16 +18,6 @@
 
 #define SFA28_RX_BA_TIMEOUT_MS	100U
 
-static inline u32 iram_rd32(struct sfa28_dev *sdev, u32 off)
-{
-	return readl(sdev->iram_base + off);
-}
-
-static inline void iram_wr32(struct sfa28_dev *sdev, u32 off, u32 val)
-{
-	writel(val, sdev->iram_base + off);
-}
-
 static inline u32 rx_ring_slot_off(u32 idx)
 {
 	u32 slot = idx & (SFA28_RX_RING_SIZE - 1);
@@ -71,10 +61,10 @@ static int sfa28_rx_post_one(struct sfa28_dev *sdev)
 	slot->dma = dma;
 
 	off = rx_ring_slot_off(idx);
-	iram_wr32(sdev, off + offsetof(struct sfa28_rx_ring_desc, dma_addr),
+	sfa28_iram_wr32(sdev, off + offsetof(struct sfa28_rx_ring_desc, dma_addr),
 		  (u32)dma);
 	wmb();
-	iram_wr32(sdev, off + offsetof(struct sfa28_rx_ring_desc, len_flags),
+	sfa28_iram_wr32(sdev, off + offsetof(struct sfa28_rx_ring_desc, len_flags),
 		  SFA28_RX_RING_OWN_FW | rx->payload_cap);
 
 	rx->refill_idx = idx + 1;
@@ -94,7 +84,7 @@ static u32 sfa28_rx_refill_ring(struct sfa28_dev *sdev)
 
 	if (posted > 0) {
 		wmb();
-		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_prod),
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_prod),
 			  rx->refill_idx);
 		wmb();
 	}
@@ -110,16 +100,16 @@ static void sfa28_rx_ring_clear_all(struct sfa28_dev *sdev)
 		for (i = 0; i < SFA28_RX_RING_SIZE; i++) {
 			u32 off = rx_ring_slot_off(i);
 
-			iram_wr32(sdev,
+			sfa28_iram_wr32(sdev,
 				  off + offsetof(struct sfa28_rx_ring_desc, len_flags),
 				  0);
-			iram_wr32(sdev,
+			sfa28_iram_wr32(sdev,
 				  off + offsetof(struct sfa28_rx_ring_desc, dma_addr),
 				  0);
 		}
-		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_prod), 0);
-		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_cons), 0);
-		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap), 0);
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_prod), 0);
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_cons), 0);
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap), 0);
 		wmb();
 	}
 
@@ -1050,7 +1040,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		u16 seg_len;
 		bool more, trunc;
 
-		len_flags = iram_rd32(sdev,
+		len_flags = sfa28_iram_rd32(sdev,
 				      off + offsetof(struct sfa28_rx_ring_desc, len_flags));
 		if (len_flags & SFA28_RX_RING_OWN_FW)
 			break;
@@ -1179,7 +1169,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	 * gets fresh buffers for the next A-MPDU burst while CPU 3 forwards.
 	 */
 	if (rx_done > 0) {
-		iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
 			  rx->reap_idx);
 	}
 
@@ -1222,7 +1212,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			/* Guard against frames completed between drain and unmask. */
 			if (rx_active && rx->reap_idx != rx->refill_idx) {
 				u32 off = rx_ring_slot_off(rx->reap_idx);
-				u32 lf = iram_rd32(sdev,
+				u32 lf = sfa28_iram_rd32(sdev,
 						   off + offsetof(struct sfa28_rx_ring_desc, len_flags));
 				if (!(lf & SFA28_RX_RING_OWN_FW))
 					need_resched = true;
@@ -1359,9 +1349,9 @@ int sfa28_rx_start(struct sfa28_dev *sdev)
 		return -EIO;
 
 	sfa28_rx_ring_clear_all(sdev);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_headroom),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_headroom),
 		  SFA28_RX_HEADROOM);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_buf_size),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_buf_size),
 		  min_t(u32, sdev->max_rx_mpdu_len,
 			rx->payload_cap + 2U * rx->cont_cap));
 	wmb();

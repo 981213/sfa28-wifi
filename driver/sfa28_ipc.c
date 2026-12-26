@@ -17,16 +17,6 @@
 
 #include "sfa28_wifi.h"
 
-static inline u32 iram_rd32(struct sfa28_dev *sdev, u32 off)
-{
-	return readl(sdev->iram_base + off);
-}
-
-static inline void iram_wr32(struct sfa28_dev *sdev, u32 off, u32 val)
-{
-	writel(val, sdev->iram_base + off);
-}
-
 static void sfa28_log_stream_release(struct kref *ref)
 {
 	struct sfa28_log_stream *stream =
@@ -96,8 +86,8 @@ static void sfa28_abort_pending_rpcs(struct sfa28_dev *sdev, int err)
 
 static void sfa28_drain_resp_ring(struct sfa28_dev *sdev)
 {
-	u32 head = iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_head));
-	u32 tail = iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_tail));
+	u32 head = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_head));
+	u32 tail = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_tail));
 	u32 count = head - tail;
 	u32 n;
 
@@ -126,7 +116,7 @@ static void sfa28_drain_resp_ring(struct sfa28_dev *sdev)
 		memcpy_fromio(&resp, sdev->iram_base + off, sizeof(resp));
 		rmb();
 		tail++;
-		iram_wr32(sdev, offsetof(struct sfa28_iram_header, resp_tail),
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, resp_tail),
 			  tail);
 		wmb();
 
@@ -149,8 +139,8 @@ static void sfa28_drain_resp_ring(struct sfa28_dev *sdev)
 
 static void sfa28_drain_evt_ring(struct sfa28_dev *sdev)
 {
-	u32 head = iram_rd32(sdev, offsetof(struct sfa28_iram_header, evt_head));
-	u32 tail = iram_rd32(sdev, offsetof(struct sfa28_iram_header, evt_tail));
+	u32 head = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, evt_head));
+	u32 tail = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, evt_tail));
 	u32 count = head - tail;
 	u32 n;
 
@@ -176,7 +166,7 @@ static void sfa28_drain_evt_ring(struct sfa28_dev *sdev)
 		memcpy_fromio(&ev, sdev->iram_base + off, sizeof(ev));
 		rmb();
 		tail++;
-		iram_wr32(sdev, offsetof(struct sfa28_iram_header, evt_tail),
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, evt_tail),
 			  tail);
 		wmb();
 
@@ -199,8 +189,8 @@ static void sfa28_capture_crash_dump_locked(struct sfa28_dev *sdev)
 		return;
 
 	rmb();
-	valid = iram_rd32(sdev, offsetof(struct sfa28_iram_header, crash_valid));
-	reason = iram_rd32(sdev, offsetof(struct sfa28_iram_header, crash_reason));
+	valid = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, crash_valid));
+	reason = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, crash_reason));
 	sdev->crash_captured_boot = cur_boot;
 
 	if (valid != SFA28_CRASH_MAGIC) {
@@ -286,7 +276,7 @@ void sfa28_ipc_capture_crash_and_clear_buf(struct sfa28_dev *sdev)
 	mutex_lock(&sdev->crash_lock);
 	if (sdev->iram_enabled && sdev->crash_buf) {
 		if (sdev->crash_captured_boot != READ_ONCE(sdev->boot_count)) {
-			u32 valid = iram_rd32(sdev,
+			u32 valid = sfa28_iram_rd32(sdev,
 					      offsetof(struct sfa28_iram_header,
 						       crash_valid));
 			if (valid == SFA28_CRASH_MAGIC)
@@ -490,19 +480,19 @@ int sfa28_ipc_init(struct sfa28_dev *sdev)
 
 	/* Clear and initialize unified IRAM layout before releasing M6251. */
 	memset_io(sdev->iram_base, 0, sizeof(struct sfa28_iram_layout));
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, magic),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, magic),
 		  SFA28_ABI_MAGIC);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, abi_version),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, abi_version),
 		  SFA28_ABI_VERSION);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, host_band),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, host_band),
 		  sdev->cfg->band);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_dma_addr),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_dma_addr),
 		  (u32)sdev->log_dma);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_size),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_size),
 		  sdev->log_size);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_dma_addr),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_dma_addr),
 		  (u32)sdev->crash_dma);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_size),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_size),
 		  sdev->crash_size);
 	wmb();
 
@@ -587,27 +577,27 @@ void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev)
 	reinit_completion(&sdev->ready_comp);
 
 	spin_lock_irqsave(&sdev->cmd_lock, flags);
-	prev_boots = iram_rd32(sdev,
+	prev_boots = sfa28_iram_rd32(sdev,
 			       offsetof(struct sfa28_iram_header, fw_boot_count));
 	if (sdev->log_buf)
 		memset(sdev->log_buf, 0, sdev->log_size);
 
 	memset_io(sdev->iram_base, 0, sizeof(struct sfa28_iram_layout));
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, magic),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, magic),
 		  SFA28_ABI_MAGIC);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, abi_version),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, abi_version),
 		  SFA28_ABI_VERSION);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, host_band),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, host_band),
 		  sdev->cfg->band);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, fw_boot_count),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, fw_boot_count),
 		  prev_boots);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_dma_addr),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_dma_addr),
 		  (u32)sdev->log_dma);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_size),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_size),
 		  sdev->log_size);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_dma_addr),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_dma_addr),
 		  (u32)sdev->crash_dma);
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_size),
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, crash_size),
 		  sdev->crash_size);
 	wmb();
 
@@ -682,15 +672,15 @@ int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms)
 	rem = wait_for_completion_timeout(&sdev->ready_comp,
 					  msecs_to_jiffies(timeout_ms));
 	rmb();
-	fw_state = iram_rd32(sdev, offsetof(struct sfa28_iram_header, fw_state));
+	fw_state = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, fw_state));
 
 	if (fw_state != SFA28_FW_STATE_READY) {
-		crash_reason = iram_rd32(sdev, offsetof(struct sfa28_iram_header,
+		crash_reason = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header,
 							crash_reason));
 		dev_err(sdev->dev,
 			"firmware boot failed (rem=%lu fw_state=%u crash_reason=%u crash_valid=0x%08x)\n",
 			rem, fw_state, crash_reason,
-			iram_rd32(sdev, offsetof(struct sfa28_iram_header,
+			sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header,
 						 crash_valid)));
 		if (fw_state == SFA28_FW_STATE_CRASHED)
 			return crash_reason == SFA28_CRASH_REASON_ABI_MISMATCH ?
@@ -698,10 +688,10 @@ int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms)
 		return -ETIMEDOUT;
 	}
 
-	fw_abi = iram_rd32(sdev, offsetof(struct sfa28_iram_header,
+	fw_abi = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header,
 					  fw_abi_version));
-	fw_band = iram_rd32(sdev, offsetof(struct sfa28_iram_header, fw_band));
-	fw_feat = iram_rd32(sdev, offsetof(struct sfa28_iram_header,
+	fw_band = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, fw_band));
+	fw_feat = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header,
 					   fw_features));
 
 	if (fw_abi != SFA28_ABI_VERSION) {
@@ -848,8 +838,8 @@ int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 		ret = -EIO;
 		goto out_release_waiter;
 	}
-	head = iram_rd32(sdev, offsetof(struct sfa28_iram_header, cmd_head));
-	tail = iram_rd32(sdev, offsetof(struct sfa28_iram_header, cmd_tail));
+	head = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, cmd_head));
+	tail = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, cmd_tail));
 	if ((u32)(head - tail) >= SFA28_CMD_RING_SIZE) {
 		spin_unlock_irqrestore(&sdev->cmd_lock, flags);
 		ret = -EBUSY;
@@ -860,7 +850,7 @@ int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 	off = SFA28_IRAM_OFF_CMD_RING + slot * sizeof(struct sfa28_cmd_desc);
 	memcpy_toio(sdev->iram_base + off, &cmd, sizeof(cmd));
 	wmb();
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, cmd_head), head + 1);
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, cmd_head), head + 1);
 	wmb();
 	writel(SFA28_A2E_BIT_CMD, sdev->wlan_base + SFA28_IPC_APP2EMB_TRIGGER);
 	spin_unlock_irqrestore(&sdev->cmd_lock, flags);
@@ -923,8 +913,8 @@ u32 sfa28_log_avail(struct sfa28_dev *sdev)
 	if (!sdev->log_buf || !sdev->iram_enabled || READ_ONCE(sdev->closing))
 		return 0;
 
-	head = iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_head));
-	tail = iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_tail));
+	head = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_head));
+	tail = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_tail));
 	used = head - tail;
 	if (used > sdev->log_size)
 		used = sdev->log_size;
@@ -985,8 +975,8 @@ ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,
 		return 0;
 	}
 
-	head = iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_head));
-	tail = iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_tail));
+	head = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_head));
+	tail = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, log_tail));
 	rmb();
 
 	avail = head - tail;
@@ -1014,7 +1004,7 @@ ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,
 
 	tail += avail;
 	wmb();
-	iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_tail), tail);
+	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, log_tail), tail);
 	wmb();
 
 	mutex_unlock(&stream->lock);

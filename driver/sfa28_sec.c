@@ -76,7 +76,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 		      struct ieee80211_key_conf *key)
 {
-	struct sfa28_dev *sdev = *(struct sfa28_dev **)hw->priv;
+	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
 	bool pairwise = !!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
 	u8 hw_slot = SFA28_KEY_IDX_NONE;
 	int ret = 0;

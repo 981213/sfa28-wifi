@@ -13,6 +13,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/if_ether.h>
 #include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
@@ -26,18 +27,41 @@
 #include <linux/types.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <net/mac80211.h>
 
 #include "sfa28_abi.h"
 
-struct ieee80211_hw;
-struct ieee80211_key_conf;
-struct ieee80211_sta;
-struct ieee80211_txq;
-struct ieee80211_vif;
 struct page;
 struct page_pool;
 struct seq_file;
-enum set_key_cmd;
+struct sfa28_dev;
+
+struct sfa28_mac_priv {
+	struct sfa28_dev *sdev;
+};
+
+static inline struct sfa28_dev *sfa28_hw_to_dev(struct ieee80211_hw *hw)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+
+	return priv->sdev;
+}
+
+/*
+ * Linux mac80211 queue mapping: 0=VO, 1=VI, 2=BE, 3=BK.
+ * CEVA MAC HW v10 AC numbering: 0=BK, 1=BE, 2=VI, 3=VO.
+ */
+static inline u32 sfa28_linux_to_ceva_ac(u16 linux_q)
+{
+	u32 q = min_t(u32, linux_q, SFA28_TX_AC_COUNT - 1);
+
+	return (SFA28_TX_AC_COUNT - 1) - q;
+}
+
+static inline u16 sfa28_ceva_to_linux_ac(u32 ceva_ac)
+{
+	return (u16)((SFA28_TX_AC_COUNT - 1) - ceva_ac);
+}
 
 /* IPC hardware register offsets relative to WLAN base (`+0x0C0000`). */
 #define SFA28_IPC_OFFSET		0x0C0000U
@@ -383,6 +407,16 @@ struct sfa28_dev {
 	/* debugfs */
 	struct dentry *dbg_dir;
 };
+
+static inline u32 sfa28_iram_rd32(struct sfa28_dev *sdev, u32 off)
+{
+	return readl(sdev->iram_base + off);
+}
+
+static inline void sfa28_iram_wr32(struct sfa28_dev *sdev, u32 off, u32 val)
+{
+	writel(val, sdev->iram_base + off);
+}
 
 /* sfa28_main.c */
 bool sfa28_auto_recovery_enabled(void);

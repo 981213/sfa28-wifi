@@ -11,10 +11,6 @@
 
 #include "sfa28_wifi.h"
 
-struct sfa28_mac_priv {
-	struct sfa28_dev *sdev;
-};
-
 /* 2.4 GHz (LB) channels 1..13 and legacy rates */
 #define CHAN2G(_ch, _freq) { \
 	.band = NL80211_BAND_2GHZ, \
@@ -719,8 +715,7 @@ static int sfa28_ops_conf_tx(struct ieee80211_hw *hw,
 	if (ac >= SFA28_TX_AC_COUNT)
 		return -EINVAL;
 
-	/* Linux AC: 0=VO, 1=VI, 2=BE, 3=BK -> CEVA AC: 3=VO, 2=VI, 1=BE, 0=BK */
-	ceva_ac = (u8)((SFA28_TX_AC_COUNT - 1) - ac);
+	ceva_ac = (u8)sfa28_linux_to_ceva_ac(ac);
 	cw_min_exp = params->cw_min ? (u8)ilog2((u32)params->cw_min + 1U) : 4;
 	cw_max_exp = params->cw_max ? (u8)ilog2((u32)params->cw_max + 1U) : 10;
 
