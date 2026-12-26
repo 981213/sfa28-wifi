@@ -451,11 +451,13 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	/* Linearize only in the extraordinary case of > 20 SG fragments. */
 	shinfo = skb_shinfo(skb);
 	headlen = skb_headlen(skb);
+	bool linearized = false;
 	if ((headlen > 0 ? 1U : 0U) + shinfo->nr_frags > SFA28_TX_MAX_SEGS) {
 		if (skb_linearize(skb)) {
 			atomic_inc(&tx->host_tx_drops_map);
 			goto drop_free;
 		}
+		linearized = true;
 		shinfo = skb_shinfo(skb);
 		headlen = skb_headlen(skb);
 	}
@@ -740,6 +742,10 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	ring->submitted++;
 	if (tx_flags & SFA28_TX_FLAG_CCMP)
 		ring->encrypted++;
+	if (ext_raw)
+		ring->prof_ext_segs++;
+	if (linearized)
+		ring->prof_linearized++;
 	ring->bytes += skb->len;
 	spin_unlock_irqrestore(&ring->lock, flags);
 	return true;
@@ -774,7 +780,25 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		sfa28_ipc_trigger_tx(sdev);
 }
 
-void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
+static inline u32 sfa28_prof_burst_bucket(int count)
+{
+	if (count <= 0)
+		return 0;
+	if (count == 1)
+		return 1;
+	if (count <= 3)
+		return 2;
+	if (count <= 7)
+		return 3;
+	if (count <= 15)
+		return 4;
+	if (count <= 31)
+		return 5;
+	return 6;
+}
+
+static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
+				    bool from_wake)
 {
 	struct ieee80211_hw *hw = sdev->hw;
 	struct sfa28_tx_state *tx = &sdev->tx;
@@ -794,6 +818,10 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
 
 	rcu_read_lock();
 	spin_lock_bh(&ring->sched_lock);
+	if (from_wake)
+		ring->prof_sched_wake++;
+	else
+		ring->prof_sched_poll++;
 	ieee80211_txq_schedule_start(hw, linux_ac);
 
 	while (pushed_total < SFA28_TXQ_SCHED_BURST_MAX &&
@@ -817,6 +845,7 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
 		spin_unlock_irqrestore(&ring->lock, flags);
 
 		if (has_sta_credits && avail_credits <= 0) {
+			ring->prof_credit_starved++;
 			/*
 			 * Park starved peer/TID TXQ outside active_txqs[ac] so
 			 * other peers on the same AC experience zero HoL blocking.
@@ -826,6 +855,7 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
 		}
 
 		if (ring_free <= 0) {
+			ring->prof_ring_full++;
 			ieee80211_return_txq(hw, txq, false);
 			break;
 		}
@@ -853,6 +883,12 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
 			ieee80211_return_txq(hw, txq, false);
 	}
 
+	ring->prof_burst_hist[sfa28_prof_burst_bucket(pushed_total)]++;
+	if (pushed_total > 0) {
+		ring->prof_doorbells++;
+		ring->prof_doorbell_mpdus += pushed_total;
+	}
+
 	spin_unlock_bh(&ring->sched_lock);
 	rcu_read_unlock();
 
@@ -860,11 +896,42 @@ void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
 		sfa28_ipc_trigger_tx(sdev);
 }
 
+void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
+{
+	sfa28_txq_schedule_from(sdev, ceva_ac, false);
+}
+
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq)
 {
 	u32 ceva_ac = linux_to_ceva_ac(txq->ac);
 
-	sfa28_txq_schedule(sdev, ceva_ac);
+	sfa28_txq_schedule_from(sdev, ceva_ac, true);
+}
+
+void sfa28_tx_reset_prof(struct sfa28_dev *sdev)
+{
+	u32 ac;
+
+	if (!sdev->tx.locks_inited)
+		return;
+	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
+		struct sfa28_tx_ac_ring *ring = &sdev->tx.ac[ac];
+		unsigned long flags;
+
+		spin_lock_bh(&ring->sched_lock);
+		spin_lock_irqsave(&ring->lock, flags);
+		ring->prof_sched_wake = 0;
+		ring->prof_sched_poll = 0;
+		memset(ring->prof_burst_hist, 0, sizeof(ring->prof_burst_hist));
+		ring->prof_credit_starved = 0;
+		ring->prof_ring_full = 0;
+		ring->prof_doorbells = 0;
+		ring->prof_doorbell_mpdus = 0;
+		ring->prof_ext_segs = 0;
+		ring->prof_linearized = 0;
+		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->sched_lock);
+	}
 }
 
 void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,

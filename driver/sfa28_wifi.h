@@ -136,6 +136,13 @@ struct sfa28_rx_ring {
 	u32 host_rx_drops_alloc;
 	u32 host_rx_drops_trunc;
 	u32 host_rx_bad_id;
+
+	/* Single-context NAPI profiling counters (reset via debugfs prof_stats) */
+	u64 prof_napi_polls;
+	u64 prof_napi_rx_hist[7]; /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32-64 */
+	u64 prof_napi_tx_hist[7]; /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32-64 */
+	u64 prof_napi_budget_hit;
+	u64 prof_napi_resched_race;
 };
 
 struct sfa28_tx_slot {
@@ -174,6 +181,17 @@ struct sfa28_tx_ac_ring {
 	u64 failed;
 	u64 encrypted;
 	u64 bytes;
+
+	/* Per-AC TXQ scheduler profiling (updated under sched_lock / lock) */
+	u64 prof_sched_wake;
+	u64 prof_sched_poll;
+	u64 prof_burst_hist[7]; /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32+ */
+	u64 prof_credit_starved;
+	u64 prof_ring_full;
+	u64 prof_doorbells;
+	u64 prof_doorbell_mpdus;
+	u64 prof_ext_segs;
+	u64 prof_linearized;
 };
 
 struct sfa28_tx_state {
@@ -393,6 +411,8 @@ int sfa28_phy_get_peer_info(struct sfa28_dev *sdev, u8 sta_idx,
 int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
 			u8 win_size, u16 ssn, u16 timeout_tu,
 			struct sfa28_ba_action_resp *out);
+int sfa28_phy_get_prof_stats(struct sfa28_dev *sdev, bool reset,
+			     struct sfa28_prof_stats *out);
 
 /* sfa28_sec.c */
 void sfa28_sec_init(struct sfa28_dev *sdev);
@@ -425,6 +445,8 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		     struct sk_buff *skb);
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq);
 void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
+void sfa28_tx_reset_prof(struct sfa28_dev *sdev);
+void sfa28_rx_reset_prof(struct sfa28_dev *sdev);
 void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 				struct ieee80211_txq *txq, u16 new_limit,
 				bool ba_active);

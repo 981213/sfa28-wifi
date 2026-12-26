@@ -16,10 +16,10 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0100` adds `CMD_BA_ACTION` (`BaActionReq`/`BaActionResp`), `FW_FEAT_AMPDU`, and
- * `RxDoneDesc::ampdu_ref` on top of the v7.0 split TX submission/completion rings.
+ * `0x0007_0200` adds `CMD_GET_PROF_STATS` (`GetProfStatsReq` + 320-byte DMA-out `ProfStats`)
+ * on top of the v7.1 A-MPDU / BlockAck ABI.
  */
-#define SFA28_ABI_VERSION 459008
+#define SFA28_ABI_VERSION 459264
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -401,6 +401,36 @@
 #define SFA28_CMD_GET_PEER_INFO 23
 
 #define SFA28_CMD_BA_ACTION 24
+
+#define SFA28_CMD_GET_PROF_STATS 25
+
+/**
+ * Profiling array dimensions shared by [`ProfStats`].
+ */
+#define SFA28_PROF_ISR_COUNT 8
+
+#define SFA28_PROF_AMPDU_BUCKETS 8
+
+#define SFA28_PROF_INGEST_BUCKETS 6
+
+/**
+ * ISR slot indices inside [`ProfStats`] (`isr_calls`, `isr_max_cycles`, `isr_total_cycles`).
+ */
+#define SFA28_PROF_ISR_IPC_TX 0
+
+#define SFA28_PROF_ISR_DMA_TX 1
+
+#define SFA28_PROF_ISR_MAC_TX 2
+
+#define SFA28_PROF_ISR_MAC_RX 3
+
+#define SFA28_PROF_ISR_DMA_RX 4
+
+#define SFA28_PROF_ISR_IPC_RX 5
+
+#define SFA28_PROF_ISR_MAC_GEN 6
+
+#define SFA28_PROF_ISR_RPC 7
 
 /**
  * RPC command flags (`CmdDesc::flags`).
@@ -1347,6 +1377,59 @@ struct sfa28_ba_action_resp {
 };
 
 /**
+ * Inline payload for [`opcode::GET_PROF_STATS`] requests (`4 B`).
+ *
+ * `CmdDesc::flags` must carry `SFA28_CMD_FLAG_HAS_DMA_OUT` and `CmdDesc::dma_addr`/`dma_len`
+ * point to a 64-byte-aligned DDR [`ProfStats`] buffer (`320 B`). When `reset != 0`, firmware
+ * atomically clears all profiling counters after taking the snapshot.
+ */
+struct sfa28_get_prof_stats_req {
+  uint32_t reset;
+};
+
+/**
+ * Firmware profiling snapshot written via KSEG0 + `Hit_Writeback_Inv_D` into host DDR (`320 B`
+ * = exact 5 MIPS32r6 D-Cache lines).
+ *
+ * Histogram buckets:
+ * - `ampdu_len_hist`: `[1(BA singleton), 2..3, 4..7, 8..11, 12..15, 16..23, 24..31, 32]`
+ * - `tx_ingest_hist`: `[0, 1, 2..3, 4..7, 8..15, 16+]` per `Ipc2` TX doorbell
+ */
+struct sfa28_prof_stats {
+  uint32_t window_us;
+  uint32_t cp0_hz;
+  uint32_t ampdu_count;
+  uint32_t ampdu_subframes_total;
+  uint32_t ampdu_len_hist[SFA28_PROF_AMPDU_BUCKETS];
+  uint32_t tx_ingest_hist[SFA28_PROF_INGEST_BUCKETS];
+  uint32_t tx_close_baw_empty;
+  uint32_t tx_close_idle_singleton;
+  uint32_t tx_close_coalesce_skip;
+  uint32_t tx_close_hd_limit;
+  uint32_t tx_close_shram_full;
+  uint32_t tx_close_4ms_cap;
+  uint32_t tx_close_key_or_nonagg;
+  uint32_t tx_close_max_32;
+  uint32_t tx_shram_be_high_water;
+  uint32_t tx_ba_full_ack;
+  uint32_t tx_ba_partial_ack;
+  uint32_t tx_ba_missing;
+  uint32_t tx_rts_fallback;
+  uint32_t tx_subframe_reaps;
+  uint32_t isr_calls[SFA28_PROF_ISR_COUNT];
+  uint32_t isr_max_cycles[SFA28_PROF_ISR_COUNT];
+  uint64_t isr_total_cycles[SFA28_PROF_ISR_COUNT];
+  uint64_t tx_cycles_ingest;
+  uint64_t tx_cycles_agg_build;
+  uint64_t tx_cycles_shram_dma;
+  uint64_t tx_cycles_reap;
+  uint64_t rx_cycles_stage1;
+  uint64_t rx_cycles_stage2;
+  uint32_t tx_meta_loads;
+  uint32_t reserved[3];
+};
+
+/**
  * Complete unified IRAM layout mapped at `0x0000..0x3B00` (`15104 B`) of each band's 32 KiB window.
  */
 struct sfa28_iram_layout {
@@ -1435,6 +1518,10 @@ static_assert(sizeof(struct sfa28_sta_del_resp) == 4);
 static_assert(sizeof(struct sfa28_get_peer_info_req) == 4);
 static_assert(sizeof(struct sfa28_get_peer_summary_resp) == 28);
 static_assert(sizeof(struct sfa28_get_peer_info_resp) == 48);
+static_assert(sizeof(struct sfa28_ba_action_req) == 12);
+static_assert(sizeof(struct sfa28_ba_action_resp) == 8);
+static_assert(sizeof(struct sfa28_get_prof_stats_req) == 4);
+static_assert(sizeof(struct sfa28_prof_stats) == 320);
 static_assert(sizeof(struct sfa28_iram_layout) == 15104);
 static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
 static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);

@@ -716,3 +716,62 @@ int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
 	}
 	return 0;
 }
+
+int sfa28_phy_get_prof_stats(struct sfa28_dev *sdev, bool reset,
+			     struct sfa28_prof_stats *out)
+{
+	struct sfa28_get_prof_stats_req req;
+	struct sfa28_resp_desc resp;
+	bool owner_back = true;
+	size_t len = sizeof(*out);
+	void *raw;
+	void *aligned;
+	dma_addr_t dma;
+	s16 st;
+	int ret;
+
+	raw = kzalloc(len + 64U, GFP_KERNEL);
+	if (!raw)
+		return -ENOMEM;
+
+	aligned = PTR_ALIGN(raw, 64U);
+	dma = dma_map_single(sdev->dev, aligned, len, DMA_FROM_DEVICE);
+	if (dma_mapping_error(sdev->dev, dma) ||
+	    (dma & 63U) != 0 ||
+	    (u64)dma + len - 1 > 0x1FFFFFFFULL) {
+		if (!dma_mapping_error(sdev->dev, dma))
+			dma_unmap_single(sdev->dev, dma, len, DMA_FROM_DEVICE);
+		kfree(raw);
+		return -ENOMEM;
+	}
+
+	req.reset = cpu_to_le32(reset ? 1U : 0U);
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_GET_PROF_STATS,
+				 SFA28_CMD_FLAG_HAS_DMA_OUT,
+				 (u32)dma, (u32)len,
+				 &req, sizeof(req), &resp,
+				 SFA28_RPC_TIMEOUT_MS, &owner_back);
+
+	if (!owner_back) {
+		sfa28_dma_quarantine(sdev, raw, dma, len, DMA_FROM_DEVICE);
+		return ret ? ret : -EIO;
+	}
+
+	dma_unmap_single(sdev->dev, dma, len, DMA_FROM_DEVICE);
+	if (ret) {
+		kfree(raw);
+		return ret;
+	}
+
+	st = (s16)le16_to_cpu(resp.status);
+	if (st || le32_to_cpu(resp.dma_len) < len) {
+		kfree(raw);
+		return st ? sfa28_fw_status_to_errno(st) : -EIO;
+	}
+
+	if (out)
+		memcpy(out, aligned, len);
+	kfree(raw);
+	return 0;
+}

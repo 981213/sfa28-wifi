@@ -589,6 +589,165 @@ static int sfa28_dbg_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_status);
 
+static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
+{
+	static const char *const isr_names[SFA28_PROF_ISR_COUNT] = {
+		"ipc_tx", "dma_tx", "mac_tx", "mac_rx",
+		"dma_rx", "ipc_rx", "mac_gen", "rpc",
+	};
+	struct sfa28_dev *sdev = s->private;
+	struct sfa28_rx_ring *rx = &sdev->rx;
+	struct sfa28_prof_stats fw;
+	u64 wake_calls = 0, poll_calls = 0, starved = 0, ring_full = 0;
+	u64 doorbells = 0, db_mpdus = 0, ext_segs = 0, linearized = 0;
+	u64 burst_hist[7] = { 0 };
+	u32 ac, i;
+	int ret;
+
+	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
+		struct sfa28_tx_ac_ring *ring = &sdev->tx.ac[ac];
+		unsigned long flags;
+
+		spin_lock_bh(&ring->sched_lock);
+		spin_lock_irqsave(&ring->lock, flags);
+		wake_calls += ring->prof_sched_wake;
+		poll_calls += ring->prof_sched_poll;
+		starved += ring->prof_credit_starved;
+		ring_full += ring->prof_ring_full;
+		doorbells += ring->prof_doorbells;
+		db_mpdus += ring->prof_doorbell_mpdus;
+		ext_segs += ring->prof_ext_segs;
+		linearized += ring->prof_linearized;
+		for (i = 0; i < ARRAY_SIZE(burst_hist); i++)
+			burst_hist[i] += ring->prof_burst_hist[i];
+		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->sched_lock);
+	}
+
+	seq_printf(s, "band=%s\n", sdev->cfg->name);
+	seq_printf(s,
+		   "host_txq wake=%llu poll=%llu starved=%llu ring_full=%llu doorbells=%llu mpdus=%llu ext_segs=%llu lin=%llu\n",
+		   wake_calls, poll_calls, starved, ring_full,
+		   doorbells, db_mpdus, ext_segs, linearized);
+	seq_printf(s,
+		   "host_txq_burst_hist [0,1,2-3,4-7,8-15,16-31,32+]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+		   burst_hist[0], burst_hist[1], burst_hist[2], burst_hist[3],
+		   burst_hist[4], burst_hist[5], burst_hist[6]);
+	seq_printf(s,
+		   "host_napi polls=%llu budget_hit=%llu resched_race=%llu\n",
+		   rx->prof_napi_polls, rx->prof_napi_budget_hit,
+		   rx->prof_napi_resched_race);
+	seq_printf(s,
+		   "host_napi_rx_hist [0,1,2-3,4-7,8-15,16-31,32-64]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+		   rx->prof_napi_rx_hist[0], rx->prof_napi_rx_hist[1],
+		   rx->prof_napi_rx_hist[2], rx->prof_napi_rx_hist[3],
+		   rx->prof_napi_rx_hist[4], rx->prof_napi_rx_hist[5],
+		   rx->prof_napi_rx_hist[6]);
+	seq_printf(s,
+		   "host_napi_tx_hist [0,1,2-3,4-7,8-15,16-31,32-64]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+		   rx->prof_napi_tx_hist[0], rx->prof_napi_tx_hist[1],
+		   rx->prof_napi_tx_hist[2], rx->prof_napi_tx_hist[3],
+		   rx->prof_napi_tx_hist[4], rx->prof_napi_tx_hist[5],
+		   rx->prof_napi_tx_hist[6]);
+
+	ret = sfa28_phy_get_prof_stats(sdev, false, &fw);
+	if (ret) {
+		seq_printf(s, "fw_prof_err=%d\n", ret);
+		return 0;
+	}
+
+	seq_printf(s,
+		   "fw_window us=%u cp0_hz=%u ampdu_cnt=%u ampdu_subframes=%u meta_loads=%u subframe_reaps=%u shram_be_hwm=%u\n",
+		   le32_to_cpu(fw.window_us), le32_to_cpu(fw.cp0_hz),
+		   le32_to_cpu(fw.ampdu_count),
+		   le32_to_cpu(fw.ampdu_subframes_total),
+		   le32_to_cpu(fw.tx_meta_loads),
+		   le32_to_cpu(fw.tx_subframe_reaps),
+		   le32_to_cpu(fw.tx_shram_be_high_water));
+	seq_printf(s,
+		   "fw_ampdu_hist [1,2-3,4-7,8-11,12-15,16-23,24-31,32]=%u,%u,%u,%u,%u,%u,%u,%u\n",
+		   le32_to_cpu(fw.ampdu_len_hist[0]),
+		   le32_to_cpu(fw.ampdu_len_hist[1]),
+		   le32_to_cpu(fw.ampdu_len_hist[2]),
+		   le32_to_cpu(fw.ampdu_len_hist[3]),
+		   le32_to_cpu(fw.ampdu_len_hist[4]),
+		   le32_to_cpu(fw.ampdu_len_hist[5]),
+		   le32_to_cpu(fw.ampdu_len_hist[6]),
+		   le32_to_cpu(fw.ampdu_len_hist[7]));
+	seq_printf(s,
+		   "fw_ingest_hist [0,1,2-3,4-7,8-15,16+]=%u,%u,%u,%u,%u,%u\n",
+		   le32_to_cpu(fw.tx_ingest_hist[0]),
+		   le32_to_cpu(fw.tx_ingest_hist[1]),
+		   le32_to_cpu(fw.tx_ingest_hist[2]),
+		   le32_to_cpu(fw.tx_ingest_hist[3]),
+		   le32_to_cpu(fw.tx_ingest_hist[4]),
+		   le32_to_cpu(fw.tx_ingest_hist[5]));
+	seq_printf(s,
+		   "fw_close baw_empty=%u idle_sgl=%u coalesce_skip=%u hd_lim=%u shram_full=%u cap_4ms=%u key_nonagg=%u max32=%u\n",
+		   le32_to_cpu(fw.tx_close_baw_empty),
+		   le32_to_cpu(fw.tx_close_idle_singleton),
+		   le32_to_cpu(fw.tx_close_coalesce_skip),
+		   le32_to_cpu(fw.tx_close_hd_limit),
+		   le32_to_cpu(fw.tx_close_shram_full),
+		   le32_to_cpu(fw.tx_close_4ms_cap),
+		   le32_to_cpu(fw.tx_close_key_or_nonagg),
+		   le32_to_cpu(fw.tx_close_max_32));
+	seq_printf(s,
+		   "fw_ba full_ack=%u partial_ack=%u missing=%u rts_fallback=%u\n",
+		   le32_to_cpu(fw.tx_ba_full_ack),
+		   le32_to_cpu(fw.tx_ba_partial_ack),
+		   le32_to_cpu(fw.tx_ba_missing),
+		   le32_to_cpu(fw.tx_rts_fallback));
+	for (i = 0; i < SFA28_PROF_ISR_COUNT; i++) {
+		u32 calls = le32_to_cpu(fw.isr_calls[i]);
+		u32 max_c = le32_to_cpu(fw.isr_max_cycles[i]);
+		u64 tot_c = le64_to_cpu(fw.isr_total_cycles[i]);
+
+		seq_printf(s,
+			   "fw_isr_%s calls=%u total_cyc=%llu max_cyc=%u\n",
+			   isr_names[i], calls, tot_c, max_c);
+	}
+	seq_printf(s,
+		   "fw_stage_cyc tx_ingest=%llu tx_agg=%llu tx_shram_dma=%llu tx_reap=%llu rx_s1=%llu rx_s2=%llu\n",
+		   le64_to_cpu(fw.tx_cycles_ingest),
+		   le64_to_cpu(fw.tx_cycles_agg_build),
+		   le64_to_cpu(fw.tx_cycles_shram_dma),
+		   le64_to_cpu(fw.tx_cycles_reap),
+		   le64_to_cpu(fw.rx_cycles_stage1),
+		   le64_to_cpu(fw.rx_cycles_stage2));
+	return 0;
+}
+
+static int sfa28_dbg_prof_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sfa28_dbg_prof_show, inode->i_private);
+}
+
+static ssize_t sfa28_dbg_prof_write(struct file *file,
+				    const char __user *ubuf,
+				    size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct sfa28_dev *sdev = s->private;
+	int ret;
+
+	sfa28_tx_reset_prof(sdev);
+	sfa28_rx_reset_prof(sdev);
+	ret = sfa28_phy_get_prof_stats(sdev, true, NULL);
+	if (ret)
+		return ret;
+	return count;
+}
+
+static const struct file_operations sfa28_dbg_prof_fops = {
+	.owner = THIS_MODULE,
+	.open = sfa28_dbg_prof_open,
+	.read = seq_read,
+	.write = sfa28_dbg_prof_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 void sfa28_debugfs_global_init(void)
 {
 	sfa28_dbg_root = debugfs_create_dir("sfa28_wifi", NULL);
@@ -629,6 +788,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_crash_fops);
 	debugfs_create_file("status", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_status_fops);
+	debugfs_create_file("prof_stats", 0644, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_prof_fops);
 }
 
 void sfa28_debugfs_fini(struct sfa28_dev *sdev)

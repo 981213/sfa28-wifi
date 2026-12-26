@@ -228,6 +228,34 @@ static void sfa28_fill_rx_status(struct sfa28_dev *sdev,
 	}
 }
 
+static inline u32 sfa28_napi_bucket(int count)
+{
+	if (count <= 0)
+		return 0;
+	if (count == 1)
+		return 1;
+	if (count <= 3)
+		return 2;
+	if (count <= 7)
+		return 3;
+	if (count <= 15)
+		return 4;
+	if (count <= 31)
+		return 5;
+	return 6;
+}
+
+void sfa28_rx_reset_prof(struct sfa28_dev *sdev)
+{
+	struct sfa28_rx_ring *rx = &sdev->rx;
+
+	rx->prof_napi_polls = 0;
+	memset(rx->prof_napi_rx_hist, 0, sizeof(rx->prof_napi_rx_hist));
+	memset(rx->prof_napi_tx_hist, 0, sizeof(rx->prof_napi_tx_hist));
+	rx->prof_napi_budget_hit = 0;
+	rx->prof_napi_resched_race = 0;
+}
+
 static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
@@ -385,6 +413,12 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		schedule_delayed_work(&rx->refill_work, msecs_to_jiffies(20));
 
 	work_done = max(tx_done, rx_done);
+	rx->prof_napi_polls++;
+	rx->prof_napi_rx_hist[sfa28_napi_bucket(rx_done)]++;
+	rx->prof_napi_tx_hist[sfa28_napi_bucket(tx_done)]++;
+	if (work_done >= budget)
+		rx->prof_napi_budget_hit++;
+
 	if (work_done < budget && napi_complete_done(napi, work_done)) {
 		if (!READ_ONCE(sdev->closing) && !READ_ONCE(sdev->crashed)) {
 			bool rx_active = READ_ONCE(rx->running);
@@ -408,6 +442,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 				need_resched = true;
 
 			if (need_resched) {
+				rx->prof_napi_resched_race++;
 				if (rx_active)
 					sfa28_ipc_rx_irq_disable(sdev);
 				if (tx_active)
