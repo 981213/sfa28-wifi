@@ -7,6 +7,7 @@
 #define _SFA28_WIFI_H
 
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
@@ -28,9 +29,13 @@
 #include "sfa28_abi.h"
 
 struct ieee80211_hw;
+struct ieee80211_key_conf;
+struct ieee80211_sta;
 struct ieee80211_vif;
 struct page;
 struct page_pool;
+struct seq_file;
+enum set_key_cmd;
 
 /* IPC hardware register offsets relative to WLAN base (`+0x0C0000`). */
 #define SFA28_IPC_OFFSET		0x0C0000U
@@ -60,6 +65,22 @@ struct page_pool;
 
 #define SFA28_NUM_RATES_2GHZ		12U
 #define SFA28_NUM_RATES_5GHZ		8U
+#define SFA28_KEY_SLOTS_TOTAL		SFA28_KEY_IDX_NULL_SLOT
+#define SFA28_PTK_SLOTS_COUNT		(SFA28_KEY_STA_END - SFA28_KEY_STA_START + 1U)
+
+struct sfa28_sta {
+	u8 ptk_slot;
+};
+
+struct sfa28_key_entry {
+	bool active;
+	bool pairwise;
+	u8 vif_idx;
+	u8 keyidx;
+	u8 cipher;
+	u8 mac_addr[ETH_ALEN];
+	const struct ieee80211_key_conf *conf;
+};
 
 struct sfa28_band_cfg {
 	u32 band;
@@ -108,6 +129,7 @@ struct sfa28_rx_ring {
 	/* Host-side RX telemetry counters */
 	u64 host_rx_packets;
 	u64 host_rx_bytes;
+	u64 host_rx_decrypted;
 	u32 host_rx_drops_alloc;
 	u32 host_rx_drops_trunc;
 	u32 host_rx_bad_id;
@@ -121,9 +143,8 @@ struct sfa28_tx_slot {
 	u16 seg_lens[SFA28_TX_MAX_SEGS];
 	u32 seg_page_mask;
 	u8 nr_segs;
-	u8 fixed_rate_cnt;
-	u8 fixed_rate_idx[2];
-	u8 fixed_rate_tries[2];
+	u8 rate_stages;
+	u8 rate_tries[4];
 	void *ext_segs_raw;
 	dma_addr_t ext_segs_dma;
 	size_t ext_segs_map_len;
@@ -142,6 +163,7 @@ struct sfa28_tx_ac_ring {
 	u64 acked;
 	u64 no_ack_ok;
 	u64 failed;
+	u64 encrypted;
 	u64 bytes;
 };
 
@@ -263,6 +285,8 @@ struct sfa28_dev {
 	u8 cur_bw;
 	u32 cur_filter_flags;
 	struct sfa28_phy_mac_init_resp hw_info;
+	struct sfa28_key_entry keys[SFA28_KEY_SLOTS_TOTAL];
+	DECLARE_BITMAP(ptk_slot_map, SFA28_PTK_SLOTS_COUNT);
 	struct sfa28_rx_ring rx;
 	struct sfa28_tx_state tx;
 
@@ -324,6 +348,20 @@ int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
 			 u16 tim_offset, u16 tim_len, u16 beacon_int,
 			 u8 dtim_period, u32 rate_ctrl);
 int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out);
+int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 key_idx, u8 cipher,
+		      u8 vif_idx, u8 flags, const u8 *mac_addr,
+		      const u8 *key_data, u8 key_len);
+
+/* sfa28_sec.c */
+void sfa28_sec_init(struct sfa28_dev *sdev);
+void sfa28_sec_sta_init(struct ieee80211_sta *sta);
+void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev);
+void sfa28_sec_sta_cleanup_locked(struct sfa28_dev *sdev,
+				  struct ieee80211_sta *sta);
+int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+		      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+		      struct ieee80211_key_conf *key);
+void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s);
 
 /* sfa28_rx.c */
 int sfa28_rx_init(struct sfa28_dev *sdev);

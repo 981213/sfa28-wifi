@@ -159,8 +159,15 @@ static void sfa28_fill_rx_status(struct sfa28_dev *sdev,
 		st->flag |= RX_FLAG_FAILED_FCS_CRC;
 	if (flags & SFA28_RX_FLAG_PHY_ERR)
 		st->flag |= RX_FLAG_FAILED_PLCP_CRC;
-	if (flags & SFA28_RX_FLAG_DECRYPTED)
-		st->flag |= RX_FLAG_DECRYPTED;
+	if (flags & SFA28_RX_FLAG_DECRYPTED) {
+		/*
+		 * MAC HW v10 strips the 8-byte CCMP MIC (along with 4-byte FCS)
+		 * while preserving the 8-byte CCMP IV header so mac80211 checks
+		 * 48-bit PN replay protection and strips the IV in software.
+		 */
+		st->flag |= RX_FLAG_DECRYPTED | RX_FLAG_MIC_STRIPPED;
+		sdev->rx.host_rx_decrypted++;
+	}
 
 	switch (d->bw) {
 	case SFA28_BW_40:

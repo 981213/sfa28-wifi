@@ -461,3 +461,37 @@ int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out)
 	}
 	return 0;
 }
+
+int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 key_idx, u8 cipher,
+		      u8 vif_idx, u8 flags, const u8 *mac_addr,
+		      const u8 *key_data, u8 key_len)
+{
+	struct sfa28_set_key_req req;
+	struct sfa28_resp_desc resp;
+	s16 st;
+	int ret;
+
+	memset(&req, 0, sizeof(req));
+	req.op = op;
+	req.key_idx = key_idx;
+	req.cipher = cipher;
+	req.vif_idx = vif_idx;
+	req.flags = flags;
+	req.key_len = key_len;
+	if (mac_addr)
+		memcpy(req.mac_addr, mac_addr, ETH_ALEN);
+	else
+		eth_broadcast_addr(req.mac_addr);
+	if (key_data && key_len > 0) {
+		if (key_len > sizeof(req.key))
+			return -EINVAL;
+		memcpy(req.key, key_data, key_len);
+	}
+
+	ret = sfa28_rpc_call(sdev, SFA28_CMD_SET_KEY, &req, sizeof(req),
+			     &resp, SFA28_RPC_TIMEOUT_MS);
+	if (ret)
+		return ret;
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? -EIO : 0;
+}

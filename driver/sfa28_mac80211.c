@@ -339,6 +339,8 @@ static void sfa28_ops_stop(struct ieee80211_hw *hw, bool suspend)
 			rx_quiesced = (sfa28_phy_set_rx_config(sdev, false,
 							       sdev->cur_filter_flags) == 0);
 	}
+	/* Clear Key RAM and peer table only after TX and RX are quiesced. */
+	sfa28_sec_clear_all_locked(sdev);
 
 	/* Disable shared NAPI via sfa28_rx_stop() BEFORE tearing down TX rings. */
 	if (tx_was_running)
@@ -440,6 +442,7 @@ static void sfa28_ops_remove_interface(struct ieee80211_hw *hw,
 
 	if (sdev->active_vif == vif) {
 		sfa28_disable_beacon_locked(sdev);
+		sfa28_sec_clear_all_locked(sdev);
 		sdev->active_vif = NULL;
 		sdev->assoc_sta_count = 0;
 		eth_zero_addr(sdev->active_bssid);
@@ -499,6 +502,8 @@ static int sfa28_ops_change_interface(struct ieee80211_hw *hw,
 
 	if (need_bcn_stop)
 		sfa28_disable_beacon_locked(sdev);
+	if (vif->type != new_type)
+		sfa28_sec_clear_all_locked(sdev);
 
 	ret = sfa28_phy_set_vif(sdev, new_role, vif->addr, NULL);
 	if (!ret) {
@@ -708,6 +713,10 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 	struct sfa28_dev *sdev = priv->sdev;
 
 	mutex_lock(&sdev->mac_lock);
+	if (old_state == IEEE80211_STA_NOTEXIST &&
+	    new_state == IEEE80211_STA_NONE) {
+		sfa28_sec_sta_init(sta);
+	}
 	if (old_state < IEEE80211_STA_ASSOC && new_state >= IEEE80211_STA_ASSOC) {
 		sdev->assoc_sta_count++;
 		dev_info(sdev->dev, "%s: STA %pM associated (aid=%u, total=%u)\n",
@@ -715,11 +724,14 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 			 sdev->assoc_sta_count);
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
+		sfa28_sec_sta_cleanup_locked(sdev, sta);
 		if (sdev->assoc_sta_count > 0)
 			sdev->assoc_sta_count--;
 		dev_info(sdev->dev, "%s: STA %pM disassociated (total=%u)\n",
 			 sdev->cfg->name, sta->addr, sdev->assoc_sta_count);
 	}
+	if (new_state == IEEE80211_STA_NOTEXIST)
+		sfa28_sec_sta_cleanup_locked(sdev, sta);
 	mutex_unlock(&sdev->mac_lock);
 	return 0;
 }
@@ -862,6 +874,7 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.start_ap = sfa28_ops_start_ap,
 	.stop_ap = sfa28_ops_stop_ap,
 	.configure_filter = sfa28_ops_configure_filter,
+	.set_key = sfa28_sec_set_key,
 	.set_tim = sfa28_ops_set_tim,
 	.sta_state = sfa28_ops_sta_state,
 	.conf_tx = sfa28_ops_conf_tx,
@@ -884,6 +897,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	int ret;
 
 	INIT_WORK(&sdev->tim_work, sfa28_tim_work_fn);
+	sfa28_sec_init(sdev);
 	sdev->vif_role = SFA28_VIF_ROLE_NONE;
 	sdev->beacon_int = 100;
 	sdev->dtim_period = 1;
@@ -902,19 +916,22 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	hw->queues = 4;
 	hw->max_rates = 4;
 	hw->max_rate_tries = 7;
+	hw->sta_data_size = sizeof(struct sfa28_sta);
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
 				     BIT(NL80211_IFTYPE_AP) |
 				     BIT(NL80211_IFTYPE_MONITOR);
 
 	/*
-	 * Slice 5 minimal SoftMAC: unicast PS buffering uses mac80211 + ops->set_tim.
-	 * DTIM broadcast/multicast CAB buffering (HOST_BROADCAST_PS_BUFFERING or a
-	 * firmware CAB queue) is deferred to Slice 7.
+	 * Slice 6 SoftMAC: hardware AES-CCMP-128 Key RAM offload + MFP/PMF
+	 * (broadcast BIP AES-CMAC-128 offloaded to mac80211 software) +
+	 * minstrel_ht single-MPDU rate control. DTIM CAB buffering and A-MPDU
+	 * aggregation are deferred to Slice 7.
 	 * Note: MAC HW v10 strips the 4-byte FCS before writing RxHd::frmlen, so
 	 * IEEE80211_HW_RX_INCLUDES_FCS must NOT be set.
 	 */
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
+	ieee80211_hw_set(hw, MFP_CAPABLE);
 
 	sband = devm_kzalloc(sdev->dev, sizeof(*sband), GFP_KERNEL);
 	if (!sband) {

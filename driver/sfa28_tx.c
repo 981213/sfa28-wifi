@@ -24,9 +24,13 @@
 #define SFA28_RCX_PRE_TYPE_LONG_BIT	BIT(10)
 #define SFA28_RCX_FORMAT_MOD_SHIFT	11U
 #define SFA28_RCX_NAV_PROT_SHIFT	14U
+#define SFA28_RCX_MCS_PROT_SHIFT	17U
+#define SFA28_RCX_BW_PROT_SHIFT		24U
+#define SFA28_RCX_FMT_PROT_SHIFT	26U
 #define SFA28_RCX_N_RETRY_SHIFT		29U
 
 #define SFA28_FMT_NON_HT		0U
+#define SFA28_FMT_NON_HT_DUP		1U
 #define SFA28_FMT_HT_MF			2U
 #define SFA28_FMT_HT_GF			3U
 #define SFA28_FMT_VHT			4U
@@ -67,12 +71,15 @@ static inline u16 ceva_to_linux_ac(u32 ceva_ac)
 }
 
 static u32 sfa28_encode_rate_step(struct sfa28_dev *sdev,
+				  const struct ieee80211_tx_info *info,
 				  const struct ieee80211_tx_rate *r,
-				  bool no_ack)
+				  bool no_ack, bool no_cck)
 {
+	bool is_hb = (sdev->cfg->band == SFA28_BAND_HB);
 	u32 format_mod = SFA28_FMT_NON_HT;
 	u32 mcs_idx = 0;
 	u32 bw = 0;
+	u32 nav_prot = 0;
 	u32 word = 0;
 	u32 n_retry;
 
@@ -106,10 +113,12 @@ static u32 sfa28_encode_rate_step(struct sfa28_dev *sdev,
 		/* Legacy CCK/OFDM: 5 GHz rate index 0..7 maps to MAC v10 4..11. */
 		u32 hw_rate = (u32)r->idx;
 
-		if (sdev->cfg->band == SFA28_BAND_HB) {
+		if (is_hb) {
 			hw_rate = min_t(u32, hw_rate, SFA28_NUM_RATES_5GHZ - 1) + 4U;
 		} else {
 			hw_rate = min_t(u32, hw_rate, SFA28_NUM_RATES_2GHZ - 1);
+			if (no_cck && hw_rate < 4U)
+				hw_rate = 4U;
 		}
 		format_mod = SFA28_FMT_NON_HT;
 		mcs_idx = hw_rate;
@@ -118,10 +127,68 @@ static u32 sfa28_encode_rate_step(struct sfa28_dev *sdev,
 			word |= SFA28_RCX_PRE_TYPE_LONG_BIT;
 	}
 
-	if (r->flags & IEEE80211_TX_RC_USE_RTS_CTS)
-		word |= 2U << SFA28_RCX_NAV_PROT_SHIFT;
-	else if (r->flags & IEEE80211_TX_RC_USE_CTS_PROTECT)
-		word |= 1U << SFA28_RCX_NAV_PROT_SHIFT;
+	if (!no_ack) {
+		if (r->flags & IEEE80211_TX_RC_USE_RTS_CTS)
+			nav_prot = 2U;
+		else if (r->flags & IEEE80211_TX_RC_USE_CTS_PROTECT)
+			nav_prot = 1U;
+	}
+
+	if (nav_prot != 0) {
+		s8 rts_idx = info->control.rts_cts_rate_idx;
+		u32 prot_mcs, prot_bw, prot_fmt;
+
+		if (is_hb) {
+			/* 5 GHz strictly requires OFDM protection (6..24 Mbps, hw_rate 4..8). */
+			prot_mcs = (rts_idx >= 0) ?
+				   min_t(u32, (u32)rts_idx, SFA28_NUM_RATES_5GHZ - 1) + 4U :
+				   4U;
+			prot_mcs = clamp_t(u32, prot_mcs, 4U, 8U);
+			prot_bw = bw;
+			prot_fmt = (prot_bw > 0) ? SFA28_FMT_NON_HT_DUP : SFA28_FMT_NON_HT;
+		} else {
+			/*
+			 * On 2.4 GHz, mac80211's rate_fixup_ratelist() skips
+			 * rts_cts_rate_idx for HT/VHT frames (leaving it 0),
+			 * and CEVA MAC Core v10 shares bit 10 (preTypeTx) with
+			 * HT/VHT giAndPreTypeTx[10:9] (so 1 Mbps CCK with
+			 * bit 10 = 0 would emit an illegal short-preamble 1M
+			 * RTS/CTS). Use:
+			 * - 11 Mbps CCK (hw_rate 3, legal with short preamble)
+			 *   for ERP CTS-to-self (nav_prot == 1, !no_cck) so
+			 *   legacy 802.11b stations can decode NAV;
+			 * - mandatory OFDM (6..24 Mbps, hw_rate 4..8) for
+			 *   HT/OFDM RTS/CTS or no_cck;
+			 * - CCK basic rate (0..3) for CCK data stages.
+			 */
+			if (nav_prot == 1U && !no_cck) {
+				prot_mcs = (format_mod == SFA28_FMT_NON_HT &&
+					    rts_idx >= 0 && rts_idx <= 3) ?
+					   (u32)rts_idx : 3U;
+				prot_bw = 0U;
+				prot_fmt = SFA28_FMT_NON_HT;
+			} else if (format_mod != SFA28_FMT_NON_HT ||
+				   mcs_idx >= 4U || no_cck) {
+				prot_mcs = (format_mod == SFA28_FMT_NON_HT &&
+					    rts_idx >= 4) ?
+					   clamp_t(u32, (u32)rts_idx, 4U, 8U) :
+					   4U;
+				prot_bw = bw;
+				prot_fmt = (prot_bw > 0) ?
+					   SFA28_FMT_NON_HT_DUP : SFA28_FMT_NON_HT;
+			} else {
+				prot_mcs = (rts_idx >= 0) ?
+					   min_t(u32, (u32)rts_idx, 3U) : 0U;
+				prot_bw = 0U;
+				prot_fmt = SFA28_FMT_NON_HT;
+			}
+		}
+
+		word |= (nav_prot & 0x7U) << SFA28_RCX_NAV_PROT_SHIFT;
+		word |= (prot_mcs & 0x7FU) << SFA28_RCX_MCS_PROT_SHIFT;
+		word |= (prot_bw & 0x3U) << SFA28_RCX_BW_PROT_SHIFT;
+		word |= (prot_fmt & 0x7U) << SFA28_RCX_FMT_PROT_SHIFT;
+	}
 
 	word |= (mcs_idx & 0x7FU) << SFA28_RCX_MCS_SHIFT;
 	word |= (bw & 0x3U) << SFA28_RCX_BW_SHIFT;
@@ -134,17 +201,6 @@ static u32 sfa28_default_rate_step(struct sfa28_dev *sdev, bool no_cck,
 				   u32 n_retry)
 {
 	u32 hw_rate = (sdev->cfg->band == SFA28_BAND_HB || no_cck) ? 4U : 0U;
-	u32 word = (hw_rate << SFA28_RCX_MCS_SHIFT) |
-		   (SFA28_FMT_NON_HT << SFA28_RCX_FORMAT_MOD_SHIFT) |
-		   ((n_retry & 0x7U) << SFA28_RCX_N_RETRY_SHIFT);
-
-	if (hw_rate == 0U)
-		word |= SFA28_RCX_PRE_TYPE_LONG_BIT;
-	return word;
-}
-
-static u32 sfa28_encode_legacy_step(u32 hw_rate, u32 n_retry)
-{
 	u32 word = (hw_rate << SFA28_RCX_MCS_SHIFT) |
 		   (SFA28_FMT_NON_HT << SFA28_RCX_FORMAT_MOD_SHIFT) |
 		   ((n_retry & 0x7U) << SFA28_RCX_N_RETRY_SHIFT);
@@ -275,15 +331,16 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	struct sfa28_tx_sg_seg *ext_va = NULL;
 	dma_addr_t ext_dma = 0;
 	size_t ext_map_len = 0;
-	bool no_ack, no_cck;
-	u8 tx_flags;
-	u8 fixed_rate_cnt = 0;
-	u8 fixed_rate_idx[2] = { 0, 0 };
-	u8 fixed_rate_tries[2] = { 0, 0 };
+	bool no_ack, no_cck, has_ht_vht = false, stbc_ok = true;
+	u8 tx_flags, key_idx = SFA28_KEY_IDX_NONE;
+	u8 rate_stages = 0;
+	u8 rate_tries[4] = { 0, 0, 0, 0 };
+	u16 rts_thresh;
 	u32 total_attempts = 0;
 	u32 rate_steps[4] = { 0, 0, 0, 0 };
 	u32 i, idx, slot_idx, off;
 	unsigned long flags;
+	struct ieee80211_key_conf *hw_key = info->control.hw_key;
 
 	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
 	    READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed))
@@ -320,68 +377,53 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	no_cck = !!(info->flags & IEEE80211_TX_CTL_NO_CCK_RATE);
 
 	/*
-	 * Slice 5 fixed low-rate policy:
-	 * - Monitor-injected frames honor Radiotap rates in info->control.rates[].
-	 * - STA/AP SoftMAC frames use fixed robust legacy rates (LB: 1 Mbps CCK for
-	 *   mgmt/mcast/no-ack, 6 Mbps OFDM -> 1 Mbps CCK fallback for unicast data;
-	 *   HB: 6 Mbps OFDM) until Slice 6 enables Minstrel_HT rate control.
+	 * Encode up to 4 rate fallback stages from mac80211 (minstrel_ht for
+	 * SoftMAC data/mgmt frames, or Radiotap rates for Monitor injection).
 	 */
-	if ((info->flags & IEEE80211_TX_CTL_INJECTED) ||
-	    !info->control.vif ||
-	    info->control.vif->type == NL80211_IFTYPE_MONITOR) {
-		for (i = 0; i < 4 && i < IEEE80211_TX_MAX_RATES; i++) {
-			u32 step = sfa28_encode_rate_step(sdev,
-							  &info->control.rates[i],
-							  no_ack);
-			if (!step)
-				break;
-			rate_steps[i] = step;
-			total_attempts += no_ack ? 1U :
-					  clamp_t(u32, info->control.rates[i].count, 1U, 7U);
-			if (no_ack)
-				break;
-		}
-		if (rate_steps[0] == 0) {
-			u32 tries = no_ack ? 1U : 4U;
+	for (i = 0; i < 4 && i < IEEE80211_TX_MAX_RATES; i++) {
+		const struct ieee80211_tx_rate *r = &info->control.rates[i];
+		u32 step = sfa28_encode_rate_step(sdev, info, r, no_ack, no_cck);
+		u32 tries;
 
-			rate_steps[0] = sfa28_default_rate_step(sdev, no_cck, tries);
-			total_attempts = tries;
-		}
-	} else {
-		bool is_data = ieee80211_is_data(hdr->frame_control);
-		bool is_hb = (sdev->cfg->band == SFA28_BAND_HB);
-		u8 ofdm_6m_sband_idx = is_hb ? 0U : 4U;
+		if (!step)
+			break;
+		tries = no_ack ? 1U : clamp_t(u32, r->count, 1U, 7U);
+		rate_steps[rate_stages] = step;
+		rate_tries[rate_stages] = (u8)tries;
+		rate_stages++;
+		total_attempts += tries;
 
-		if (no_ack) {
-			rate_steps[0] = sfa28_default_rate_step(sdev, no_cck, 1U);
-			total_attempts = 1U;
-			fixed_rate_cnt = 1U;
-			fixed_rate_idx[0] = (is_hb || !no_cck) ? 0U : ofdm_6m_sband_idx;
-			fixed_rate_tries[0] = 1U;
-		} else if (is_hb || no_cck) {
-			rate_steps[0] = sfa28_encode_legacy_step(4U, 7U); /* 6 Mbps OFDM */
-			total_attempts = 7U;
-			fixed_rate_cnt = 1U;
-			fixed_rate_idx[0] = ofdm_6m_sband_idx;
-			fixed_rate_tries[0] = 7U;
-		} else if (is_data) {
-			/* 2.4 GHz unicast data: 6 Mbps OFDM (4 tries) -> 1 Mbps CCK (4 tries) */
-			rate_steps[0] = sfa28_encode_legacy_step(4U, 4U);
-			rate_steps[1] = sfa28_encode_legacy_step(0U, 4U);
-			total_attempts = 8U;
-			fixed_rate_cnt = 2U;
-			fixed_rate_idx[0] = 4U;
-			fixed_rate_tries[0] = 4U;
-			fixed_rate_idx[1] = 0U;
-			fixed_rate_tries[1] = 4U;
-		} else {
-			/* 2.4 GHz unicast mgmt/ctrl: 1 Mbps CCK Long (7 tries) */
-			rate_steps[0] = sfa28_encode_legacy_step(0U, 7U);
-			total_attempts = 7U;
-			fixed_rate_cnt = 1U;
-			fixed_rate_idx[0] = 0U;
-			fixed_rate_tries[0] = 7U;
+		if (r->flags & IEEE80211_TX_RC_VHT_MCS) {
+			has_ht_vht = true;
+			if (ieee80211_rate_get_vht_nss(r) != 1)
+				stbc_ok = false;
+		} else if (r->flags & IEEE80211_TX_RC_MCS) {
+			has_ht_vht = true;
+			if (r->idx >= 8)
+				stbc_ok = false;
 		}
+
+		if (no_ack)
+			break;
+	}
+
+	if (rate_stages == 0) {
+		u32 tries = no_ack ? 1U : 4U;
+
+		rate_steps[0] = sfa28_default_rate_step(sdev, no_cck, tries);
+		rate_tries[0] = (u8)tries;
+		rate_stages = 1;
+		total_attempts = tries;
+		info->control.rates[0].idx =
+			(sdev->cfg->band == SFA28_BAND_HB || !no_cck) ? 0 : 4;
+		info->control.rates[0].flags = 0;
+		info->control.rates[0].count = (u8)tries;
+		info->control.rates[1].idx = -1;
+	}
+
+	if (hw_key && hw_key->cipher == WLAN_CIPHER_SUITE_CCMP &&
+	    hw_key->hw_key_idx < SFA28_KEY_IDX_NULL_SLOT) {
+		key_idx = (u8)hw_key->hw_key_idx;
 	}
 
 	/* Map SKB head + paged frags zero-copy (DMA_TO_DEVICE). */
@@ -486,11 +528,8 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	slot->skb = skb;
 	slot->nr_segs = (u8)nr_segs;
 	slot->seg_page_mask = seg_page_mask;
-	slot->fixed_rate_cnt = fixed_rate_cnt;
-	slot->fixed_rate_idx[0] = fixed_rate_idx[0];
-	slot->fixed_rate_idx[1] = fixed_rate_idx[1];
-	slot->fixed_rate_tries[0] = fixed_rate_tries[0];
-	slot->fixed_rate_tries[1] = fixed_rate_tries[1];
+	slot->rate_stages = rate_stages;
+	memcpy(slot->rate_tries, rate_tries, sizeof(slot->rate_tries));
 	memcpy(slot->seg_dmas, seg_dmas, nr_segs * sizeof(dma_addr_t));
 	memcpy(slot->seg_lens, seg_lens, nr_segs * sizeof(u16));
 	slot->ext_segs_raw = ext_raw;
@@ -505,6 +544,16 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 		if (info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT)
 			tx_flags |= SFA28_TX_FLAG_FIRST_FRAG;
 	}
+	if (key_idx != SFA28_KEY_IDX_NONE)
+		tx_flags |= SFA28_TX_FLAG_CCMP;
+	if (has_ht_vht && (info->flags & IEEE80211_TX_CTL_LDPC))
+		tx_flags |= SFA28_TX_FLAG_LDPC;
+	if (has_ht_vht && stbc_ok && (info->flags & IEEE80211_TX_CTL_STBC))
+		tx_flags |= SFA28_TX_FLAG_STBC;
+
+	rts_thresh = (sdev->hw && sdev->hw->wiphy &&
+		      sdev->hw->wiphy->rts_threshold < 0x0FFFU) ?
+		     (u16)sdev->hw->wiphy->rts_threshold : 2347U;
 
 	/* Populate 64-byte cached DDR TxMetaDesc and clean its single cache line. */
 	memset(meta, 0, sizeof(*meta));
@@ -512,10 +561,14 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	meta->nr_segs = (u8)nr_segs;
 	meta->tx_flags = tx_flags;
 	meta->power_idx = 0;
-	meta->short_retry = (u8)clamp_t(u32, no_ack ? 1U : total_attempts, 1U, 15U);
-	meta->long_retry = (u8)clamp_t(u32, no_ack ? 1U : min_t(u32, total_attempts, 7U), 1U, 15U);
-	meta->key_idx = 0xFF;
-	meta->rts_thresh = cpu_to_le16(2347U);
+	/*
+	 * Set both short and long MAC retry limits to total_attempts (up to 4*7=28)
+	 * so multi-stage minstrel_ht fallback chains are not prematurely aborted.
+	 */
+	meta->short_retry = (u8)clamp_t(u32, no_ack ? 1U : total_attempts, 1U, 28U);
+	meta->long_retry = (u8)clamp_t(u32, no_ack ? 1U : total_attempts, 1U, 28U);
+	meta->key_idx = key_idx;
+	meta->rts_thresh = cpu_to_le16(rts_thresh);
 	meta->ext_segs_dma_addr = cpu_to_le32((u32)ext_dma);
 	for (i = 0; i < 4; i++)
 		meta->rate_steps[i] = cpu_to_le32(rate_steps[i]);
@@ -542,6 +595,8 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct sk_buff *skb)
 	}
 
 	ring->submitted++;
+	if (key_idx != SFA28_KEY_IDX_NONE)
+		ring->encrypted++;
 	ring->bytes += skb->len;
 	spin_unlock_irqrestore(&ring->lock, flags);
 
@@ -608,9 +663,9 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			struct ieee80211_tx_info *info;
 			unsigned long flags;
 			u32 idx, slot_idx, off, st;
-			u8 res, mpdu_retries;
-			u8 fixed_cnt, fixed_idx[2], fixed_tries[2];
-			bool acked;
+			u8 res, mpdu_retries, rts_retries;
+			u8 rate_stages, rate_tries[4];
+			bool acked, retry_limit;
 
 			spin_lock_irqsave(&ring->lock, flags);
 			idx = ring->reap_idx;
@@ -632,11 +687,8 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			slot = &ring->slots[slot_idx];
 			skb = slot->skb;
 			slot->skb = NULL;
-			fixed_cnt = slot->fixed_rate_cnt;
-			fixed_idx[0] = slot->fixed_rate_idx[0];
-			fixed_idx[1] = slot->fixed_rate_idx[1];
-			fixed_tries[0] = slot->fixed_rate_tries[0];
-			fixed_tries[1] = slot->fixed_rate_tries[1];
+			rate_stages = slot->rate_stages;
+			memcpy(rate_tries, slot->rate_tries, sizeof(rate_tries));
 			sfa28_tx_unmap_slot(sdev, slot);
 			ring->reap_idx = idx + 1;
 			ring->completed++;
@@ -649,10 +701,12 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			}
 
 			acked = !!(st & SFA28_TX_DONE_ACKED);
+			retry_limit = !!(st & SFA28_TX_DONE_RETRY_LIMIT);
 			res = (u8)((st & SFA28_TX_DONE_RESULT_MASK) >>
 				   SFA28_TX_DONE_RESULT_SHIFT);
 			mpdu_retries = (u8)((st & SFA28_TX_DONE_MPDU_RETRIES_MASK) >>
 					    SFA28_TX_DONE_MPDU_RETRIES_SHIFT);
+			rts_retries = (u8)(st & SFA28_TX_DONE_RTS_RETRIES_MASK);
 			if (acked)
 				ring->acked++;
 			else if (res == SFA28_TX_RES_NO_ACK_OK)
@@ -667,38 +721,51 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			}
 
 			info = IEEE80211_SKB_CB(skb);
+			/* Preserves status.rates[0..3].idx and .flags, zeroes .count. */
 			ieee80211_tx_info_clear_status(info);
 			if (acked)
 				info->flags |= IEEE80211_TX_STAT_ACK;
 			else if (res == SFA28_TX_RES_NO_ACK_OK)
 				info->flags |= IEEE80211_TX_STAT_NOACK_TRANSMITTED;
 
-			if (fixed_cnt > 0) {
-				u32 attempts = (u32)mpdu_retries + 1U;
-				u32 c0 = min_t(u32, attempts, fixed_tries[0]);
-
-				info->status.rates[0].idx = fixed_idx[0];
-				info->status.rates[0].flags = 0;
-				info->status.rates[0].count = (u8)c0;
-				if (fixed_cnt > 1 && attempts > c0) {
-					info->status.rates[1].idx = fixed_idx[1];
-					info->status.rates[1].flags = 0;
-					info->status.rates[1].count =
-						(u8)min_t(u32, attempts - c0,
-							  fixed_tries[1]);
-					info->status.rates[2].idx = -1;
-				} else {
-					info->status.rates[1].idx = -1;
-				}
+			if (!acked && res != SFA28_TX_RES_NO_ACK_OK &&
+			    !retry_limit &&
+			    mpdu_retries == 0 && rts_retries == 0) {
+				/* Aborted/invalid/expired before air TX: do not skew RC stats. */
+				info->status.rates[0].idx = -1;
 			} else {
-				/* Preserve injected/monitor rate encoding (including HT/VHT flags). */
-				if (info->status.rates[0].idx < 0) {
-					info->status.rates[0].idx = 0;
-					info->status.rates[0].flags = 0;
+				u32 sum_tries = 0;
+				u32 total_used, rem, i;
+
+				rate_stages = min_t(u8, rate_stages,
+						    min_t(u8, 4U, IEEE80211_TX_MAX_RATES));
+				for (i = 0; i < rate_stages; i++)
+					sum_tries += rate_tries[i];
+
+				if (sum_tries == 0) {
+					info->status.rates[0].idx = -1;
+				} else {
+					if (acked)
+						total_used = (u32)mpdu_retries +
+							     (u32)rts_retries + 1U;
+					else if (res == SFA28_TX_RES_NO_ACK_OK)
+						total_used = 1U;
+					else if (retry_limit)
+						total_used = sum_tries;
+					else
+						total_used = (u32)mpdu_retries +
+							     (u32)rts_retries;
+
+					rem = clamp_t(u32, total_used, 1U, sum_tries);
+					for (i = 0; i < rate_stages && rem > 0; i++) {
+						u32 used = min_t(u32, rem, rate_tries[i]);
+
+						info->status.rates[i].count = (u8)used;
+						rem -= used;
+					}
+					if (i < IEEE80211_TX_MAX_RATES)
+						info->status.rates[i].idx = -1;
 				}
-				info->status.rates[0].count =
-					(u8)min_t(u32, (u32)mpdu_retries + 1U, 255U);
-				info->status.rates[1].idx = -1;
 			}
 
 			ieee80211_tx_status_skb(sdev->hw, skb);

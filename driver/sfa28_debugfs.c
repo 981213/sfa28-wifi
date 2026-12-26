@@ -7,6 +7,7 @@
  *     - cache_test : read runs bidirectional 64B D-Cache streaming DDR tests
  *     - rx_stats   : read prints host/IRAM/firmware RX & MAC MIB counters
  *     - tx_stats   : read prints host/firmware per-AC TX & MAC MIB counters
+ *     - keys       : read prints active hardware Key RAM slots
  *     - fault_test : write "exc"|"0" or "panic"|"1" triggers CMD_FAULT_TEST
  *     - crash_dump : read prints captured CrashDump registers & panic string
  *     - status     : read prints IRAM header & ring counters
@@ -305,8 +306,9 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 		   le32_to_cpu(hdr.rx_prod), le32_to_cpu(hdr.rx_cons),
 		   le32_to_cpu(hdr.rx_reap), le32_to_cpu(hdr.rx_headroom),
 		   le32_to_cpu(hdr.rx_buf_size), le32_to_cpu(hdr.rx_active));
-	seq_printf(s, "host_rx pkts=%llu bytes=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
+	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
 		   sdev->rx.host_rx_packets, sdev->rx.host_rx_bytes,
+		   sdev->rx.host_rx_decrypted,
 		   sdev->rx.host_rx_drops_alloc, sdev->rx.host_rx_drops_trunc,
 		   sdev->rx.host_rx_bad_id);
 
@@ -320,9 +322,9 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 
 	memcpy(&st, resp.payload, sizeof(st));
 	cur = le32_to_cpu(st.cur_freq_bw_state);
-	seq_printf(s, "fw_rx ok=%u no_buf=%u oversize=%u done_full=%u hw_err=%u dma_err=%u\n",
+	seq_printf(s, "fw_rx ok=%u no_buf=%u oversize=%u decr_err=%u hw_err=%u dma_err=%u\n",
 		   le32_to_cpu(st.rx_frames_ok), le32_to_cpu(st.rx_drops_no_buf),
-		   le32_to_cpu(st.rx_drops_oversize), le32_to_cpu(st.rx_drops_done_full),
+		   le32_to_cpu(st.rx_drops_oversize), le32_to_cpu(st.rx_drops_decr_err),
 		   le32_to_cpu(st.rx_hw_errors), le32_to_cpu(st.rx_dma_errors));
 	seq_printf(s, "mib fcs_err=%u phy_err=%u fifo_ovf=%u mpif_ovf=%u cca_to=%u fw_freq=%u fw_bw=%u mac_state=%u\n",
 		   le32_to_cpu(st.mib_fcs_err), le32_to_cpu(st.mib_phy_err),
@@ -363,7 +365,7 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 		unsigned long flags;
 		u32 prod, reap;
 		bool stopped;
-		u64 sub, comp, ack, noack, fail, bytes;
+		u64 sub, comp, ack, noack, fail, enc, bytes;
 
 		spin_lock_irqsave(&ring->lock, flags);
 		prod = ring->prod_idx;
@@ -374,13 +376,14 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 		ack = ring->acked;
 		noack = ring->no_ack_ok;
 		fail = ring->failed;
+		enc = ring->encrypted;
 		bytes = ring->bytes;
 		spin_unlock_irqrestore(&ring->lock, flags);
 
 		seq_printf(s,
-			   "host_%s prod=%u reap=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu bytes=%llu\n",
+			   "host_%s prod=%u reap=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu bytes=%llu\n",
 			   ac_names[ac], prod, reap, stopped, sub, comp, ack,
-			   noack, fail, bytes);
+			   noack, fail, enc, bytes);
 	}
 
 	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_TX_STATS, NULL, 0, &resp,
@@ -425,6 +428,15 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_tx_stats);
+
+static int sfa28_dbg_keys_show(struct seq_file *s, void *unused)
+{
+	struct sfa28_dev *sdev = s->private;
+
+	sfa28_sec_dump_keys(sdev, s);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_keys);
 
 static ssize_t sfa28_dbg_fault_write(struct file *file,
 				     const char __user *ubuf,
@@ -585,6 +597,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_rx_stats_fops);
 	debugfs_create_file("tx_stats", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_tx_stats_fops);
+	debugfs_create_file("keys", 0444, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_keys_fops);
 	debugfs_create_file("fault_test", 0200, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_fault_fops);
 	debugfs_create_file("crash_dump", 0444, sdev->dbg_dir, sdev,
