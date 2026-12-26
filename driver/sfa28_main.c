@@ -722,6 +722,8 @@ static int sfa28_wifi_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_hw_disable;
 
+	sfa28_cal_init(sdev);
+
 	ret = sfa28_fw_boot_and_init(sdev, false);
 	if (ret)
 		goto err_dsp_stop;

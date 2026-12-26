@@ -282,6 +282,12 @@ int sfa28_phy_reinit(struct sfa28_dev *sdev)
 					7991U : 4091U;
 	WRITE_ONCE(sdev->phy_ready, true);
 
+	ret = sfa28_cal_push_channel_locked(sdev, sdev->cur_prim20);
+	if (ret)
+		dev_warn(sdev->dev,
+			 "%s: initial TX power cal push failed: %d\n",
+			 sdev->cfg->name, ret);
+
 	dev_info(sdev->dev,
 		 "PHY/MAC ready (%s): mac_v1=0x%08x hdmcfg=0x%08x hdmver=0x%08x riu=0x%08x rf_feat=0x%x max_mpdu=%u/%u tx_be=%u mac=%pM\n",
 		 sdev->cfg->name,
@@ -374,6 +380,12 @@ int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 	sdev->cur_prim20 = prim20;
 	sdev->cur_center1 = center1;
 	sdev->cur_bw = bw;
+
+	ret = sfa28_cal_push_channel_locked(sdev, prim20);
+	if (ret)
+		dev_warn(sdev->dev,
+			 "%s: TX power cal push for %u MHz failed: %d\n",
+			 sdev->cfg->name, prim20, ret);
 	return 0;
 }
 
@@ -649,4 +661,69 @@ int sfa28_phy_get_prof_stats(struct sfa28_dev *sdev, bool reset,
 		memcpy(out, aligned, len);
 	kfree(raw);
 	return 0;
+}
+
+int sfa28_phy_set_chan_tx_power(struct sfa28_dev *sdev, bool enable, u8 count,
+				const struct sfa28_chan_tx_power_table *tbl)
+{
+	struct sfa28_set_chan_tx_power_req req = {
+		.enable = enable ? 1U : 0U,
+		.count = enable ? count : 0U,
+	};
+	struct sfa28_resp_desc resp;
+	bool owner_back = false;
+	size_t len = sizeof(*tbl);
+	void *raw;
+	void *aligned;
+	dma_addr_t dma;
+	s16 st;
+	int ret;
+
+	static_assert(sizeof(struct sfa28_set_chan_tx_power_req) == 4);
+	static_assert(sizeof(struct sfa28_chan_tx_power_table) == 128);
+	static_assert(offsetof(struct sfa28_chan_tx_power_table, ant1) == 64);
+
+	if (!enable)
+		return sfa28_rpc_exec(sdev, SFA28_CMD_SET_CHAN_TX_POWER,
+				      &req, sizeof(req), NULL, 0);
+
+	if (!tbl)
+		return -EINVAL;
+
+	raw = kmalloc(len + 64U, GFP_KERNEL);
+	if (!raw)
+		return -ENOMEM;
+
+	aligned = PTR_ALIGN(raw, 64U);
+	memcpy(aligned, tbl, len);
+
+	dma = dma_map_single(sdev->dev, aligned, len, DMA_TO_DEVICE);
+	if (dma_mapping_error(sdev->dev, dma) ||
+	    (dma & 63U) != 0 ||
+	    (u64)dma + len - 1 > 0x1FFFFFFFULL) {
+		if (!dma_mapping_error(sdev->dev, dma))
+			dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
+		kfree(raw);
+		return -ENOMEM;
+	}
+
+	memset(&resp, 0, sizeof(resp));
+	ret = sfa28_rpc_call_dma(sdev, SFA28_CMD_SET_CHAN_TX_POWER,
+				 SFA28_CMD_FLAG_HAS_DMA_IN,
+				 (u32)dma, (u32)len,
+				 &req, sizeof(req), &resp,
+				 SFA28_RPC_TIMEOUT_MS, &owner_back);
+
+	if (!owner_back) {
+		sfa28_dma_quarantine(sdev, raw, dma, len, DMA_TO_DEVICE);
+		return ret ? ret : -EIO;
+	}
+
+	dma_unmap_single(sdev->dev, dma, len, DMA_TO_DEVICE);
+	kfree(raw);
+	if (ret)
+		return ret;
+
+	st = (s16)le16_to_cpu(resp.status);
+	return st ? sfa28_fw_status_to_errno(st) : 0;
 }

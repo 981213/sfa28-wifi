@@ -16,10 +16,10 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0500` adds firmware RX 802.11 -> 802.3 decap and A-MSDU de-aggregation offload
- * (`SFA28_RX_FLAG_DECAP_8023`, `SFA28_PEER_FLAG_DECAP_OFFLOAD`, `RxDoneDesc::qos_sn_tid`).
+ * `0x0007_0600` adds per-channel dual-antenna TX power calibration push
+ * (`SFA28_CMD_SET_CHAN_TX_POWER` + 128-byte [`ChanTxPowerTable`]).
  */
-#define SFA28_ABI_VERSION 460032
+#define SFA28_ABI_VERSION 460288
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -260,6 +260,19 @@
 #define SFA28_TX_PWR_CFG_CHAIN_MASK (3 << SFA28_TX_PWR_CFG_CHAIN_SHIFT)
 
 /**
+ * Per-channel TX power calibration table sizes (`V4` dual-antenna format).
+ */
+#define SFA28_TX_PWR_LB_RATES 28
+
+#define SFA28_TX_PWR_HB_RATES 53
+
+#define SFA28_TX_PWR_TABLE_SLOTS 64
+
+#define SFA28_CAL_V4_SIZE 3382
+
+#define SFA28_CAL_V2_SIZE 1693
+
+/**
  * MAC HW v10 `TxPolicyTbl::ratecntrlinfo[i]` bitfields shared between host `TxMetaDesc::rate_steps`
  * and firmware HAL (`sfa28_wifi_hal::tx::policy`).
  */
@@ -460,6 +473,8 @@
 #define SFA28_CMD_BA_ACTION 24
 
 #define SFA28_CMD_GET_PROF_STATS 25
+
+#define SFA28_CMD_SET_CHAN_TX_POWER 26
 
 /**
  * Profiling array dimensions shared by [`ProfStats`].
@@ -1539,6 +1554,34 @@ struct sfa28_prof_stats {
   uint64_t rx_cycles_stage2;
   uint32_t tx_meta_loads;
   uint32_t reserved[3];
+};
+
+/**
+ * Inline payload for [`opcode::SET_CHAN_TX_POWER`] requests (`4 B`).
+ *
+ * When `enable != 0`, `CmdDesc::flags` must carry `SFA28_CMD_FLAG_HAS_DMA_IN` and
+ * `CmdDesc::dma_addr`/`dma_len` point to a 64-byte-aligned [`ChanTxPowerTable`] (`128 B`)
+ * holding the active channel's per-rate absolute 5-bit TX gain indices (`0..=31`, plus optional
+ * `[7:5]` TX DigGain index) for both antenna chains. When `enable == 0`, firmware clears the
+ * per-channel table and falls back to `TxPowerProfile` defaults.
+ */
+struct sfa28_set_chan_tx_power_req {
+  uint8_t enable;
+  uint8_t count;
+  uint16_t reserved;
+};
+
+/**
+ * Active-channel dual-antenna TX power calibration slice (`128 B` = 2 MIPS32r6 D-Cache lines).
+ *
+ * Rate index order matches Siflower `V4` calibration layout:
+ * - LB (`count = 28`): `[0..3]` CCK, `[4..11]` OFDM, `[12..19]` HT20 MCS 0..7, `[20..27]` HT40 MCS 0..7
+ * - HB (`count = 53`): `[0..7]` OFDM, `[8..15]` HT20, `[16..23]` HT40, `[24..32]` VHT20 MCS 0..8,
+ *   `[33..42]` VHT40 MCS 0..9, `[43..52]` VHT80 MCS 0..9
+ */
+struct sfa28_chan_tx_power_table {
+  uint8_t ant0[SFA28_TX_PWR_TABLE_SLOTS];
+  uint8_t ant1[SFA28_TX_PWR_TABLE_SLOTS];
 };
 
 /**

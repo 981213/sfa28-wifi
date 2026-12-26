@@ -881,6 +881,35 @@ static const struct file_operations sfa28_dbg_tx_chain_fops = {
 	.release = single_release,
 };
 
+static int sfa28_dbg_cal_table_show(struct seq_file *s, void *unused)
+{
+	sfa28_cal_dump(s->private, s);
+	return 0;
+}
+
+static int sfa28_dbg_cal_table_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sfa28_dbg_cal_table_show, inode->i_private);
+}
+
+static ssize_t sfa28_dbg_cal_table_write(struct file *file,
+					 const char __user *ubuf,
+					 size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+
+	return sfa28_cal_write(s->private, ubuf, count);
+}
+
+static const struct file_operations sfa28_dbg_cal_table_fops = {
+	.owner = THIS_MODULE,
+	.open = sfa28_dbg_cal_table_open,
+	.read = seq_read,
+	.write = sfa28_dbg_cal_table_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 void sfa28_debugfs_global_init(void)
 {
 	sfa28_dbg_root = debugfs_create_dir("sfa28_wifi", NULL);
@@ -927,6 +956,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_tx_power_fops);
 	debugfs_create_file("tx_chain", 0644, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_tx_chain_fops);
+	debugfs_create_file("cal_table", 0644, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_cal_table_fops);
 }
 
 void sfa28_debugfs_fini(struct sfa28_dev *sdev)

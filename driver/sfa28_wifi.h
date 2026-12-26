@@ -294,6 +294,24 @@ struct sfa28_log_stream {
 	bool closed;
 };
 
+enum sfa28_cal_source {
+	SFA28_CAL_SRC_NONE = 0,
+	SFA28_CAL_SRC_FIRMWARE,
+	SFA28_CAL_SRC_NVMEM,
+	SFA28_CAL_SRC_DEBUGFS,
+};
+
+struct sfa28_cal_state {
+	enum sfa28_cal_source source;
+	bool dual_ant;
+	bool values_are_offsets;
+	u16 xo_config;
+	u8 n_chans;
+	u8 n_rates;
+	u8 ant0[25][SFA28_TX_PWR_HB_RATES];
+	u8 ant1[25][SFA28_TX_PWR_HB_RATES];
+};
+
 struct sfa28_dev {
 	struct platform_device *pdev;
 	struct device *dev;
@@ -398,6 +416,7 @@ struct sfa28_dev {
 	u16 max_rx_mpdu_len;
 	u32 shram_tx_be_bytes;
 	u32 tx_power_override;
+	struct sfa28_cal_state cal;
 	struct ieee80211_sta __rcu *peers[SFA28_MAX_PEERS];
 	u32 next_sta_gen;
 	const struct ieee80211_key_conf *gtk_conf[4];
@@ -500,6 +519,15 @@ int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
 			struct sfa28_ba_action_resp *out);
 int sfa28_phy_get_prof_stats(struct sfa28_dev *sdev, bool reset,
 			     struct sfa28_prof_stats *out);
+int sfa28_phy_set_chan_tx_power(struct sfa28_dev *sdev, bool enable, u8 count,
+				const struct sfa28_chan_tx_power_table *tbl);
+
+/* sfa28_cal.c */
+void sfa28_cal_init(struct sfa28_dev *sdev);
+int sfa28_cal_push_channel_locked(struct sfa28_dev *sdev, u16 prim20_freq);
+void sfa28_cal_dump(struct sfa28_dev *sdev, struct seq_file *s);
+ssize_t sfa28_cal_write(struct sfa28_dev *sdev, const char __user *ubuf,
+			size_t count);
 
 /* sfa28_sec.c */
 void sfa28_sec_init(struct sfa28_dev *sdev);
