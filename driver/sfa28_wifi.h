@@ -403,6 +403,8 @@ void sfa28_ipc_rx_irq_disable(struct sfa28_dev *sdev);
 void sfa28_ipc_trigger_rx_refill(struct sfa28_dev *sdev);
 void sfa28_ipc_tx_irq_enable(struct sfa28_dev *sdev);
 void sfa28_ipc_tx_irq_disable(struct sfa28_dev *sdev);
+void sfa28_ipc_data_irq_enable(struct sfa28_dev *sdev, u32 mask);
+void sfa28_ipc_data_irq_disable(struct sfa28_dev *sdev, u32 mask);
 void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev);
 int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 		   const void *req_payload, u16 req_len,

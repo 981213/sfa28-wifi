@@ -1214,11 +1214,10 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			bool rx_active = READ_ONCE(rx->running);
 			bool tx_active = READ_ONCE(sdev->tx.running);
 			bool need_resched = false;
+			u32 irq_mask = (rx_active ? SFA28_E2A_BIT_RX : 0) |
+				       (tx_active ? SFA28_E2A_BIT_TX_DONE : 0);
 
-			if (rx_active)
-				sfa28_ipc_rx_irq_enable(sdev);
-			if (tx_active)
-				sfa28_ipc_tx_irq_enable(sdev);
+			sfa28_ipc_data_irq_enable(sdev, irq_mask);
 
 			/* Guard against frames completed between drain and unmask. */
 			if (rx_active && rx->reap_idx != rx->refill_idx) {
@@ -1233,10 +1232,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 
 			if (need_resched) {
 				rx->prof_napi_resched_race++;
-				if (rx_active)
-					sfa28_ipc_rx_irq_disable(sdev);
-				if (tx_active)
-					sfa28_ipc_tx_irq_disable(sdev);
+				sfa28_ipc_data_irq_disable(sdev, irq_mask);
 				napi_schedule(napi);
 			}
 		}

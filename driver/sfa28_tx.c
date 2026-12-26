@@ -305,9 +305,8 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 	rcu_read_lock();
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
-		unsigned long flags;
 
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock_bh(&ring->lock);
 		for (i = 0; i < SFA28_TX_RING_SIZE; i++) {
 			struct sfa28_tx_slot *slot = &ring->slots[i];
 			struct sk_buff *skb = slot->skb;
@@ -346,7 +345,7 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 				ieee80211_wake_queue(sdev->hw,
 						     ceva_to_linux_ac(ac));
 		}
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 	}
 	rcu_read_unlock();
 
@@ -479,7 +478,6 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	u32 rate_steps[4] = { 0, 0, 0, 0 };
 	u32 i, sub_idx, off;
 	int slot_id;
-	unsigned long flags;
 	struct ieee80211_key_conf *hw_key = info->control.hw_key;
 
 	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
@@ -633,10 +631,10 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		goto drop_free;
 	}
 
-	spin_lock_irqsave(&ring->lock, flags);
+	spin_lock_bh(&ring->lock);
 	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
 	    READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed)) {
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 		goto err_unmap_segs;
 	}
 
@@ -649,14 +647,14 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 			ring->stopped = true;
 			ieee80211_stop_queue(sdev->hw, linux_ac);
 		}
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 		atomic_inc(&tx->host_tx_drops_full);
 		goto err_unmap_segs;
 	}
 
 	slot_id = sfa28_tx_alloc_slot_locked(ring);
 	if (unlikely(slot_id < 0)) {
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 		atomic_inc(&tx->host_tx_drops_full);
 		goto err_unmap_segs;
 	}
@@ -757,7 +755,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	if (linearized)
 		ring->prof_linearized++;
 	ring->bytes += skb->len;
-	spin_unlock_irqrestore(&ring->lock, flags);
+	spin_unlock_bh(&ring->lock);
 	return true;
 
 err_unmap_segs:
@@ -832,13 +830,12 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 	while (pushed_total < SFA28_TXQ_SCHED_BURST_MAX &&
 	       (txq = ieee80211_next_txq(hw, linux_ac))) {
 		struct sfa28_txq *stxq = (struct sfa28_txq *)txq->drv_priv;
-		unsigned long flags;
 		int avail_credits, ring_free, burst;
 		bool has_sta_credits = (txq->sta != NULL &&
 					txq->tid < IEEE80211_NUM_TIDS);
 		bool keep_scheduled = true;
 
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock(&ring->lock);
 		ring_free = (int)SFA28_TX_RING_SIZE - (int)ring->in_flight;
 		if (has_sta_credits) {
 			sfa28_txq_ensure_init_locked(stxq);
@@ -847,7 +844,7 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 			avail_credits = min_t(int, ring_free,
 					      SFA28_TX_NON_BA_CREDITS);
 		}
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock(&ring->lock);
 
 		if (has_sta_credits && avail_credits <= 0) {
 			ring->prof_credit_starved++;
@@ -879,9 +876,9 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 		}
 
 		if (has_sta_credits) {
-			spin_lock_irqsave(&ring->lock, flags);
+			spin_lock(&ring->lock);
 			keep_scheduled = (stxq->credits > 0);
-			spin_unlock_irqrestore(&ring->lock, flags);
+			spin_unlock(&ring->lock);
 		}
 
 		if (keep_scheduled)
@@ -960,10 +957,9 @@ void sfa28_tx_reset_prof(struct sfa28_dev *sdev)
 		return;
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &sdev->tx.ac[ac];
-		unsigned long flags;
 
 		spin_lock_bh(&ring->sched_lock);
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock(&ring->lock);
 		ring->prof_sched_wake = 0;
 		ring->prof_sched_poll = 0;
 		memset(ring->prof_burst_hist, 0, sizeof(ring->prof_burst_hist));
@@ -973,7 +969,7 @@ void sfa28_tx_reset_prof(struct sfa28_dev *sdev)
 		ring->prof_doorbell_mpdus = 0;
 		ring->prof_ext_segs = 0;
 		ring->prof_linearized = 0;
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock(&ring->lock);
 		spin_unlock_bh(&ring->sched_lock);
 	}
 }
@@ -984,7 +980,6 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 {
 	struct sfa28_tx_ac_ring *ring;
 	struct sfa28_txq *stxq;
-	unsigned long flags;
 	u32 ceva_ac;
 	bool wake = false;
 
@@ -994,7 +989,7 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 	ring = &sdev->tx.ac[ceva_ac];
 	stxq = (struct sfa28_txq *)txq->drv_priv;
 
-	spin_lock_irqsave(&ring->lock, flags);
+	spin_lock_bh(&ring->lock);
 	sfa28_txq_ensure_init_locked(stxq);
 	if (stxq->credit_limit != new_limit) {
 		int delta = (int)new_limit - (int)stxq->credit_limit;
@@ -1006,7 +1001,7 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 			wake = true;
 	}
 	stxq->ba_active = ba_active;
-	spin_unlock_irqrestore(&ring->lock, flags);
+	spin_unlock_bh(&ring->lock);
 
 	if (wake) {
 		local_bh_disable();
@@ -1024,18 +1019,17 @@ void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 		struct ieee80211_txq *txq = sta->txq[tid];
 		struct sfa28_tx_ac_ring *ring;
 		struct sfa28_txq *stxq;
-		unsigned long flags;
 
 		if (!txq)
 			continue;
 		ring = &sdev->tx.ac[linux_to_ceva_ac(txq->ac)];
 		stxq = (struct sfa28_txq *)txq->drv_priv;
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock_bh(&ring->lock);
 		stxq->credit_limit = SFA28_TX_NON_BA_CREDITS;
 		stxq->credits = SFA28_TX_NON_BA_CREDITS;
 		stxq->ba_active = false;
 		stxq->initialized = true;
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 
 		/*
 		 * Re-arm surviving TXQs with mac80211's scheduler so any queue
@@ -1054,10 +1048,9 @@ bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
 
 	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0; ac--) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
-		unsigned long flags;
 		bool ready = false;
 
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock_bh(&ring->lock);
 		{
 			u32 off = tx_cfm_slot_off((u32)ac, ring->cfm_cons);
 			u32 st = iram_rd32(sdev,
@@ -1066,7 +1059,7 @@ bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev)
 			if (st & SFA28_TX_CFM_OWN_HOST)
 				ready = true;
 		}
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 		if (ready)
 			return true;
 	}
@@ -1081,6 +1074,7 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 	int ac;
 
 	/* Drain highest-priority AC3 (VO) down to AC0 (BK). */
+	rcu_read_lock();
 	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0 && work_done < budget; ac--) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
 
@@ -1088,7 +1082,7 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			struct sfa28_tx_slot *slot;
 			struct sk_buff *skb = NULL;
 			struct ieee80211_tx_info *info;
-			unsigned long flags;
+			struct ieee80211_txq *wake_txq = NULL;
 			u32 cfm_idx, off, st, slot_meta, ampdu_stat, stage_tries;
 			u32 slot_id, credits_released;
 			u8 res, mpdu_retries, rts_retries;
@@ -1098,13 +1092,13 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			u32 credited_sta_gen = 0;
 			bool acked, retry_limit;
 
-			spin_lock_irqsave(&ring->lock, flags);
+			spin_lock(&ring->lock);
 			cfm_idx = ring->cfm_cons;
 			off = tx_cfm_slot_off((u32)ac, cfm_idx);
 			st = iram_rd32(sdev,
 				       off + offsetof(struct sfa28_tx_cfm_desc, status));
 			if (!(st & SFA28_TX_CFM_OWN_HOST)) {
-				spin_unlock_irqrestore(&ring->lock, flags);
+				spin_unlock(&ring->lock);
 				break;
 			}
 			rmb();
@@ -1164,42 +1158,35 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 				ring->no_ack_ok++;
 			else
 				ring->failed++;
-			spin_unlock_irqrestore(&ring->lock, flags);
 
-			/* Restore exact BAW-advance credits to peer/TID TXQ and wake if starved. */
+			/* Restore exact BAW-advance credits under the same lock acquisition. */
 			if (credits_released > 0 &&
 			    credited_sta_idx < SFA28_MAX_PEERS &&
 			    credited_tid < IEEE80211_NUM_TIDS) {
-				rcu_read_lock();
-				{
-					struct ieee80211_sta *pubsta =
-						rcu_dereference(sdev->peers[credited_sta_idx]);
-					struct sfa28_sta *ssta =
-						pubsta ? (struct sfa28_sta *)pubsta->drv_priv : NULL;
-					struct ieee80211_txq *txq =
-						(pubsta && READ_ONCE(ssta->sta_gen) == credited_sta_gen) ?
-						pubsta->txq[credited_tid] : NULL;
+				struct ieee80211_sta *pubsta =
+					rcu_dereference(sdev->peers[credited_sta_idx]);
+				struct sfa28_sta *ssta =
+					pubsta ? (struct sfa28_sta *)pubsta->drv_priv : NULL;
+				struct ieee80211_txq *txq =
+					(pubsta && READ_ONCE(ssta->sta_gen) == credited_sta_gen) ?
+					pubsta->txq[credited_tid] : NULL;
 
-					if (txq) {
-						struct sfa28_txq *stxq =
-							(struct sfa28_txq *)txq->drv_priv;
-						bool wake = false;
+				if (txq) {
+					struct sfa28_txq *stxq =
+						(struct sfa28_txq *)txq->drv_priv;
+					bool was_starved;
 
-						spin_lock_irqsave(&ring->lock, flags);
-						sfa28_txq_ensure_init_locked(stxq);
-						if (stxq->credits <= 0)
-							wake = true;
-						stxq->credits += (int)credits_released;
-						if (stxq->credits <= 0)
-							wake = false;
-						spin_unlock_irqrestore(&ring->lock, flags);
-
-						if (wake)
-							ieee80211_return_txq(sdev->hw, txq, false);
-					}
+					sfa28_txq_ensure_init_locked(stxq);
+					was_starved = (stxq->credits <= 0);
+					stxq->credits += (int)credits_released;
+					if (was_starved && stxq->credits > 0)
+						wake_txq = txq;
 				}
-				rcu_read_unlock();
 			}
+			spin_unlock(&ring->lock);
+
+			if (wake_txq)
+				ieee80211_return_txq(sdev->hw, wake_txq, false);
 
 			if (unlikely(!skb)) {
 				work_done++;
@@ -1284,6 +1271,7 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 			work_done++;
 		}
 	}
+	rcu_read_unlock();
 
 	/* Immediately refill newly freed AC slots & restored TXQ credits. */
 	if (reaped_ac_mask) {
@@ -1361,13 +1349,12 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
-		unsigned long flags;
 
 		if (!tx->locks_inited) {
 			spin_lock_init(&ring->sched_lock);
 			spin_lock_init(&ring->lock);
 		}
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock_bh(&ring->lock);
 		ring->free_mask[0] = ~0ULL;
 		ring->free_mask[1] = ~0ULL;
 		ring->sub_prod = 0;
@@ -1389,7 +1376,7 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 				flat * SFA28_TX_EXT_SEG_STRIDE;
 			ring->slots[i].credited_sta_idx = SFA28_STA_IDX_NONE;
 		}
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 	}
 	if (!tx->locks_inited) {
 		tasklet_setup(&tx->wake_tasklet, sfa28_tx_wake_tasklet);
@@ -1475,11 +1462,9 @@ void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev)
 		tasklet_kill(&tx->wake_tasklet);
 	/* Synchronize with any concurrent TXQ scheduler or direct submit. */
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
-		unsigned long flags;
-
 		spin_lock_bh(&tx->ac[ac].sched_lock);
-		spin_lock_irqsave(&tx->ac[ac].lock, flags);
-		spin_unlock_irqrestore(&tx->ac[ac].lock, flags);
+		spin_lock(&tx->ac[ac].lock);
+		spin_unlock(&tx->ac[ac].lock);
 		spin_unlock_bh(&tx->ac[ac].sched_lock);
 	}
 }
@@ -1531,12 +1516,11 @@ static bool sfa28_tx_rings_empty(struct sfa28_dev *sdev)
 
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
-		unsigned long flags;
 		bool empty;
 
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock_bh(&ring->lock);
 		empty = (ring->in_flight == 0);
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 		if (!empty)
 			return false;
 	}

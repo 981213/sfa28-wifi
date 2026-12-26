@@ -364,12 +364,11 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
-		unsigned long flags;
 		u32 sub_prod, cfm_cons, in_flight;
 		bool stopped;
 		u64 sub, comp, ack, noack, fail, enc, bytes;
 
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock_bh(&ring->lock);
 		sub_prod = ring->sub_prod;
 		cfm_cons = ring->cfm_cons;
 		in_flight = ring->in_flight;
@@ -381,7 +380,7 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 		fail = ring->failed;
 		enc = ring->encrypted;
 		bytes = ring->bytes;
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock_bh(&ring->lock);
 
 		seq_printf(s,
 			   "host_%s prod=%u reap=%u inflight=%u stopped=%d sub=%llu comp=%llu ack=%llu noack=%llu fail=%llu enc=%llu bytes=%llu\n",
@@ -607,10 +606,9 @@ static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 
 	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
 		struct sfa28_tx_ac_ring *ring = &sdev->tx.ac[ac];
-		unsigned long flags;
 
 		spin_lock_bh(&ring->sched_lock);
-		spin_lock_irqsave(&ring->lock, flags);
+		spin_lock(&ring->lock);
 		wake_calls += ring->prof_sched_wake;
 		poll_calls += ring->prof_sched_poll;
 		starved += ring->prof_credit_starved;
@@ -621,7 +619,7 @@ static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 		linearized += ring->prof_linearized;
 		for (i = 0; i < ARRAY_SIZE(burst_hist); i++)
 			burst_hist[i] += ring->prof_burst_hist[i];
-		spin_unlock_irqrestore(&ring->lock, flags);
+		spin_unlock(&ring->lock);
 		spin_unlock_bh(&ring->sched_lock);
 	}
 

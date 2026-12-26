@@ -388,6 +388,23 @@ void sfa28_ipc_tx_irq_disable(struct sfa28_dev *sdev)
 	wmb();
 }
 
+void sfa28_ipc_data_irq_enable(struct sfa28_dev *sdev, u32 mask)
+{
+	if (!sdev->hw_enabled || !mask)
+		return;
+	writel(mask, sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_SET);
+	wmb();
+}
+
+void sfa28_ipc_data_irq_disable(struct sfa28_dev *sdev, u32 mask)
+{
+	if (!sdev->hw_enabled || !mask)
+		return;
+	writel(mask, sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+	writel(mask, sdev->wlan_base + SFA28_IPC_EMB2APP_ACK);
+	wmb();
+}
+
 void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev)
 {
 	if (!sdev->hw_enabled)
