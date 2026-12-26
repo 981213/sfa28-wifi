@@ -809,6 +809,9 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 
 		WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
 		ssta->vif_idx = 0;
+		ssta->ptk_keyidx = 0;
+		ssta->assoc = false;
+		ssta->ptk_hw_loaded = false;
 		ssta->ptk_conf = NULL;
 
 		if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
@@ -883,6 +886,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 					 sdev->cfg->name, sta->addr, sta_idx,
 					 ret);
 		}
+		ssta->assoc = true;
 		sdev->assoc_sta_count++;
 		dev_info(sdev->dev,
 			 "%s: STA %pM associated (sta_idx=%u aid=%u total=%u)\n",
@@ -891,6 +895,9 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
 		u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+		ssta->assoc = false;
+		sfa28_sec_flush_deferred_ptk_locked(sdev, sta);
 
 		if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
 		    !READ_ONCE(sdev->crashed)) {
@@ -958,6 +965,8 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 					 dret);
 			}
 			WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
+			ssta->assoc = false;
+			ssta->ptk_hw_loaded = false;
 			ssta->ptk_conf = NULL;
 		}
 		mutex_unlock(&sdev->mac_lock);
@@ -1281,6 +1290,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	ieee80211_hw_set(hw, REPORTS_TX_ACK_STATUS);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
+	wiphy_ext_feature_set(hw->wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
 
 	sband = devm_kzalloc(sdev->dev, sizeof(*sband), GFP_KERNEL);
 	if (!sband) {

@@ -70,6 +70,9 @@ enum set_key_cmd;
 struct sfa28_sta {
 	u8 sta_idx;
 	u8 vif_idx;
+	u8 ptk_keyidx;
+	bool assoc;
+	bool ptk_hw_loaded;
 	u32 sta_gen;
 	const struct ieee80211_key_conf *ptk_conf;
 };
@@ -376,6 +379,8 @@ int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
 /* sfa28_sec.c */
 void sfa28_sec_init(struct sfa28_dev *sdev);
 void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev);
+void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
+					 struct ieee80211_sta *sta);
 int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 		      struct ieee80211_key_conf *key);

@@ -44,6 +44,34 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 		rcu_assign_pointer(sdev->peers[i], NULL);
 }
 
+void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
+					 struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	u8 sta_idx = READ_ONCE(ssta->sta_idx);
+	u8 hw_slot = SFA28_KEY_IDX_NONE;
+	int ret;
+
+	lockdep_assert_held(&sdev->mac_lock);
+
+	if (!ssta->ptk_hw_loaded || ssta->ptk_conf)
+		return;
+
+	if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
+	    READ_ONCE(sdev->dsp_running) && !READ_ONCE(sdev->crashed)) {
+		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, ssta->vif_idx,
+					sta_idx, ssta->ptk_keyidx,
+					SFA28_KEY_CIPHER_NULL,
+					SFA28_KEY_FLAG_PAIRWISE, NULL, 0,
+					&hw_slot);
+		dev_info(sdev->dev,
+			 "%s: flushed deferred HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
+			 sdev->cfg->name, sta_idx, hw_slot, ssta->ptk_keyidx,
+			 sta->addr, ret);
+	}
+	ssta->ptk_hw_loaded = false;
+}
+
 int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 		      struct ieee80211_key_conf *key)
@@ -63,6 +91,19 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 
 	if (key->keyidx >= 4)
 		return -EOPNOTSUPP;
+
+	/*
+	 * Drain queued TX frames before retiring or overwriting an active
+	 * pairwise PTK so every frame carrying a mac80211-generated old-key
+	 * CCMP IV finishes transmitting while PTK_old is still loaded in Key
+	 * RAM (avoiding both cross-key PN reuse and a cType=NULL gap).
+	 */
+	if (pairwise && sta) {
+		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+
+		if (READ_ONCE(ssta->ptk_hw_loaded))
+			sfa28_tx_flush(sdev, false);
+	}
 
 	mutex_lock(&sdev->mac_lock);
 	if (!sdev->phy_ready || READ_ONCE(sdev->crashed)) {
@@ -112,6 +153,8 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
 
 			ssta->ptk_conf = key;
+			ssta->ptk_hw_loaded = true;
+			ssta->ptk_keyidx = key->keyidx;
 		} else {
 			sdev->gtk_conf[key->keyidx] = key;
 		}
@@ -145,17 +188,36 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			ssta = (struct sfa28_sta *)sta->drv_priv;
 			sta_idx = READ_ONCE(ssta->sta_idx);
 			if (sta_idx < SFA28_MAX_PEERS && ssta->ptk_conf == key) {
-				ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL,
-							ssta->vif_idx, sta_idx,
-							key->keyidx,
-							SFA28_KEY_CIPHER_NULL,
-							SFA28_KEY_FLAG_PAIRWISE,
-							NULL, 0, &hw_slot);
 				ssta->ptk_conf = NULL;
-				dev_info(sdev->dev,
-					 "%s: removed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
-					 sdev->cfg->name, sta_idx, hw_slot,
-					 key->keyidx, sta->addr, ret);
+				/*
+				 * MT76-style in-place PTK0 replacement: while the
+				 * peer remains associated, keep the old PTK in
+				 * Key RAM slot `16 + sta_idx` rather than
+				 * reverting to cType=NULL. In-flight MAC HW
+				 * frames never hit a plaintext gap, and the
+				 * immediately following SET_KEY overwrites the
+				 * slot atomically in HW_ACTIVE. If the peer
+				 * instead disassociates, sta_state flushes it.
+				 */
+				if (ssta->assoc) {
+					dev_info(sdev->dev,
+						 "%s: removed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (deferred in-place, ret=0)\n",
+						 sdev->cfg->name, sta_idx,
+						 key->hw_key_idx, key->keyidx,
+						 sta->addr);
+				} else {
+					ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL,
+								ssta->vif_idx, sta_idx,
+								key->keyidx,
+								SFA28_KEY_CIPHER_NULL,
+								SFA28_KEY_FLAG_PAIRWISE,
+								NULL, 0, &hw_slot);
+					ssta->ptk_hw_loaded = false;
+					dev_info(sdev->dev,
+						 "%s: removed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
+						 sdev->cfg->name, sta_idx, hw_slot,
+						 key->keyidx, sta->addr, ret);
+				}
 			}
 		} else if (sdev->gtk_conf[key->keyidx] == key) {
 			ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, 0,
@@ -170,6 +232,11 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 
 	mutex_unlock(&sdev->mac_lock);
+
+	/* Synchronize any active NAPI RX poll after pairwise key transition. */
+	if (pairwise && !ret && READ_ONCE(sdev->rx.running))
+		napi_synchronize(&sdev->rx.napi);
+
 	return ret;
 }
 
