@@ -698,7 +698,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 
 	rts_thresh = (sdev->hw && sdev->hw->wiphy &&
 		      sdev->hw->wiphy->rts_threshold < 0x0FFFU) ?
-		     (u16)sdev->hw->wiphy->rts_threshold : 2347U;
+		     (u16)sdev->hw->wiphy->rts_threshold : 0x0FFFU;
 
 	memset(meta, 0, sizeof(*meta));
 	meta->total_len = cpu_to_le16((u16)skb->len);
