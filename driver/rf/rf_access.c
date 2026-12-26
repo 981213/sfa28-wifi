@@ -1192,6 +1192,9 @@ void rf_reset_hb_tx_gain_table(void){
 void  rf_update_hb_tx_gain_table(void){
     int i=0;
     uint16_t rf_gain_base_addr=HB_TX_GAIN_TABLE_0;
+    /* rf_hb_gain_table[] (0x0005..0x01b5) is a low-drive EXPA table; iPA boards must keep Catena's default 0x008a..0x01ff table. */
+    if (!g_rf_pl_ctx || !g_rf_pl_ctx->hb_ex_pa_exist)
+        return;
     for(i=0;i<32;i++){
         ml_apb_write(rf_gain_base_addr,rf_hb_gain_table[i]);
         rf_gain_base_addr += 1;
