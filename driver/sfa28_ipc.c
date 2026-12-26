@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * IRAM SPSC RPC rings, Coherent DDR defmt log stream, IPC_HOST IRQ, and crash
  * dump handling for SF19A28 M6251 firmware.
  */

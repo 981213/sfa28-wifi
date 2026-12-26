@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Internal driver declarations for Siflower SF19A28 open-source WiFi driver.
  */
 

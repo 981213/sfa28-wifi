@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Minimal ELF32 loader for SF19A28 M6251 bare-metal firmware.
  *
  * Validates that `e_entry` matches the KSEG0 alias of the DTS `memory-region`

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Siflower SF19A28 open-source WiFi platform driver.
  *
  * Manages M_SFDSP_0 (LB 2.4 GHz) and M_SFDSP_1 (HB 5 GHz) clocks, resets,

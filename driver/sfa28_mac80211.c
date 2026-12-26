@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * mac80211 wiphy registration, band capability tables, and ieee80211_ops
  * for Siflower SF19A28.
  */

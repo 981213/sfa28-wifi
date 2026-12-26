@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Thin mac80211 set_key offload and firmware-authoritative peer/key debugfs
  * formatting for Siflower SF19A28.
  *

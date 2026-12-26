@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Split IRAM TX submission/completion rings (128 slots/AC), O(1) out-of-order
  * slot recycling, custom mac80211 TXQ burst scheduling with per-TXQ BAW
  * credit flow control, zero-copy SG DMA mapping, and shared-NAPI TX status

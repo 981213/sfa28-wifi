@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * debugfs interface for SF19A28 WiFi firmware diagnostics:
  *   /sys/kernel/debug/sfa28_wifi/{lb,hb}/
  *     - defmt        : streaming raw rzcobs defmt byte stream (read + poll)

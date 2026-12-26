@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+/* Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com> */
 
 #ifndef _SFA28_ABI_H
 #define _SFA28_ABI_H

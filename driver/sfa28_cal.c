@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Dual-antenna TX power calibration table (Siflower V4 / V2-V3 / XO format)
  * loader, channel-slice mapper, and debugfs runtime control for SF19A28.
  *

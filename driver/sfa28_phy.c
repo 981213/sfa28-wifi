@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * PHY microcode loading, Modem/MAC control RPCs, and Catena RF event
  * coordination for Siflower SF19A28.
  */

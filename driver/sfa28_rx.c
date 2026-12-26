@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Compact ownership-bit IRAM RX ring, page_pool DMA buffer management,
  * 64-byte-aligned DDR headroom RxDoneDesc parsing, and NAPI poll loop
  * for Siflower SF19A28.

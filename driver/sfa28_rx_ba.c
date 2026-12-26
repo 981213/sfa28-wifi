@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
+ * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
+ *
  * Host-side 64-slot RX Block Ack reorder buffer, 100 ms stall timer, and
  * post-BA 48-bit CCMP PN replay protection for Siflower SF19A28 RX decap
  * offload (`IEEE80211_HW_SUPPORTS_REORDERING_BUFFER`).
