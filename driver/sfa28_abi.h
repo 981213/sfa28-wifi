@@ -17,10 +17,10 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0600` adds per-channel dual-antenna TX power calibration push
- * (`SFA28_CMD_SET_CHAN_TX_POWER` + 128-byte [`ChanTxPowerTable`]).
+ * `0x0007_0700` packs MAC HW v10 TX `mediumtimeused` (16-bit µs) and
+ * `SFA28_TX_CFM_FLAG_AIRTIME_VALID` into `TxCfmDesc`.
  */
-#define SFA28_ABI_VERSION 460288
+#define SFA28_ABI_VERSION 460544
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -170,19 +170,30 @@
 #define SFA28_TX_CFM_FLAG_NON_QOS (1 << 27)
 
 /**
- * [`TxCfmDesc::ampdu_stat`] bitfields carrying A-MPDU feedback for `minstrel_ht`.
+ * Indicates firmware already accounted hardware TX airtime for this frame/PPDU (possibly `0`
+ * for non-representative A-MPDU subframes) so the host skips software TX airtime fallback.
  */
-#define SFA28_TX_CFM_AMPDU_VALID (1 << 31)
+#define SFA28_TX_CFM_FLAG_AIRTIME_VALID (1 << 28)
 
+/**
+ * [`TxCfmDesc::ampdu_stat`] bitfields carrying A-MPDU feedback (`minstrel_ht`) and 16-bit
+ * MAC HW v10 TX airtime (`mediumtimeused` in µs, clamped to `65535`).
+ */
 #define SFA28_TX_CFM_AMPDU_LEN_SHIFT 0
 
-#define SFA28_TX_CFM_AMPDU_LEN_MASK 255
+#define SFA28_TX_CFM_AMPDU_LEN_MASK 127
 
-#define SFA28_TX_CFM_AMPDU_ACK_SHIFT 8
+#define SFA28_TX_CFM_AMPDU_ACK_SHIFT 7
 
-#define SFA28_TX_CFM_AMPDU_ACK_MASK (255 << SFA28_TX_CFM_AMPDU_ACK_SHIFT)
+#define SFA28_TX_CFM_AMPDU_ACK_MASK (127 << SFA28_TX_CFM_AMPDU_ACK_SHIFT)
 
-#define SFA28_TX_CFM_STAGE_TRIES_VALID (1 << 30)
+#define SFA28_TX_CFM_AMPDU_VALID (1 << 14)
+
+#define SFA28_TX_CFM_STAGE_TRIES_VALID (1 << 15)
+
+#define SFA28_TX_CFM_AIRTIME_SHIFT 16
+
+#define SFA28_TX_CFM_AIRTIME_MASK (65535 << SFA28_TX_CFM_AIRTIME_SHIFT)
 
 /**
  * TX completion result codes encoded in `TxRingDesc::ctrl_status[25:22]`.
