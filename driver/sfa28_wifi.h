@@ -39,6 +39,8 @@ struct seq_file;
 struct sfa28_dev;
 
 struct sfa28_mac_priv {
+	struct ieee80211_supported_band *sband;
+	struct sfa28_survey *survey;
 	struct sfa28_dev *sdev;
 };
 
@@ -500,8 +502,11 @@ int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
 			    u32 filter_flags);
 int sfa28_phy_set_tx_config(struct sfa28_dev *sdev, bool enable,
 			    u32 default_power_idx, u32 watchdog_timeout_us);
+int sfa28_phy_get_survey(struct sfa28_dev *sdev,
+			 struct sfa28_survey_sample *sample);
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
-			  u16 center2, u8 bw);
+			  u16 center2, u8 bw,
+			  struct sfa28_survey_sample *previous);
 int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 role, const u8 *mac_addr,
 		      const u8 *mac_mask);
 int sfa28_phy_set_bss_info(struct sfa28_dev *sdev,

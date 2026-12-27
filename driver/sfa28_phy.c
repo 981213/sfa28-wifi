@@ -362,10 +362,19 @@ int sfa28_phy_set_tx_config(struct sfa28_dev *sdev, bool enable,
 			      NULL, 0);
 }
 
+int sfa28_phy_get_survey(struct sfa28_dev *sdev,
+			 struct sfa28_survey_sample *sample)
+{
+	return sfa28_rpc_exec(sdev, SFA28_CMD_GET_SURVEY, NULL, 0,
+			      sample, sizeof(*sample));
+}
+
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
-			  u16 center2, u8 bw)
+			  u16 center2, u8 bw,
+			  struct sfa28_survey_sample *previous)
 {
 	struct sfa28_set_channel_req req;
+	struct sfa28_set_channel_resp resp;
 	int ret;
 
 	memset(&req, 0, sizeof(req));
@@ -375,10 +384,11 @@ int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 	req.bw = bw;
 
 	ret = sfa28_rpc_exec(sdev, SFA28_CMD_SET_CHANNEL, &req, sizeof(req),
-			     NULL, 0);
+			     &resp, sizeof(resp));
 	if (ret)
 		return ret;
 
+	*previous = resp.previous;
 	sdev->cur_prim20 = prim20;
 	sdev->cur_center1 = center1;
 	sdev->cur_bw = bw;

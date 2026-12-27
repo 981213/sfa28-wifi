@@ -17,10 +17,9 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0800` adds `SFA28_TX_FLAG_CAB` for firmware CABQ / DTIM multicast
- * & broadcast draining onto `TxQueue::Bcn`.
+ * `0x0007_0900` adds GET_SURVEY and appends a survey to SET_CHANNEL responses.
  */
-#define SFA28_ABI_VERSION 460800
+#define SFA28_ABI_VERSION 461056
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -438,6 +437,16 @@
 
 #define SFA28_FW_FEAT_AMPDU (1 << 9)
 
+#define SFA28_FW_FEAT_SURVEY (1 << 10)
+
+#define SFA28_SURVEY_TIME (1 << 0)
+
+#define SFA28_SURVEY_BUSY (1 << 1)
+
+#define SFA28_SURVEY_NOISE0 (1 << 2)
+
+#define SFA28_SURVEY_NOISE1 (1 << 3)
+
 /**
  * RPC command opcodes (`CmdDesc::opcode`).
  */
@@ -492,6 +501,8 @@
 #define SFA28_CMD_GET_PROF_STATS 25
 
 #define SFA28_CMD_SET_CHAN_TX_POWER 26
+
+#define SFA28_CMD_GET_SURVEY 27
 
 /**
  * Profiling array dimensions shared by [`ProfStats`].
@@ -1135,7 +1146,21 @@ struct sfa28_set_channel_req {
 };
 
 /**
- * Inline payload for [`opcode::SET_CHANNEL`] responses (`8 B`).
+ * Completed primary-channel listening intervals since the last successful
+ * GET_SURVEY or channel switch. Zero flags indicate no usable sample.
+ */
+struct sfa28_survey_sample {
+  uint16_t prim20_freq;
+  uint16_t flags;
+  uint32_t time_us;
+  uint32_t busy_us;
+  int8_t noise0_dbm;
+  int8_t noise1_dbm;
+  uint16_t reserved;
+};
+
+/**
+ * Inline payload for [`opcode::SET_CHANNEL`] responses (`24 B`).
  */
 struct sfa28_set_channel_resp {
   uint16_t prim20_freq;
@@ -1143,6 +1168,7 @@ struct sfa28_set_channel_resp {
   uint8_t bw;
   uint8_t trx_state;
   uint16_t reserved;
+  struct sfa28_survey_sample previous;
 };
 
 /**
@@ -1662,7 +1688,7 @@ static_assert(sizeof(struct sfa28_load_phy_ram_resp) == 8);
 static_assert(sizeof(struct sfa28_phy_mac_init_req) == 24);
 static_assert(sizeof(struct sfa28_phy_mac_init_resp) == 32);
 static_assert(sizeof(struct sfa28_set_channel_req) == 12);
-static_assert(sizeof(struct sfa28_set_channel_resp) == 8);
+static_assert(sizeof(struct sfa28_set_channel_resp) == 24);
 static_assert(sizeof(struct sfa28_set_rx_config_req) == 12);
 static_assert(sizeof(struct sfa28_set_rx_config_resp) == 8);
 static_assert(sizeof(struct sfa28_rf_event_req) == 8);

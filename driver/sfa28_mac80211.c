@@ -1036,6 +1036,103 @@ static void sfa28_ops_reset_tsf(struct ieee80211_hw *hw,
 	mutex_unlock(&sdev->mac_lock);
 }
 
+struct sfa28_survey {
+	u64 time_us;
+	u64 busy_us;
+	s8 noise;
+};
+
+static void sfa28_survey_add(struct sfa28_mac_priv *priv,
+			     const struct sfa28_survey_sample *sample)
+{
+	u16 freq = le16_to_cpu(sample->prim20_freq);
+	u16 flags = le16_to_cpu(sample->flags);
+	u32 time = le32_to_cpu(sample->time_us);
+	u32 busy = le32_to_cpu(sample->busy_us);
+	struct sfa28_survey *entry;
+	int i;
+
+	lockdep_assert_held(&priv->sdev->mac_lock);
+	if (!(flags & SFA28_SURVEY_TIME) || !(flags & SFA28_SURVEY_BUSY) ||
+	    !time || busy > time)
+		return;
+
+	for (i = 0; i < priv->sband->n_channels; i++) {
+		if (priv->sband->channels[i].center_freq != freq)
+			continue;
+
+		entry = &priv->survey[i];
+		entry->time_us += time;
+		entry->busy_us += busy;
+		/* Report the noisier of the valid primary 20 MHz chains. */
+		if (flags & SFA28_SURVEY_NOISE0)
+			entry->noise = sample->noise0_dbm;
+		if (flags & SFA28_SURVEY_NOISE1) {
+			if (flags & SFA28_SURVEY_NOISE0)
+				entry->noise = max(entry->noise, sample->noise1_dbm);
+			else
+				entry->noise = sample->noise1_dbm;
+		}
+		return;
+	}
+}
+
+static bool sfa28_survey_active(struct sfa28_dev *sdev)
+{
+	return sdev->phy_ready && READ_ONCE(sdev->rx.running) &&
+	       !READ_ONCE(sdev->crashed) && !READ_ONCE(sdev->recovering);
+}
+
+static void sfa28_ops_sw_scan_start(struct ieee80211_hw *hw,
+				    struct ieee80211_vif *vif, const u8 *mac_addr)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_survey_sample discard;
+
+	mutex_lock(&sdev->mac_lock);
+	/* Each ACS pass starts a new window, even on the home channel. */
+	memset(priv->survey, 0, sizeof(*priv->survey) * priv->sband->n_channels);
+	if (sfa28_survey_active(sdev))
+		sfa28_phy_get_survey(sdev, &discard);
+	mutex_unlock(&sdev->mac_lock);
+}
+
+static int sfa28_ops_get_survey(struct ieee80211_hw *hw, int idx,
+				struct survey_info *survey)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_survey_sample sample;
+	struct sfa28_survey *entry;
+
+	if (idx < 0 || idx >= priv->sband->n_channels)
+		return -ENOENT;
+
+	mutex_lock(&sdev->mac_lock);
+	survey->channel = &priv->sband->channels[idx];
+	survey->filled = 0;
+	if (survey->channel->center_freq == sdev->cur_prim20 &&
+	    sfa28_survey_active(sdev)) {
+		if (!sfa28_phy_get_survey(sdev, &sample))
+			sfa28_survey_add(priv, &sample);
+		survey->filled |= SURVEY_INFO_IN_USE;
+	}
+
+	entry = &priv->survey[idx];
+	if (entry->time_us >= USEC_PER_MSEC) {
+		survey->time = div_u64(entry->time_us, USEC_PER_MSEC);
+		survey->time_busy = div_u64(entry->busy_us, USEC_PER_MSEC);
+		survey->filled |= SURVEY_INFO_TIME | SURVEY_INFO_TIME_BUSY;
+		if (entry->noise) {
+			survey->noise = entry->noise;
+			survey->filled |= SURVEY_INFO_NOISE_DBM;
+		}
+	}
+	mutex_unlock(&sdev->mac_lock);
+	return 0;
+}
+
 static int sfa28_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 {
 	struct sfa28_mac_priv *priv = hw->priv;
@@ -1047,6 +1144,7 @@ static int sfa28_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 
 	mutex_lock(&sdev->mac_lock);
 	if (sdev->phy_ready && !READ_ONCE(sdev->crashed)) {
+		struct sfa28_survey_sample previous;
 		struct cfg80211_chan_def *cd = &hw->conf.chandef;
 		u16 prim20 = cd->chan->center_freq;
 		u16 center1 = cd->center_freq1 ? cd->center_freq1 : prim20;
@@ -1073,7 +1171,10 @@ static int sfa28_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 
 		if (tx_quiesced)
 			sfa28_tx_quiesce_submit(sdev);
-		ret = sfa28_phy_set_channel(sdev, prim20, center1, center2, bw);
+		ret = sfa28_phy_set_channel(sdev, prim20, center1, center2, bw,
+					    &previous);
+		if (!ret)
+			sfa28_survey_add(priv, &previous);
 		if (tx_quiesced && ret == 0)
 			sfa28_tx_resume_submit(sdev);
 		else if (tx_quiesced && ret == -EINVAL)
@@ -1272,6 +1373,8 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.change_interface = sfa28_ops_change_interface,
 	.remove_interface = sfa28_ops_remove_interface,
 	.config = sfa28_ops_config,
+	.get_survey = sfa28_ops_get_survey,
+	.sw_scan_start = sfa28_ops_sw_scan_start,
 	.vif_cfg_changed = sfa28_ops_vif_cfg_changed,
 	.link_info_changed = sfa28_ops_link_info_changed,
 	.start_ap = sfa28_ops_start_ap,
@@ -1381,6 +1484,14 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 		}
 		sfa28_init_sband_5ghz(sband, chans);
 		hw->wiphy->bands[NL80211_BAND_5GHZ] = sband;
+	}
+
+	priv->sband = sband;
+	priv->survey = devm_kcalloc(sdev->dev, sband->n_channels,
+				    sizeof(*priv->survey), GFP_KERNEL);
+	if (!priv->survey) {
+		ret = -ENOMEM;
+		goto err_free_hw;
 	}
 
 	ret = ieee80211_register_hw(hw);
