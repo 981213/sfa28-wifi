@@ -393,6 +393,18 @@ static int sfa28_set_role_locked(struct sfa28_dev *sdev, struct ieee80211_vif *v
 	if (role == SFA28_VIF_ROLE_STA && sdev->sta_vif_count)
 		return -EBUSY;
 	if (data && !active) {
+		/* nl80211 accepts explicit addresses outside the advertised mask.
+		 * A lone VIF may use any address, but all share one MAC filter.
+		 */
+		if (sdev->vif_active_mask) {
+			struct ieee80211_vif *other;
+			u64 diff;
+
+			other = sfa28_vif_locked(sdev, __ffs(sdev->vif_active_mask));
+			diff = ether_addr_to_u64(other->addr) ^ ether_addr_to_u64(vif->addr);
+			if (diff & ~ether_addr_to_u64(sdev->hw->wiphy->addr_mask))
+				return -EINVAL;
+		}
 		idx = ffz(sdev->vif_active_mask);
 		if (idx >= SFA28_MAX_VIFS)
 			return -ENOSPC;
