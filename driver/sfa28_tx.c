@@ -559,7 +559,7 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	memcpy(slot->seg_dmas, seg_dmas, nr_segs * sizeof(dma_addr_t));
 	memcpy(slot->seg_lens, seg_lens, nr_segs * sizeof(u16));
 
-	/* Fill pre-allocated 64-byte-aligned extra SG table when nr_segs > 4. */
+	/* Fill pre-allocated 64-byte-aligned extra SG table for overflow segments. */
 	if (nr_segs > SFA28_TX_INLINE_SEGS) {
 		u32 extra_n = nr_segs - SFA28_TX_INLINE_SEGS;
 		size_t ext_sync_len =
@@ -606,7 +606,6 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 		      sdev->hw->wiphy->rts_threshold < 0x0FFFU) ?
 		     (u16)sdev->hw->wiphy->rts_threshold : 0x0FFFU;
 
-	memset(meta, 0, sizeof(*meta));
 	meta->total_len = cpu_to_le16((u16)skb->len);
 	meta->tx_flags = cpu_to_le16(tx_flags);
 	meta->nr_segs = (u8)nr_segs;
@@ -626,9 +625,11 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	for (i = 0; i < min_t(u32, nr_segs, SFA28_TX_INLINE_SEGS); i++) {
 		meta->segs[i].dma_addr = cpu_to_le32((u32)seg_dmas[i]);
 		meta->segs[i].len = cpu_to_le16(seg_lens[i]);
+		meta->segs[i].reserved = 0;
 	}
 
-	dma_sync_single_for_device(sdev->dev, slot->meta_dma, sizeof(*meta),
+	dma_sync_single_for_device(sdev->dev, slot->meta_dma,
+				   nr_segs <= SFA28_TX_FIRST_LINE_SEGS ? 64 : sizeof(*meta),
 				   DMA_TO_DEVICE);
 
 	sfa28_iram_wr32(sdev, off + offsetof(struct sfa28_tx_sub_desc, meta_dma_addr),

@@ -17,9 +17,9 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0B00` requires host TX retirement before reusing a key or peer slot.
+ * `0x0007_0C00` expands TX metadata to two cache lines.
  */
-#define SFA28_ABI_VERSION 461568
+#define SFA28_ABI_VERSION 461824
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -95,7 +95,9 @@
 /**
  * Scatter-gather segment limits for [`TxMetaDesc`].
  */
-#define SFA28_TX_INLINE_SEGS 4
+#define SFA28_TX_FIRST_LINE_SEGS 4
+
+#define SFA28_TX_INLINE_SEGS 12
 
 #define SFA28_TX_MAX_SEGS 20
 
@@ -991,7 +993,7 @@ struct sfa28_rx_done_desc {
  *
  * Ownership protocol:
  * - Host allocates a free `slot_id` (`0..127`) from its per-AC pool, populates the pre-mapped
- *   64-byte cached DDR [`TxMetaDesc`] at `meta_dma_addr`, syncs `DMA_TO_DEVICE`, writes
+ *   128-byte cached DDR [`TxMetaDesc`] at `meta_dma_addr`, syncs `DMA_TO_DEVICE`, writes
  *   `meta_dma_addr`, then publishes `ctrl = SFA28_TX_SUB_OWN_FW | (slot_id << 16) | total_len`.
  * - Firmware ingests the submission into its internal queue and immediately clears `OWN_FW` so
  *   the submission ring never stalls behind airtime retries.
@@ -1026,12 +1028,13 @@ struct sfa28_tx_sg_seg {
 };
 
 /**
- * Host -> Firmware per-frame TX metadata record (`64 B` = exact 1 MIPS32r6 D-Cache line).
+ * Host -> Firmware per-frame TX metadata record (`128 B` = two cache lines).
  *
- * Lives in pre-allocated 64-byte-aligned cached DDR (`TxRingDesc::meta_dma_addr`).
- * Up to 4 scatter-gather payload segments fit inline; when `nr_segs > 4` (up to
+ * Lives in pre-allocated 64-byte-aligned cached DDR (`TxSubDesc::meta_dma_addr`).
+ * The first line holds the header and four segments. Only sync the second line for
+ * more than four segments. When `nr_segs > 12` (up to
  * [`SFA28_TX_MAX_SEGS`]), `ext_segs_dma_addr` points to a 64-byte-aligned DDR array of
- * `nr_segs - 4` additional [`TxSgSeg`] entries.
+ * `nr_segs - 12` additional [`TxSgSeg`] entries.
  */
 struct sfa28_tx_meta_desc {
   uint16_t total_len;
@@ -1694,7 +1697,8 @@ static_assert(offsetof(struct sfa28_rx_done_desc, ccmp_pn_lo) == 36);
 static_assert(sizeof(struct sfa28_tx_sub_desc) == 8);
 static_assert(sizeof(struct sfa28_tx_cfm_desc) == 16);
 static_assert(sizeof(struct sfa28_tx_sg_seg) == 8);
-static_assert(sizeof(struct sfa28_tx_meta_desc) == 64);
+static_assert(sizeof(struct sfa28_tx_meta_desc) == 128);
+static_assert(offsetof(struct sfa28_tx_meta_desc, segs) == 32);
 static_assert(sizeof(struct sfa28_ping_req) == 16);
 static_assert(sizeof(struct sfa28_ping_resp) == 32);
 static_assert(sizeof(struct sfa28_fault_test_req) == 4);
