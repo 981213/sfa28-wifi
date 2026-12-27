@@ -109,6 +109,22 @@ struct sfa28_rx_ba_session {
 	bool cur_amsdu_pn_ok;
 };
 
+struct sfa28_vif {
+	u8 vif_idx;
+	u8 role;
+	u8 bssid[ETH_ALEN];
+	bool beacon_enabled;
+	bool assoc;
+	bool use_short_preamble;
+	bool use_cts_prot;
+	bool use_short_slot;
+	u16 aid;
+	u16 basic_rates_mask;
+	u16 beacon_int;
+	u8 dtim_period;
+	const struct ieee80211_key_conf *gtk_conf[4];
+};
+
 struct sfa28_sta {
 	u8 sta_idx;
 	u8 vif_idx;
@@ -438,23 +454,21 @@ struct sfa28_dev {
 	/* PHY/MAC & mac80211 SoftMAC state (Slices 3–5) */
 	struct mutex mac_lock;
 	struct ieee80211_hw *hw;
-	struct ieee80211_vif *active_vif;
+	struct ieee80211_vif __rcu *vifs[SFA28_MAX_VIFS];
+	struct mac_address addresses[SFA28_MAX_VIFS];
+	u8 vif_active_mask;
+	u8 ap_vif_count;
+	u8 sta_vif_count;
+	u8 bcn_vif_mask;
+	unsigned long tim_update_mask;
 	struct work_struct tim_work;
 	bool hw_registered;
 	bool rf_registered;
 	bool phy_ready;
 	u32 rf_features;
 	u8 mac_addr[ETH_ALEN];
-	u8 active_bssid[ETH_ALEN];
-	u8 vif_role;
 	u32 mon_count;
 	u32 assoc_sta_count;
-	bool beacon_enabled;
-	bool use_short_preamble;
-	bool use_cts_prot;
-	bool use_short_slot;
-	u16 beacon_int;
-	u8 dtim_period;
 	unsigned int fif_flags;
 	u16 cur_prim20;
 	u16 cur_center1;
@@ -468,13 +482,31 @@ struct sfa28_dev {
 	struct sfa28_cal_state cal;
 	struct ieee80211_sta __rcu *peers[SFA28_MAX_PEERS];
 	u32 next_sta_gen;
-	const struct ieee80211_key_conf *gtk_conf[4];
 	struct sfa28_rx_ring rx;
 	struct sfa28_tx_state tx;
 
 	/* debugfs */
 	struct dentry *dbg_dir;
 };
+
+static inline struct sfa28_vif *sfa28_vif_priv(struct ieee80211_vif *vif)
+{
+	return (struct sfa28_vif *)vif->drv_priv;
+}
+
+static inline bool sfa28_vif_active(struct sfa28_dev *sdev,
+				    struct ieee80211_vif *vif)
+{
+	u8 idx = sfa28_vif_priv(vif)->vif_idx;
+
+	return idx < SFA28_MAX_VIFS && rcu_access_pointer(sdev->vifs[idx]) == vif;
+}
+
+static inline struct ieee80211_vif *sfa28_vif_locked(struct sfa28_dev *sdev, u8 idx)
+{
+	return rcu_dereference_protected(sdev->vifs[idx],
+					 lockdep_is_held(&sdev->mac_lock));
+}
 
 static inline u32 sfa28_iram_rd32(struct sfa28_dev *sdev, u32 off)
 {
@@ -542,13 +574,14 @@ int sfa28_phy_get_survey(struct sfa28_dev *sdev,
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 			  u16 center2, u8 bw,
 			  struct sfa28_survey_sample *previous);
-int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 role, const u8 *mac_addr,
-		      const u8 *mac_mask);
+int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 vif_idx, u8 role,
+		      const u8 *mac_addr, const u8 *mac_mask);
 int sfa28_phy_set_bss_info(struct sfa28_dev *sdev,
 			   const struct sfa28_set_bss_info_req *req);
 int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
 		       u8 cw_min_exp, u8 cw_max_exp, u16 txop_limit_32us);
-int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
+int sfa28_phy_set_beacon(struct sfa28_dev *sdev, u8 vif_idx,
+			 const struct sk_buff *skb,
 			 u16 tim_offset, u16 tim_len, u16 beacon_int,
 			 u8 dtim_period, u32 rate_ctrl);
 int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out);
@@ -583,6 +616,7 @@ ssize_t sfa28_cal_write(struct sfa28_dev *sdev, const char __user *ubuf,
 
 /* sfa28_sec.c */
 void sfa28_sec_init(struct sfa28_dev *sdev);
+void sfa28_sec_clear_vif_locked(struct sfa28_dev *sdev, struct ieee80211_vif *vif);
 void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev);
 void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
 					 struct ieee80211_sta *sta);
@@ -649,13 +683,15 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);
 int sfa28_tx_drain_sta(struct sfa28_dev *sdev, const struct sfa28_sta *sta, int tid);
-int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *key);
+int sfa28_tx_drain_key(struct sfa28_dev *sdev, u8 vif_idx,
+		       const struct ieee80211_key_conf *key);
 int sfa28_tx_drain_security(struct sfa28_dev *sdev);
 void sfa28_tx_retire_failed(struct sfa28_dev *sdev, int err);
 void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop);
 u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev);
 
 /* sfa28_mac80211.c */
+bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 int sfa28_mac80211_register(struct sfa28_dev *sdev);
 void sfa28_mac80211_unregister(struct sfa28_dev *sdev);
 void sfa28_mac80211_free(struct sfa28_dev *sdev);

@@ -355,6 +355,23 @@ static inline void sfa28_rx_account_airtime(struct sfa28_dev *sdev,
 	}
 }
 
+static bool sfa28_rx_ap_peer(struct sfa28_dev *sdev, struct sfa28_sta *ssta,
+			     const u8 *bssid)
+{
+	u8 idx = READ_ONCE(ssta->vif_idx);
+	struct ieee80211_vif *vif;
+	struct sfa28_vif *svif;
+
+	if (idx >= SFA28_MAX_VIFS)
+		return false;
+	vif = rcu_dereference(sdev->vifs[idx]);
+	if (!vif)
+		return false;
+	svif = sfa28_vif_priv(vif);
+	return svif->role == SFA28_VIF_ROLE_AP &&
+	       (!bssid || ether_addr_equal(svif->bssid, bssid));
+}
+
 static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 				   const struct sfa28_rx_done_desc *desc,
 				   struct list_head *rx_list,
@@ -400,7 +417,7 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 		rx->host_rx_decap_4addr++;
 	sfa28_rx_account_airtime(sdev, pubsta, ssta, skb, tid & 0x07U,
 				 is_amsdu_sub, is_amsdu_last, batch);
-	if (unlikely(ssta->ps_sleeping) && sdev->vif_role == SFA28_VIF_ROLE_AP) {
+	if (unlikely(ssta->ps_sleeping) && sfa28_rx_ap_peer(sdev, ssta, NULL)) {
 		ssta->ps_sleeping = false;
 		ieee80211_sta_ps_transition(pubsta, false);
 	}
@@ -523,7 +540,7 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 	 * a hardware sta_idx match; fall back to matching TA against active
 	 * peers so sleeping legacy STAs always receive buffered frames.
 	 */
-	if (unlikely(!pubsta && sdev->vif_role == SFA28_VIF_ROLE_AP &&
+	if (unlikely(!pubsta && READ_ONCE(sdev->ap_vif_count) &&
 		     !READ_ONCE(sdev->mon_count) &&
 		     skb_headlen(skb) >= sizeof(struct ieee80211_pspoll))) {
 		const struct ieee80211_pspoll *psp =
@@ -536,7 +553,9 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 				struct ieee80211_sta *cand =
 					rcu_dereference(sdev->peers[i]);
 
-				if (cand && ether_addr_equal(cand->addr, psp->ta)) {
+				if (cand && ether_addr_equal(cand->addr, psp->ta) &&
+				    sfa28_rx_ap_peer(sdev, (void *)cand->drv_priv,
+						     psp->bssid)) {
 					pubsta = cand;
 					break;
 				}
@@ -569,7 +588,7 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 			sfa28_rx_account_airtime(sdev, pubsta, ssta, skb,
 						 rx_tid, false, false, batch);
 
-			if (sdev->vif_role == SFA28_VIF_ROLE_AP) {
+			if (sfa28_rx_ap_peer(sdev, ssta, NULL)) {
 				if (unlikely(ieee80211_is_pspoll(fc))) {
 					if (ssta->ps_sleeping)
 						ieee80211_sta_pspoll(pubsta);

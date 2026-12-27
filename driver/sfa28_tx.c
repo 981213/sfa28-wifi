@@ -675,11 +675,12 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	bool no_ack, no_cck, nested_frags = false, linearized = false;
 	u16 tx_flags, stop_linux_ac;
 	u8 sta_idx = SFA28_STA_IDX_NONE;
-	u8 vif_idx = 0, key_id = 0, tid = 0;
+	u8 vif_idx = SFA28_VIF_IDX_NONE, key_id = 0, tid = 0;
 	u8 hw_key_idx = SFA28_KEY_IDX_NONE;
 	__le16 fc;
 	int slot_id;
 	struct ieee80211_key_conf *hw_key = info->control.hw_key;
+	struct ieee80211_vif *vif = info->control.vif;
 
 	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
 	    READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed))
@@ -719,11 +720,19 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	if (sta) {
 		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
 		u8 cand = READ_ONCE(ssta->sta_idx);
+		u8 idx = READ_ONCE(ssta->vif_idx);
 
-		if (cand < SFA28_MAX_PEERS) {
+		if (idx < SFA28_MAX_VIFS)
+			vif_idx = idx;
+		if (cand < SFA28_MAX_PEERS)
 			sta_idx = cand;
-			vif_idx = ssta->vif_idx & 0x03U;
-		}
+	}
+	if (vif_idx >= SFA28_MAX_VIFS && vif) {
+		struct sfa28_vif *svif = sfa28_vif_priv(vif);
+		u8 idx = READ_ONCE(svif->vif_idx);
+
+		if (idx < SFA28_MAX_VIFS)
+			vif_idx = idx;
 	}
 
 	no_ack = !!(info->flags & IEEE80211_TX_CTL_NO_ACK) ||
@@ -803,6 +812,10 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	if (sta_idx < SFA28_MAX_PEERS &&
 	    unlikely(rcu_access_pointer(sdev->peers[sta_idx]) != sta))
 		goto stale;
+	if ((tx_flags & SFA28_TX_FLAG_CAB) &&
+	    (!vif || vif_idx >= SFA28_MAX_VIFS ||
+	     rcu_dereference(sdev->vifs[vif_idx]) != vif))
+		goto stale;
 	if (tx_flags & SFA28_TX_FLAG_CCMP) {
 		const struct sfa28_sta *ssta;
 		const struct ieee80211_key_conf *current_key;
@@ -811,7 +824,13 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 			ssta = (const struct sfa28_sta *)sta->drv_priv;
 			current_key = READ_ONCE(ssta->ptk_conf);
 		} else {
-			current_key = READ_ONCE(sdev->gtk_conf[key_id]);
+			struct sfa28_vif *svif;
+
+			if (!vif || vif_idx >= SFA28_MAX_VIFS ||
+			    rcu_dereference(sdev->vifs[vif_idx]) != vif)
+				goto stale;
+			svif = sfa28_vif_priv(vif);
+			current_key = READ_ONCE(svif->gtk_conf[key_id]);
 		}
 		if (unlikely(current_key != hw_key))
 			goto stale;
@@ -844,7 +863,8 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 				    (u32)slot_id, sta, skb, txq, &plan, seg_dmas,
 				    seg_lens, seg_page_mask, nr_segs, tx_flags,
 				    no_ack, linearized, stop_linux_ac, sta_idx,
-				    vif_idx, key_id, tid, hw_key_idx);
+				    vif_idx < SFA28_MAX_VIFS ? vif_idx : 0U,
+				    key_id, tid, hw_key_idx);
 	spin_unlock_bh(&ring->lock);
 	return true;
 
@@ -878,8 +898,10 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		ceva_ac = sfa28_linux_to_ceva_ac(linux_ac);
 	}
 
+	rcu_read_lock();
 	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac))
 		sfa28_ipc_trigger_tx(sdev);
+	rcu_read_unlock();
 }
 
 static inline u32 sfa28_prof_burst_bucket(int count)
@@ -1776,7 +1798,8 @@ int sfa28_tx_drain_sta(struct sfa28_dev *sdev, const struct sfa28_sta *sta, int 
 	return sfa28_tx_drain(sdev, &filter);
 }
 
-int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *key)
+int sfa28_tx_drain_key(struct sfa28_dev *sdev, u8 vif_idx,
+		       const struct ieee80211_key_conf *key)
 {
 	const struct sfa28_tx_filter filter = {
 		.tid = -1,
@@ -1787,7 +1810,7 @@ int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *
 	/* Even ordinary multicast can be queued behind CAB until DTIM. */
 	if (!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
 	    sfa28_tx_pending(sdev, &filter)) {
-		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_QUIESCE_GTK, 0,
+		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_QUIESCE_GTK, vif_idx,
 					SFA28_STA_IDX_NONE, key->keyidx,
 					SFA28_KEY_CIPHER_NULL, 0, NULL, 0, NULL);
 		if (ret)

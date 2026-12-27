@@ -24,7 +24,6 @@ void sfa28_sec_init(struct sfa28_dev *sdev)
 {
 	u32 i;
 
-	memset(sdev->gtk_conf, 0, sizeof(sdev->gtk_conf));
 	for (i = 0; i < SFA28_MAX_PEERS; i++)
 		RCU_INIT_POINTER(sdev->peers[i], NULL);
 }
@@ -35,8 +34,17 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 
 	lockdep_assert_held(&sdev->mac_lock);
 
-	for (i = 0; i < ARRAY_SIZE(sdev->gtk_conf); i++)
-		WRITE_ONCE(sdev->gtk_conf[i], NULL);
+	for (i = 0; i < SFA28_MAX_VIFS; i++) {
+		struct ieee80211_vif *vif = sfa28_vif_locked(sdev, i);
+		struct sfa28_vif *svif;
+		int k;
+
+		if (!vif)
+			continue;
+		svif = sfa28_vif_priv(vif);
+		for (k = 0; k < ARRAY_SIZE(svif->gtk_conf); k++)
+			WRITE_ONCE(svif->gtk_conf[k], NULL);
+	}
 	for (i = 0; i < SFA28_MAX_PEERS; i++)
 		rcu_assign_pointer(sdev->peers[i], NULL);
 
@@ -51,6 +59,61 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 						NULL, 0, NULL);
 		if (ret)
 			sfa28_tx_retire_failed(sdev, ret);
+	}
+}
+
+static int sfa28_delete_gtk_locked(struct sfa28_dev *sdev, struct sfa28_vif *svif,
+				   const struct ieee80211_key_conf *key)
+{
+	u8 hw_slot = SFA28_KEY_IDX_NONE;
+	int ret;
+
+	WRITE_ONCE(svif->gtk_conf[key->keyidx], NULL);
+	if (!sdev->phy_ready || !READ_ONCE(sdev->dsp_running) ||
+	    READ_ONCE(sdev->crashed))
+		return 0;
+
+	ret = sfa28_tx_drain_key(sdev, svif->vif_idx, key);
+	if (ret)
+		return ret;
+	ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, svif->vif_idx,
+				SFA28_STA_IDX_NONE, key->keyidx,
+				SFA28_KEY_CIPHER_NULL, 0, NULL, 0, &hw_slot);
+	dev_info(sdev->dev,
+		 "%s: removed HW CCMP-128 GTK vif=%u slot=%u keyidx=%u (ret=%d)\n",
+		 sdev->cfg->name, svif->vif_idx, hw_slot, key->keyidx, ret);
+	return ret;
+}
+
+void sfa28_sec_clear_vif_locked(struct sfa28_dev *sdev, struct ieee80211_vif *vif)
+{
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
+	int i;
+
+	lockdep_assert_held(&sdev->mac_lock);
+	for (i = 0; i < ARRAY_SIZE(svif->gtk_conf); i++) {
+		int ret;
+
+		if (!svif->gtk_conf[i])
+			continue;
+		ret = sfa28_delete_gtk_locked(sdev, svif, svif->gtk_conf[i]);
+		if (ret)
+			sfa28_tx_retire_failed(sdev, ret);
+	}
+	for (i = 0; i < SFA28_MAX_PEERS; i++) {
+		struct ieee80211_sta *sta;
+		struct sfa28_sta *ssta;
+
+		sta = rcu_dereference_protected(sdev->peers[i],
+						lockdep_is_held(&sdev->mac_lock));
+		if (!sta)
+			continue;
+		ssta = (struct sfa28_sta *)sta->drv_priv;
+		if (ssta->vif_idx != svif->vif_idx)
+			continue;
+		if (ssta->assoc && sdev->assoc_sta_count)
+			sdev->assoc_sta_count--;
+		sfa28_sta_remove_locked(sdev, sta);
 	}
 }
 
@@ -89,6 +152,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		      struct ieee80211_key_conf *key)
 {
 	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
 	bool pairwise = !!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
 	struct sfa28_sta *ssta = sta ? (struct sfa28_sta *)sta->drv_priv : NULL;
 	u8 hw_slot = SFA28_KEY_IDX_NONE;
@@ -112,23 +176,19 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		return (cmd == DISABLE_KEY) ? 0 : -EIO;
 	}
 
+	if (!sfa28_vif_active(sdev, vif) ||
+	    (pairwise && (!ssta || ssta->vif_idx != svif->vif_idx))) {
+		mutex_unlock(&sdev->mac_lock);
+		return cmd == DISABLE_KEY ? 0 : -EINVAL;
+	}
+
 	if (cmd == SET_KEY) {
 		u8 key_flags = 0;
 		u8 sta_idx = SFA28_STA_IDX_NONE;
-		u8 vif_idx = 0;
-
-		if (sdev->active_vif != vif) {
-			mutex_unlock(&sdev->mac_lock);
-			return -EINVAL;
-		}
+		u8 vif_idx = svif->vif_idx;
 
 		if (pairwise) {
-			if (!sta) {
-				mutex_unlock(&sdev->mac_lock);
-				return -EINVAL;
-			}
 			sta_idx = READ_ONCE(ssta->sta_idx);
-			vif_idx = ssta->vif_idx;
 			if (sta_idx >= SFA28_MAX_PEERS) {
 				mutex_unlock(&sdev->mac_lock);
 				return -ENOENT;
@@ -139,7 +199,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		}
 
 		/* A same-slot replacement must go through DISABLE_KEY first. */
-		if (pairwise ? ssta->ptk_conf : sdev->gtk_conf[key->keyidx]) {
+		if (pairwise ? ssta->ptk_conf : svif->gtk_conf[key->keyidx]) {
 			mutex_unlock(&sdev->mac_lock);
 			return -EBUSY;
 		}
@@ -158,7 +218,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			ssta->ptk_hw_loaded = true;
 			ssta->ptk_keyidx = key->keyidx;
 		} else {
-			WRITE_ONCE(sdev->gtk_conf[key->keyidx], key);
+			WRITE_ONCE(svif->gtk_conf[key->keyidx], key);
 		}
 
 		/*
@@ -181,15 +241,11 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		if (pairwise) {
 			u8 sta_idx;
 
-			if (!sta) {
-				mutex_unlock(&sdev->mac_lock);
-				return 0;
-			}
 			sta_idx = READ_ONCE(ssta->sta_idx);
 			if (sta_idx < SFA28_MAX_PEERS && ssta->ptk_conf == key) {
 				/* Old IVs, including firmware retries, must use the old PTK. */
 				WRITE_ONCE(ssta->ptk_conf, NULL);
-				ret = sfa28_tx_drain_key(sdev, key);
+				ret = sfa28_tx_drain_key(sdev, svif->vif_idx, key);
 				if (ret)
 					goto retire_err;
 				/*
@@ -222,18 +278,8 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 						 key->keyidx, sta->addr, ret);
 				}
 			}
-		} else if (sdev->gtk_conf[key->keyidx] == key) {
-			WRITE_ONCE(sdev->gtk_conf[key->keyidx], NULL);
-			ret = sfa28_tx_drain_key(sdev, key);
-			if (ret)
-				goto retire_err;
-			ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, 0,
-						SFA28_STA_IDX_NONE, key->keyidx,
-						SFA28_KEY_CIPHER_NULL, 0,
-						NULL, 0, &hw_slot);
-			dev_info(sdev->dev,
-				 "%s: removed HW CCMP-128 GTK vif=0 slot=%u keyidx=%u (ret=%d)\n",
-				 sdev->cfg->name, hw_slot, key->keyidx, ret);
+		} else if (svif->gtk_conf[key->keyidx] == key) {
+			ret = sfa28_delete_gtk_locked(sdev, svif, key);
 		}
 retire_err:
 		if (ret)

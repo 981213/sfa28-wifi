@@ -461,7 +461,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 
 	mutex_lock(&sdev->mac_lock);
 
-	need_restart = sdev->active_vif != NULL || sdev->mon_count > 0 ||
+	need_restart = sdev->vif_active_mask || sdev->mon_count > 0 ||
 		       READ_ONCE(sdev->rx.running) ||
 		       READ_ONCE(sdev->tx.running);
 
@@ -507,13 +507,16 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	 * start -> add_interface -> config -> sta_state -> set_key -> start_ap
 	 * without invoking ops->stop() or remove_interface() first.
 	 */
-	sdev->active_vif = NULL;
-	sdev->vif_role = SFA28_VIF_ROLE_NONE;
+	sfa28_sec_clear_all_locked(sdev);
+	for (int i = 0; i < SFA28_MAX_VIFS; i++)
+		rcu_assign_pointer(sdev->vifs[i], NULL);
+	sdev->vif_active_mask = 0;
+	sdev->ap_vif_count = 0;
+	sdev->sta_vif_count = 0;
+	sdev->bcn_vif_mask = 0;
+	xchg(&sdev->tim_update_mask, 0);
 	sdev->mon_count = 0;
 	sdev->assoc_sta_count = 0;
-	sdev->beacon_enabled = false;
-	eth_zero_addr(sdev->active_bssid);
-	sfa28_sec_clear_all_locked(sdev);
 
 	/*
 	 * Reset IRAM IPC rings (preserving fw_boot_count) and advance the host

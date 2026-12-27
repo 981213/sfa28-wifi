@@ -137,8 +137,7 @@ static u32 sfa28_compute_rx_filter(struct sfa28_dev *sdev)
 {
 	u32 filter;
 
-	if (sdev->vif_role == SFA28_VIF_ROLE_NONE ||
-	    sdev->vif_role == SFA28_VIF_ROLE_MONITOR) {
+	if (!sdev->vif_active_mask) {
 		filter = SFA28_RX_FILTER_MONITOR |
 			 SFA28_RX_FILTER_ACCEPT_CONTROL |
 			 SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
@@ -148,7 +147,7 @@ static u32 sfa28_compute_rx_filter(struct sfa28_dev *sdev)
 	}
 
 	filter = 0;
-	if (sdev->vif_role == SFA28_VIF_ROLE_AP)
+	if (sdev->ap_vif_count)
 		/*
 		 * Accept wildcard-BSSID Probe Requests (BSSID=ff:ff:ff:ff:ff:ff)
 		 * while keeping ACCEPT_ALL_BEACON clear unless promiscuous.
@@ -156,6 +155,8 @@ static u32 sfa28_compute_rx_filter(struct sfa28_dev *sdev)
 		filter |= SFA28_RX_FILTER_ACCEPT_PS_POLL |
 			  SFA28_RX_FILTER_ACCEPT_PROBE_REQ |
 			  SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
+	if (hweight8(sdev->vif_active_mask) > 1)
+		filter |= SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
 	if (sdev->fif_flags & FIF_PSPOLL)
 		filter |= SFA28_RX_FILTER_ACCEPT_PS_POLL;
 	if (sdev->mon_count > 0)
@@ -188,6 +189,7 @@ static int sfa28_upload_beacon_locked(struct sfa28_dev *sdev,
 				      struct ieee80211_vif *vif,
 				      struct ieee80211_bss_conf *link_conf)
 {
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
 	struct sk_buff *skb;
 	u16 tim_offset = 0;
 	u16 tim_len = 0;
@@ -204,38 +206,45 @@ static int sfa28_upload_beacon_locked(struct sfa28_dev *sdev,
 	if (!skb)
 		return -ENOMEM;
 
-	ret = sfa28_phy_set_beacon(sdev, skb, tim_offset, tim_len, bi, dtim,
-				   sfa28_tx_beacon_rate_ctrl(sdev));
+	ret = sfa28_phy_set_beacon(sdev, svif->vif_idx, skb, tim_offset, tim_len,
+				   bi, dtim, sfa28_tx_beacon_rate_ctrl(sdev));
 	dev_kfree_skb(skb);
 	if (!ret) {
-		sdev->beacon_enabled = true;
-		sdev->beacon_int = bi;
-		sdev->dtim_period = dtim;
+		svif->beacon_enabled = true;
+		sdev->bcn_vif_mask |= BIT(svif->vif_idx);
+		svif->beacon_int = bi;
+		svif->dtim_period = dtim;
 	}
 	return ret;
 }
 
-static void sfa28_disable_beacon_locked(struct sfa28_dev *sdev)
+static void sfa28_disable_beacon_locked(struct sfa28_dev *sdev,
+					struct sfa28_vif *svif)
 {
-	if (!sdev->beacon_enabled)
+	clear_bit(svif->vif_idx, &sdev->tim_update_mask);
+	if (!svif->beacon_enabled)
 		return;
-	sdev->beacon_enabled = false;
+	svif->beacon_enabled = false;
+	sdev->bcn_vif_mask &= ~BIT(svif->vif_idx);
 	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
 	    !READ_ONCE(sdev->crashed))
-		sfa28_phy_set_beacon(sdev, NULL, 0, 0, 0, 0, 0);
+		sfa28_phy_set_beacon(sdev, svif->vif_idx, NULL, 0, 0, 0, 0, 0);
 }
 
 static void sfa28_tim_work_fn(struct work_struct *work)
 {
 	struct sfa28_dev *sdev = container_of(work, struct sfa28_dev, tim_work);
+	unsigned long pending;
+	int i;
 
 	mutex_lock(&sdev->mac_lock);
-	if (sdev->beacon_enabled && sdev->active_vif &&
-	    sdev->vif_role == SFA28_VIF_ROLE_AP &&
-	    sdev->phy_ready && !READ_ONCE(sdev->crashed) &&
-	    !READ_ONCE(sdev->closing))
-		sfa28_upload_beacon_locked(sdev, sdev->active_vif,
-					   &sdev->active_vif->bss_conf);
+	pending = xchg(&sdev->tim_update_mask, 0) & sdev->bcn_vif_mask;
+	for_each_set_bit(i, &pending, SFA28_MAX_VIFS) {
+		struct ieee80211_vif *vif = sfa28_vif_locked(sdev, i);
+
+		if (vif && sfa28_vif_priv(vif)->role == SFA28_VIF_ROLE_AP)
+			sfa28_upload_beacon_locked(sdev, vif, &vif->bss_conf);
+	}
 	mutex_unlock(&sdev->mac_lock);
 }
 
@@ -334,9 +343,15 @@ static int sfa28_ops_start(struct ieee80211_hw *hw)
 static void sfa28_ops_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
+	int i;
 
 	mutex_lock(&sdev->mac_lock);
-	sfa28_disable_beacon_locked(sdev);
+	for (i = 0; i < SFA28_MAX_VIFS; i++) {
+		struct ieee80211_vif *vif = sfa28_vif_locked(sdev, i);
+
+		if (vif && (sdev->bcn_vif_mask & BIT(i)))
+			sfa28_disable_beacon_locked(sdev, sfa28_vif_priv(vif));
+	}
 	mutex_unlock(&sdev->mac_lock);
 	cancel_work_sync(&sdev->tim_work);
 
@@ -359,56 +374,107 @@ static u8 sfa28_iftype_to_role(enum nl80211_iftype type)
 	}
 }
 
+static int sfa28_set_role_locked(struct sfa28_dev *sdev, struct ieee80211_vif *vif,
+				 u8 role)
+{
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
+	bool active = sfa28_vif_active(sdev, vif);
+	bool monitor = svif->role == SFA28_VIF_ROLE_MONITOR;
+	bool data = role == SFA28_VIF_ROLE_AP || role == SFA28_VIF_ROLE_STA;
+	bool ready = sdev->phy_ready && !READ_ONCE(sdev->crashed) &&
+		     !READ_ONCE(sdev->recovering);
+	u8 idx = svif->vif_idx;
+	int ret = 0;
+
+	if (!ready && role != SFA28_VIF_ROLE_NONE)
+		return -EIO;
+	if (role == svif->role)
+		return 0;
+	if (role == SFA28_VIF_ROLE_STA && sdev->sta_vif_count)
+		return -EBUSY;
+	if (data && !active) {
+		idx = ffz(sdev->vif_active_mask);
+		if (idx >= SFA28_MAX_VIFS)
+			return -ENOSPC;
+	}
+
+	if (active) {
+		sfa28_disable_beacon_locked(sdev, svif);
+		rcu_assign_pointer(sdev->vifs[idx], NULL);
+		sfa28_sec_clear_vif_locked(sdev, vif);
+	}
+
+	if (ready) {
+		if (data)
+			ret = sfa28_phy_set_vif(sdev, idx, role, vif->addr, NULL);
+		else if (active)
+			ret = sfa28_phy_set_vif(sdev, idx, SFA28_VIF_ROLE_NONE,
+						sdev->mac_addr, NULL);
+		else if (!sdev->vif_active_mask &&
+			 (role == SFA28_VIF_ROLE_MONITOR || sdev->mon_count == 1))
+			ret = sfa28_phy_set_vif(sdev, 0, role, vif->addr, NULL);
+	}
+	if (ret && role != SFA28_VIF_ROLE_NONE) {
+		if (active)
+			rcu_assign_pointer(sdev->vifs[idx], vif);
+		return ret;
+	}
+
+	if (active) {
+		sdev->vif_active_mask &= ~BIT(idx);
+		if (svif->role == SFA28_VIF_ROLE_AP)
+			sdev->ap_vif_count--;
+		else
+			sdev->sta_vif_count--;
+		/* A role change reuses drv_priv while RX may still see the old role. */
+		if (role != SFA28_VIF_ROLE_NONE)
+			synchronize_rcu();
+	} else if (monitor && sdev->mon_count) {
+		sdev->mon_count--;
+	}
+
+	if (role != SFA28_VIF_ROLE_NONE) {
+		memset(svif, 0, sizeof(*svif));
+		svif->role = role;
+		svif->vif_idx = data ? idx : SFA28_VIF_IDX_NONE;
+		svif->beacon_int = 100;
+		svif->dtim_period = 1;
+	}
+	if (data) {
+		if (role == SFA28_VIF_ROLE_AP) {
+			ether_addr_copy(svif->bssid, vif->addr);
+			sdev->ap_vif_count++;
+		} else {
+			sdev->sta_vif_count++;
+		}
+		sdev->vif_active_mask |= BIT(idx);
+		rcu_assign_pointer(sdev->vifs[idx], vif);
+	} else {
+		if (role == SFA28_VIF_ROLE_MONITOR)
+			sdev->mon_count++;
+		if (ready && active && !sdev->vif_active_mask && sdev->mon_count)
+			sfa28_phy_set_vif(sdev, 0, SFA28_VIF_ROLE_MONITOR,
+					  sdev->mac_addr, NULL);
+	}
+	sfa28_apply_rx_filter_locked(sdev);
+	return ret;
+}
+
 static int sfa28_ops_add_interface(struct ieee80211_hw *hw,
 				   struct ieee80211_vif *vif)
 {
-	struct sfa28_mac_priv *priv = hw->priv;
-	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
 	u8 role = sfa28_iftype_to_role(vif->type);
-	int ret = 0;
+	int ret;
 
 	if (role == SFA28_VIF_ROLE_NONE)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&sdev->mac_lock);
-	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
-	    READ_ONCE(sdev->recovering)) {
-		mutex_unlock(&sdev->mac_lock);
-		return -EIO;
-	}
-
-	if (vif->type == NL80211_IFTYPE_MONITOR) {
-		if (!sdev->active_vif) {
-			ret = sfa28_phy_set_vif(sdev, SFA28_VIF_ROLE_MONITOR,
-						vif->addr, NULL);
-			if (ret) {
-				mutex_unlock(&sdev->mac_lock);
-				return ret;
-			}
-			sdev->vif_role = SFA28_VIF_ROLE_MONITOR;
-		}
-		sdev->mon_count++;
-		sfa28_apply_rx_filter_locked(sdev);
-		mutex_unlock(&sdev->mac_lock);
-		return 0;
-	}
-
-	/* Slice 5 allows one active non-monitor VIF (STA or AP). */
-	if (sdev->active_vif) {
-		mutex_unlock(&sdev->mac_lock);
-		return -EBUSY;
-	}
-
-	ret = sfa28_phy_set_vif(sdev, role, vif->addr, NULL);
-	if (!ret) {
-		sdev->active_vif = vif;
-		sdev->vif_role = role;
-		if (role == SFA28_VIF_ROLE_AP)
-			memcpy(sdev->active_bssid, vif->addr, ETH_ALEN);
-		else
-			eth_zero_addr(sdev->active_bssid);
-		sfa28_apply_rx_filter_locked(sdev);
-	}
+	svif->vif_idx = SFA28_VIF_IDX_NONE;
+	svif->role = SFA28_VIF_ROLE_NONE;
+	ret = sfa28_set_role_locked(sdev, vif, role);
 	mutex_unlock(&sdev->mac_lock);
 	return ret;
 }
@@ -416,104 +482,31 @@ static int sfa28_ops_add_interface(struct ieee80211_hw *hw,
 static void sfa28_ops_remove_interface(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif)
 {
-	struct sfa28_mac_priv *priv = hw->priv;
-	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
 
 	mutex_lock(&sdev->mac_lock);
-	if (vif->type == NL80211_IFTYPE_MONITOR) {
-		if (sdev->mon_count > 0)
-			sdev->mon_count--;
-		if (!sdev->active_vif && sdev->mon_count == 0) {
-			sdev->vif_role = SFA28_VIF_ROLE_NONE;
-			if (sdev->phy_ready && !READ_ONCE(sdev->crashed))
-				sfa28_phy_set_vif(sdev, SFA28_VIF_ROLE_NONE,
-						  sdev->mac_addr, NULL);
-		}
-		sfa28_apply_rx_filter_locked(sdev);
-		mutex_unlock(&sdev->mac_lock);
-		return;
-	}
-
-	if (sdev->active_vif == vif) {
-		sfa28_disable_beacon_locked(sdev);
-		sfa28_sec_clear_all_locked(sdev);
-		sdev->active_vif = NULL;
-		sdev->assoc_sta_count = 0;
-		eth_zero_addr(sdev->active_bssid);
-		sdev->vif_role = sdev->mon_count > 0 ?
-				 SFA28_VIF_ROLE_MONITOR : SFA28_VIF_ROLE_NONE;
-		if (sdev->phy_ready && !READ_ONCE(sdev->crashed)) {
-			sfa28_phy_set_vif(sdev, sdev->vif_role,
-					  sdev->mac_addr, NULL);
-			sfa28_apply_rx_filter_locked(sdev);
-		}
-	}
+	sfa28_set_role_locked(sdev, vif, SFA28_VIF_ROLE_NONE);
 	mutex_unlock(&sdev->mac_lock);
-	cancel_work_sync(&sdev->tim_work);
+	synchronize_rcu();
+	svif->vif_idx = SFA28_VIF_IDX_NONE;
+	svif->role = SFA28_VIF_ROLE_NONE;
 }
 
 static int sfa28_ops_change_interface(struct ieee80211_hw *hw,
 				      struct ieee80211_vif *vif,
 				      enum nl80211_iftype new_type, bool p2p)
 {
-	struct sfa28_mac_priv *priv = hw->priv;
-	struct sfa28_dev *sdev = priv->sdev;
-	u8 new_role = sfa28_iftype_to_role(new_type);
+	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
+	u8 role = sfa28_iftype_to_role(new_type);
 	int ret;
 
-	if (p2p || new_role == SFA28_VIF_ROLE_NONE)
+	if (p2p || role == SFA28_VIF_ROLE_NONE)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&sdev->mac_lock);
-	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
-	    READ_ONCE(sdev->recovering)) {
-		mutex_unlock(&sdev->mac_lock);
-		return -EIO;
-	}
-
-	struct ieee80211_vif *new_active_vif = sdev->active_vif;
-	u32 new_mon_count = sdev->mon_count;
-	bool need_bcn_stop = false;
-
-	if (vif->type != NL80211_IFTYPE_MONITOR &&
-	    new_type == NL80211_IFTYPE_MONITOR) {
-		need_bcn_stop = true;
-		if (new_active_vif == vif)
-			new_active_vif = NULL;
-		new_mon_count++;
-	} else if (vif->type == NL80211_IFTYPE_MONITOR &&
-		   new_type != NL80211_IFTYPE_MONITOR) {
-		if (sdev->active_vif) {
-			mutex_unlock(&sdev->mac_lock);
-			return -EBUSY;
-		}
-		if (new_mon_count > 0)
-			new_mon_count--;
-		new_active_vif = vif;
-	} else {
-		if (new_role != SFA28_VIF_ROLE_AP)
-			need_bcn_stop = true;
-	}
-
-	if (need_bcn_stop)
-		sfa28_disable_beacon_locked(sdev);
-	if (vif->type != new_type)
-		sfa28_sec_clear_all_locked(sdev);
-
-	ret = sfa28_phy_set_vif(sdev, new_role, vif->addr, NULL);
-	if (!ret) {
-		sdev->active_vif = new_active_vif;
-		sdev->mon_count = new_mon_count;
-		sdev->vif_role = new_role;
-		if (new_role == SFA28_VIF_ROLE_AP)
-			memcpy(sdev->active_bssid, vif->addr, ETH_ALEN);
-		else if (new_role != SFA28_VIF_ROLE_STA)
-			eth_zero_addr(sdev->active_bssid);
-		sfa28_apply_rx_filter_locked(sdev);
-	}
+	ret = sfa28_set_role_locked(sdev, vif, role);
 	mutex_unlock(&sdev->mac_lock);
-	if (need_bcn_stop)
-		cancel_work_sync(&sdev->tim_work);
 	return ret;
 }
 
@@ -523,6 +516,7 @@ static void sfa28_ops_vif_cfg_changed(struct ieee80211_hw *hw,
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
 	struct sfa28_set_bss_info_req req;
 	u32 chg = 0;
 
@@ -543,8 +537,16 @@ static void sfa28_ops_vif_cfg_changed(struct ieee80211_hw *hw,
 	req.changed_mask = cpu_to_le32(chg);
 	mutex_lock(&sdev->mac_lock);
 	if (sdev->phy_ready && !READ_ONCE(sdev->crashed) &&
-	    sdev->active_vif == vif)
+	    sfa28_vif_active(sdev, vif)) {
+		req.vif_idx = svif->vif_idx;
+		svif->assoc = vif->cfg.assoc;
+		svif->aid = le16_to_cpu(req.aid);
+		if (svif->use_short_preamble)
+			req.flags |= SFA28_BSS_FLAG_SHORT_PREAMBLE;
+		if (svif->use_cts_prot)
+			req.flags |= SFA28_BSS_FLAG_CTS_PROT;
 		sfa28_phy_set_bss_info(sdev, &req);
+	}
 	mutex_unlock(&sdev->mac_lock);
 }
 
@@ -555,6 +557,7 @@ static void sfa28_ops_link_info_changed(struct ieee80211_hw *hw,
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
 	struct sfa28_set_bss_info_req req;
 	u32 chg = 0;
 
@@ -606,23 +609,26 @@ static void sfa28_ops_link_info_changed(struct ieee80211_hw *hw,
 
 	mutex_lock(&sdev->mac_lock);
 	if (!sdev->phy_ready || READ_ONCE(sdev->crashed) ||
-	    sdev->active_vif != vif) {
+	    !sfa28_vif_active(sdev, vif)) {
 		mutex_unlock(&sdev->mac_lock);
 		return;
 	}
 
-	if (changed & BSS_CHANGED_BSSID) {
-		if (info->bssid)
-			memcpy(sdev->active_bssid, info->bssid, ETH_ALEN);
-		else
-			eth_zero_addr(sdev->active_bssid);
-	}
+	req.vif_idx = svif->vif_idx;
+	if (changed & BSS_CHANGED_BSSID)
+		ether_addr_copy(svif->bssid, req.bssid);
+	if (changed & BSS_CHANGED_BASIC_RATES)
+		svif->basic_rates_mask = le16_to_cpu(req.basic_rates_mask);
+	if (changed & BSS_CHANGED_BEACON_INT)
+		svif->beacon_int = le16_to_cpu(req.beacon_int);
+	if (changed & BSS_CHANGED_BEACON_INFO)
+		svif->dtim_period = req.dtim_period;
 	if (changed & BSS_CHANGED_ERP_SLOT)
-		sdev->use_short_slot = info->use_short_slot;
+		svif->use_short_slot = info->use_short_slot;
 	if (changed & BSS_CHANGED_ERP_PREAMBLE)
-		sdev->use_short_preamble = info->use_short_preamble;
+		svif->use_short_preamble = info->use_short_preamble;
 	if (changed & BSS_CHANGED_ERP_CTS_PROT)
-		sdev->use_cts_prot = info->use_cts_prot;
+		svif->use_cts_prot = info->use_cts_prot;
 
 	if (chg) {
 		req.changed_mask = cpu_to_le32(chg);
@@ -634,7 +640,7 @@ static void sfa28_ops_link_info_changed(struct ieee80211_hw *hw,
 		if (info->enable_beacon)
 			sfa28_upload_beacon_locked(sdev, vif, info);
 		else
-			sfa28_disable_beacon_locked(sdev);
+			sfa28_disable_beacon_locked(sdev, svif);
 	}
 	mutex_unlock(&sdev->mac_lock);
 }
@@ -649,7 +655,7 @@ static int sfa28_ops_start_ap(struct ieee80211_hw *hw,
 
 	mutex_lock(&sdev->mac_lock);
 	if (!sdev->phy_ready || READ_ONCE(sdev->crashed) ||
-	    sdev->active_vif != vif) {
+	    !sfa28_vif_active(sdev, vif)) {
 		mutex_unlock(&sdev->mac_lock);
 		return -EIO;
 	}
@@ -666,10 +672,9 @@ static void sfa28_ops_stop_ap(struct ieee80211_hw *hw,
 	struct sfa28_dev *sdev = priv->sdev;
 
 	mutex_lock(&sdev->mac_lock);
-	if (sdev->active_vif == vif)
-		sfa28_disable_beacon_locked(sdev);
+	if (sfa28_vif_active(sdev, vif))
+		sfa28_disable_beacon_locked(sdev, sfa28_vif_priv(vif));
 	mutex_unlock(&sdev->mac_lock);
-	cancel_work_sync(&sdev->tim_work);
 }
 
 static int sfa28_ops_conf_tx(struct ieee80211_hw *hw,
@@ -783,6 +788,7 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 				enum ieee80211_sta_state new_state)
 {
 	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	struct sfa28_vif *svif = sfa28_vif_priv(vif);
 	struct sfa28_sta_add_req req;
 	u16 pflags;
 	u32 max_ampdu;
@@ -794,7 +800,7 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 	sfa28_tx_reset_sta_txqs(sdev, sta);
 	sfa28_rx_ba_stop_sta(sdev, sta);
 	WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
-	ssta->vif_idx = 0;
+	WRITE_ONCE(ssta->vif_idx, SFA28_VIF_IDX_NONE);
 	ssta->ptk_keyidx = 0;
 	ssta->rx_key_gen = 0;
 	ssta->rx_ccmp_pn_valid = 0;
@@ -811,13 +817,14 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 
 	if (!sdev->phy_ready || READ_ONCE(sdev->crashed))
 		return -EIO;
-	if (sdev->active_vif != vif)
+	if (!sfa28_vif_active(sdev, vif))
 		return -EINVAL;
 
 	sfa28_fill_peer_caps(sta, new_state, &pflags, &max_ampdu,
 			     &spacing, &max_bw, &rx_nss);
 	memset(&req, 0, sizeof(req));
-	req.vif_idx = 0;
+	WRITE_ONCE(ssta->vif_idx, svif->vif_idx);
+	req.vif_idx = svif->vif_idx;
 	req.min_mpdu_spacing = spacing;
 	req.max_bw = max_bw;
 	req.rx_nss = rx_nss;
@@ -877,8 +884,7 @@ static int sfa28_sta_update_locked(struct sfa28_dev *sdev,
 	return sfa28_phy_sta_update(sdev, &req);
 }
 
-static bool sfa28_sta_remove_locked(struct sfa28_dev *sdev,
-				    struct ieee80211_sta *sta)
+bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 {
 	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
 	u8 sta_idx = READ_ONCE(ssta->sta_idx);
@@ -907,6 +913,7 @@ static bool sfa28_sta_remove_locked(struct sfa28_dev *sdev,
 	sfa28_tx_reset_sta_txqs(sdev, sta);
 	sfa28_rx_ba_stop_sta(sdev, sta);
 	WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
+	WRITE_ONCE(ssta->vif_idx, SFA28_VIF_IDX_NONE);
 	WRITE_ONCE(ssta->assoc, false);
 	ssta->decap_offload = false;
 	WRITE_ONCE(ssta->use_4addr, false);
@@ -993,10 +1000,14 @@ static int sfa28_ops_set_tim(struct ieee80211_hw *hw,
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 	struct sfa28_dev *sdev = priv->sdev;
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	u8 idx = READ_ONCE(ssta->vif_idx);
 
-	/* Atomic context: defer Beacon TIM template refresh to process workqueue. */
-	if (!READ_ONCE(sdev->closing) && !READ_ONCE(sdev->crashed))
+	if (idx < SFA28_MAX_VIFS && !READ_ONCE(sdev->closing) &&
+	    !READ_ONCE(sdev->crashed)) {
+		set_bit(idx, &sdev->tim_update_mask);
 		schedule_work(&sdev->tim_work);
+	}
 	return 0;
 }
 
@@ -1457,19 +1468,33 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.switch_vif_chanctx = ieee80211_emulate_switch_vif_chanctx,
 };
 
+static const struct ieee80211_iface_limit sfa28_iface_limits[] = {
+	{ .max = SFA28_MAX_VIFS, .types = BIT(NL80211_IFTYPE_AP) },
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
+};
+
+static const struct ieee80211_iface_combination sfa28_iface_combination = {
+	.limits = sfa28_iface_limits,
+	.n_limits = ARRAY_SIZE(sfa28_iface_limits),
+	.max_interfaces = SFA28_MAX_VIFS,
+	.num_different_channels = 1,
+	.beacon_int_infra_match = true,
+};
+
 int sfa28_mac80211_register(struct sfa28_dev *sdev)
 {
 	struct ieee80211_hw *hw;
 	struct sfa28_mac_priv *priv;
 	struct ieee80211_supported_band *sband;
 	struct ieee80211_channel *chans;
-	int ret;
+	static const u8 global_xor[] = { 0, 2, 6, 10 };
+	static const u8 local_xor[] = { 0, 4, 8, 12 };
+	const u8 *addr_xor = is_local_ether_addr(sdev->mac_addr) ?
+			     local_xor : global_xor;
+	int ret, i;
 
 	INIT_WORK(&sdev->tim_work, sfa28_tim_work_fn);
 	sfa28_sec_init(sdev);
-	sdev->vif_role = SFA28_VIF_ROLE_NONE;
-	sdev->beacon_int = 100;
-	sdev->dtim_period = 1;
 
 	hw = ieee80211_alloc_hw(sizeof(*priv), &sfa28_mac80211_ops);
 	if (!hw)
@@ -1482,6 +1507,17 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	SET_IEEE80211_DEV(hw, sdev->dev);
 	SET_IEEE80211_PERM_ADDR(hw, sdev->mac_addr);
 
+	/* Match OpenWrt MAC allocation and preserve an existing local bit. */
+	hw->wiphy->addr_mask[0] = 0x0e;
+	for (i = 0; i < SFA28_MAX_VIFS; i++) {
+		ether_addr_copy(sdev->addresses[i].addr, sdev->mac_addr);
+		sdev->addresses[i].addr[0] ^= addr_xor[i];
+	}
+	hw->wiphy->addresses = sdev->addresses;
+	hw->wiphy->n_addresses = SFA28_MAX_VIFS;
+	hw->wiphy->iface_combinations = &sfa28_iface_combination;
+	hw->wiphy->n_iface_combinations = 1;
+	hw->vif_data_size = sizeof(struct sfa28_vif);
 	hw->queues = 4;
 	hw->max_rates = 4;
 	hw->max_rate_tries = 7;

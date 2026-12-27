@@ -401,13 +401,13 @@ int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 	return 0;
 }
 
-int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 role, const u8 *mac_addr,
-		      const u8 *mac_mask)
+int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 vif_idx, u8 role,
+		      const u8 *mac_addr, const u8 *mac_mask)
 {
 	struct sfa28_set_vif_req req;
 
 	memset(&req, 0, sizeof(req));
-	req.vif_idx = 0;
+	req.vif_idx = vif_idx;
 	req.role = role;
 	memcpy(req.mac_addr, mac_addr ? mac_addr : sdev->mac_addr, ETH_ALEN);
 	if (mac_mask)
@@ -440,14 +440,15 @@ int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
 			      NULL, 0);
 }
 
-int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
+int sfa28_phy_set_beacon(struct sfa28_dev *sdev, u8 vif_idx,
+			 const struct sk_buff *skb,
 			 u16 tim_offset, u16 tim_len, u16 beacon_int,
 			 u8 dtim_period, u32 rate_ctrl)
 {
 	struct sfa28_set_beacon_req req;
 
 	memset(&req, 0, sizeof(req));
-	req.vif_idx = 0;
+	req.vif_idx = vif_idx;
 	if (!skb) {
 		req.enable = 0;
 		return sfa28_rpc_exec(sdev, SFA28_CMD_SET_BEACON,
