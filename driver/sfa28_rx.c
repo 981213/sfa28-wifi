@@ -273,6 +273,20 @@ void sfa28_rx_reset_prof(struct sfa28_dev *sdev)
 	rx->prof_napi_resched_race = 0;
 }
 
+struct sfa28_rx_airtime {
+	struct ieee80211_sta *sta;
+	u32 usec;
+	u8 tid;
+};
+
+static void sfa28_rx_flush_airtime(struct sfa28_rx_airtime *batch)
+{
+	if (batch->usec) {
+		ieee80211_sta_register_airtime(batch->sta, batch->tid, 0, batch->usec);
+		batch->usec = 0;
+	}
+}
+
 /*
  * Account RX airtime for associated STAs.
  *
@@ -287,7 +301,8 @@ static inline void sfa28_rx_account_airtime(struct sfa28_dev *sdev,
 					    const struct sfa28_sta *ssta,
 					    struct sk_buff *skb, u8 tid,
 					    bool is_amsdu_sub,
-					    bool is_amsdu_last)
+					    bool is_amsdu_last,
+					    struct sfa28_rx_airtime *batch)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 	struct ieee80211_rx_status *st = IEEE80211_SKB_RXCB(skb);
@@ -330,14 +345,20 @@ static inline void sfa28_rx_account_airtime(struct sfa28_dev *sdev,
 	}
 
 	if (likely(airtime > 0)) {
-		ieee80211_sta_register_airtime(pubsta, tid, 0, airtime);
+		if (batch->sta != pubsta || batch->tid != tid) {
+			sfa28_rx_flush_airtime(batch);
+			batch->sta = pubsta;
+			batch->tid = tid;
+		}
+		batch->usec += airtime;
 		rx->host_rx_airtime_us += airtime;
 	}
 }
 
 static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 				   const struct sfa28_rx_done_desc *desc,
-				   struct list_head *rx_list)
+				   struct list_head *rx_list,
+				   struct sfa28_rx_airtime *batch)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 	u8 sta_idx = desc->sta_idx;
@@ -360,12 +381,10 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 	rx->host_rx_packets++;
 	rx->host_rx_bytes += skb->len;
 
-	rcu_read_lock();
 	if (likely(sta_idx < SFA28_MAX_PEERS && !READ_ONCE(sdev->mon_count)))
 		pubsta = rcu_dereference(sdev->peers[sta_idx]);
 
 	if (unlikely(!pubsta)) {
-		rcu_read_unlock();
 		dev_kfree_skb_any(skb);
 		return;
 	}
@@ -374,14 +393,13 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 	ssta = (struct sfa28_sta *)pubsta->drv_priv;
 	/* An in-flight completion can predate a change of address mode. */
 	if (unlikely(!!(sn_tid & SFA28_RX_QOS_4ADDR) != READ_ONCE(ssta->use_4addr))) {
-		rcu_read_unlock();
 		dev_kfree_skb_any(skb);
 		return;
 	}
 	if (sn_tid & SFA28_RX_QOS_4ADDR)
 		rx->host_rx_decap_4addr++;
 	sfa28_rx_account_airtime(sdev, pubsta, ssta, skb, tid & 0x07U,
-				 is_amsdu_sub, is_amsdu_last);
+				 is_amsdu_sub, is_amsdu_last, batch);
 	if (unlikely(ssta->ps_sleeping) && sdev->vif_role == SFA28_VIF_ROLE_AP) {
 		ssta->ps_sleeping = false;
 		ieee80211_sta_ps_transition(pubsta, false);
@@ -391,7 +409,6 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 	if (has_pn && unlikely(!sfa28_rx_sync_key_gen_locked(rx, ssta, key_gen))) {
 		spin_unlock(&rx->ba_lock);
 		dev_kfree_skb_any(skb);
-		rcu_read_unlock();
 		return;
 	}
 
@@ -436,7 +453,6 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 			ieee80211_rx_list(sdev->hw, pubsta, skb, rx_list);
 		else
 			dev_kfree_skb_any(skb);
-		rcu_read_unlock();
 		return;
 	}
 
@@ -444,7 +460,6 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 				   is_amsdu_sub, is_amsdu_last, has_pn, pn,
 				   rx_list);
 	spin_unlock(&rx->ba_lock);
-	rcu_read_unlock();
 }
 
 static bool sfa28_rx_raw_extract_ccmp_pn(struct sk_buff *skb,
@@ -481,7 +496,8 @@ static bool sfa28_rx_raw_extract_ccmp_pn(struct sk_buff *skb,
 
 static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 				 u8 sta_idx, u16 rx_flags,
-				 struct list_head *rx_list)
+				 struct list_head *rx_list,
+				 struct sfa28_rx_airtime *batch)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 	struct ieee80211_sta *pubsta = NULL;
@@ -490,7 +506,6 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 	rx->host_rx_packets++;
 	rx->host_rx_bytes += skb->len;
 
-	rcu_read_lock();
 	if (sta_idx < SFA28_MAX_PEERS && !READ_ONCE(sdev->mon_count)) {
 		pubsta = rcu_dereference(sdev->peers[sta_idx]);
 		/*
@@ -552,14 +567,13 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 				rx_tid = 0;
 
 			sfa28_rx_account_airtime(sdev, pubsta, ssta, skb,
-						 rx_tid, false, false);
+						 rx_tid, false, false, batch);
 
 			if (sdev->vif_role == SFA28_VIF_ROLE_AP) {
 				if (unlikely(ieee80211_is_pspoll(fc))) {
 					if (ssta->ps_sleeping)
 						ieee80211_sta_pspoll(pubsta);
 					dev_kfree_skb_any(skb);
-					rcu_read_unlock();
 					return;
 				}
 				if (!ieee80211_has_morefrags(fc) &&
@@ -609,7 +623,6 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 								rx, ssta, key_gen))) {
 							spin_unlock(&rx->ba_lock);
 							dev_kfree_skb_any(skb);
-							rcu_read_unlock();
 							return;
 						}
 						/* Keep IV intact for mac80211 to strip. */
@@ -654,7 +667,6 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 	}
 	if (!delivered)
 		ieee80211_rx_list(sdev->hw, pubsta, skb, rx_list);
-	rcu_read_unlock();
 }
 
 static void sfa28_rx_deliver_list(struct napi_struct *napi, struct list_head *list)
@@ -739,6 +751,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
 	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
+	struct sfa28_rx_airtime batch = {};
 	LIST_HEAD(rx_list);
 	int tx_done = 0;
 	int rx_done, i;
@@ -779,6 +792,8 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	if (rx_done)
 		sfa28_rx_prepare(sdev, rx->reap_buf, rx->frag_skb || rx->frag_drop);
 
+	/* Keep each station alive from lookup through the last airtime flush. */
+	rcu_read_lock();
 	for (i = 0; i < rx_done; i++) {
 		const struct sfa28_rx_completion *done = &rx->reap_buf[i];
 		const struct sfa28_rx_slot *slot = &done->buf;
@@ -830,7 +845,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 					rx->frag_skb = NULL;
 					rx->host_rx_multi_frag++;
 					sfa28_rx_deliver_skb(sdev, skb, sta_idx,
-							     rx_flags, &rx_list);
+							     rx_flags, &rx_list, &batch);
 				}
 			}
 		} else if (unlikely(seg_len == 0 || seg_len > rx->payload_cap ||
@@ -863,7 +878,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 							     IEEE80211_SKB_RXCB(skb),
 							     desc);
 					sfa28_rx_deliver_decap(sdev, skb, desc,
-							       &rx_list);
+							       &rx_list, &batch);
 				} else {
 					skb_reserve(skb, SFA28_RX_HEADROOM);
 					skb_put(skb, seg_len);
@@ -879,12 +894,14 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 						sfa28_rx_deliver_skb(
 							sdev, skb, desc->sta_idx,
 							le16_to_cpu(desc->rx_flags),
-							&rx_list);
+							&rx_list, &batch);
 					}
 				}
 			}
 		}
 	}
+	sfa28_rx_flush_airtime(&batch);
+	rcu_read_unlock();
 
 	sfa28_rx_ba_flush_expired(sdev, &rx_list);
 	sfa28_rx_deliver_list(napi, &rx_list);
