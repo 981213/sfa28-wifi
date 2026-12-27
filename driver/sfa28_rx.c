@@ -677,13 +677,71 @@ static void sfa28_rx_deliver_list(struct napi_struct *napi, struct list_head *li
 	}
 }
 
+static int sfa28_rx_reap(struct sfa28_dev *sdev, int budget)
+{
+	struct sfa28_rx_ring *rx = &sdev->rx;
+	int n = 0;
+
+	budget = min(budget, SFA28_RX_NAPI_BUDGET);
+	while (n < budget && rx->reap_idx != rx->refill_idx) {
+		u32 idx = rx->reap_idx;
+		struct sfa28_rx_slot *slot = &rx->slots[idx & (SFA28_RX_RING_SIZE - 1)];
+		u32 off = rx_ring_slot_off(idx);
+		u32 flags;
+
+		off += offsetof(struct sfa28_rx_ring_desc, len_flags);
+		flags = sfa28_iram_rd32(sdev, off);
+		if (flags & SFA28_RX_RING_OWN_FW)
+			break;
+		/* Observe firmware DMA writes after ownership transfers. */
+		rmb();
+
+		rx->reap_buf[n].buf = *slot;
+		rx->reap_buf[n++].len_flags = flags;
+		slot->page = NULL;
+		slot->dma = 0;
+		rx->reap_idx = idx + 1;
+	}
+
+	/* Return slots before touching DDR payloads or entering mac80211. */
+	if (n)
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
+				rx->reap_idx);
+	if (sfa28_rx_refill_ring(sdev))
+		sfa28_ipc_trigger_rx_refill(sdev);
+
+	return n;
+}
+
+static void sfa28_rx_prepare(struct sfa28_dev *sdev,
+			     const struct sfa28_rx_completion *done, bool cont)
+{
+	const struct sfa28_rx_slot *buf = &done->buf;
+	u32 len = done->len_flags & SFA28_RX_RING_LEN_MASK;
+	void *va;
+
+	if (unlikely(!buf->page || !len ||
+		     len > (cont ? sdev->rx.cont_cap : sdev->rx.payload_cap) ||
+		     (done->len_flags & SFA28_RX_RING_FLAG_TRUNCATED)))
+		return;
+
+	/* Continuations start at offset zero without an RX descriptor. */
+	if (!cont)
+		len += SFA28_RX_HEADROOM;
+	dma_sync_single_for_cpu(sdev->dev, buf->dma, len, DMA_FROM_DEVICE);
+	va = page_address(buf->page) + buf->offset;
+	prefetch(va);
+	if (!cont)
+		net_prefetch(va + SFA28_RX_HEADROOM - ETH_HLEN);
+}
+
 static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
 	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
 	LIST_HEAD(rx_list);
 	int tx_done = 0;
-	int rx_done = 0;
+	int rx_done, i;
 	int work_done;
 
 	if (unlikely(!budget))
@@ -717,33 +775,20 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		return tx_done;
 	}
 
-	while (rx_done < budget && rx->reap_idx != rx->refill_idx) {
-		u32 idx = rx->reap_idx;
-		u32 slot_idx = idx & (SFA28_RX_RING_SIZE - 1);
-		u32 off = rx_ring_slot_off(idx);
-		u32 len_flags;
-		struct sfa28_rx_slot *slot;
-		struct page *page;
-		dma_addr_t dma;
-		u16 seg_len;
-		bool more, trunc;
+	rx_done = sfa28_rx_reap(sdev, budget);
+	if (rx_done)
+		sfa28_rx_prepare(sdev, rx->reap_buf, rx->frag_skb || rx->frag_drop);
 
-		len_flags = sfa28_iram_rd32(sdev,
-				      off + offsetof(struct sfa28_rx_ring_desc, len_flags));
-		if (len_flags & SFA28_RX_RING_OWN_FW)
-			break;
-		rmb();
+	for (i = 0; i < rx_done; i++) {
+		const struct sfa28_rx_completion *done = &rx->reap_buf[i];
+		const struct sfa28_rx_slot *slot = &done->buf;
+		struct page *page = slot->page;
+		u16 seg_len = done->len_flags & SFA28_RX_RING_LEN_MASK;
+		bool more = done->len_flags & SFA28_RX_RING_FLAG_MORE;
+		bool trunc = done->len_flags & SFA28_RX_RING_FLAG_TRUNCATED;
 
-		slot = &rx->slots[slot_idx];
-		page = slot->page;
-		dma = slot->dma;
-		slot->page = NULL;
-		slot->dma = 0;
-		rx->reap_idx = idx + 1;
-
-		seg_len = (u16)(len_flags & SFA28_RX_RING_LEN_MASK);
-		more = !!(len_flags & SFA28_RX_RING_FLAG_MORE);
-		trunc = !!(len_flags & SFA28_RX_RING_FLAG_TRUNCATED);
+		if (i + 1 < rx_done)
+			sfa28_rx_prepare(sdev, done + 1, more);
 
 		if (unlikely(!page)) {
 			rx->host_rx_bad_id++;
@@ -759,7 +804,6 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			page_pool_recycle_direct(rx->pool, page);
 			if (!more)
 				rx->frag_drop = false;
-			rx_done++;
 			continue;
 		}
 
@@ -774,8 +818,6 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 				rx->frag_skb = NULL;
 				rx->frag_drop = more;
 			} else {
-				dma_sync_single_for_cpu(sdev->dev, dma, seg_len,
-							DMA_FROM_DEVICE);
 				skb_add_rx_frag(rx->frag_skb,
 						skb_shinfo(rx->frag_skb)->nr_frags,
 						page, slot->offset, seg_len,
@@ -801,13 +843,6 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			struct sk_buff *skb;
 			void *va = page_address(page) + slot->offset;
 			bool is_decap;
-
-			/* Single DMA cache sync covering RxDoneDesc + ethhdr + payload. */
-			dma_sync_single_for_cpu(sdev->dev, dma,
-						SFA28_RX_HEADROOM + seg_len,
-						DMA_FROM_DEVICE);
-			prefetch(va);
-			net_prefetch(va + SFA28_RX_HEADROOM - ETH_HLEN);
 
 			/* The descriptor stays in skb headroom until delivery. */
 			desc = va;
@@ -849,25 +884,9 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 				}
 			}
 		}
-
-		rx_done++;
 	}
 
 	sfa28_rx_ba_flush_expired(sdev, &rx_list);
-
-	/*
-	 * Refill the IRAM RX ring and notify firmware BEFORE handing the batch
-	 * to the network stack (br_forward -> stmmac_xmit) so M6251 immediately
-	 * gets fresh buffers for the next A-MPDU burst while CPU 3 forwards.
-	 */
-	if (rx_done > 0) {
-		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
-			  rx->reap_idx);
-	}
-
-	if (sfa28_rx_refill_ring(sdev) > 0)
-		sfa28_ipc_trigger_rx_refill(sdev);
-
 	sfa28_rx_deliver_list(napi, &rx_list);
 
 	/*
@@ -960,7 +979,8 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 	if (!rx->napi_dev)
 		return -ENOMEM;
 
-	netif_napi_add_weight(rx->napi_dev, &rx->napi, sfa28_rx_napi_poll, 64);
+	netif_napi_add_weight(rx->napi_dev, &rx->napi, sfa28_rx_napi_poll,
+			      SFA28_RX_NAPI_BUDGET);
 
 	pp_params.napi = &rx->napi;
 	rx->pool = page_pool_create(&pp_params);

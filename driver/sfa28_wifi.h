@@ -169,12 +169,20 @@ struct sfa28_rx_slot {
 	dma_addr_t dma;
 };
 
+#define SFA28_RX_NAPI_BUDGET 64
+
+struct sfa28_rx_completion {
+	struct sfa28_rx_slot buf;
+	u32 len_flags;
+};
+
 struct sfa28_rx_ring {
 	struct net_device *napi_dev;
 	struct napi_struct napi;
 	struct page_pool *pool;
 	struct delayed_work refill_work;
 	struct sfa28_rx_slot slots[SFA28_RX_RING_SIZE];
+	struct sfa28_rx_completion reap_buf[SFA28_RX_NAPI_BUDGET];
 	u32 payload_cap;
 	u32 cont_cap;
 	u32 reap_idx;
