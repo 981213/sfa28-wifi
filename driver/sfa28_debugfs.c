@@ -599,7 +599,7 @@ DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_status);
 static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 {
 	static const char *const isr_names[SFA28_PROF_ISR_COUNT] = {
-		"ipc_tx", "dma_tx", "mac_tx", "mac_rx",
+		"tx_work", "dma_tx", "mac_tx", "mac_rx",
 		"dma_rx", "ipc_rx", "mac_gen", "rpc",
 	};
 	struct sfa28_dev *sdev = s->private;
@@ -689,7 +689,7 @@ static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 		   le32_to_cpu(fw.tx_ingest_hist[4]),
 		   le32_to_cpu(fw.tx_ingest_hist[5]));
 	seq_printf(s,
-		   "fw_close baw_empty=%u idle_sgl=%u coalesce_skip=%u hd_lim=%u shram_full=%u cap_4ms=%u key_nonagg=%u max32=%u\n",
+		   "fw_close baw_empty=%u idle_sgl=%u coalesce_skip=%u hd_lim=%u shram_full=%u airtime_or_len_cap=%u key_nonagg=%u ac_mpdu_cap=%u\n",
 		   le32_to_cpu(fw.tx_close_baw_empty),
 		   le32_to_cpu(fw.tx_close_idle_singleton),
 		   le32_to_cpu(fw.tx_close_coalesce_skip),
@@ -704,6 +704,7 @@ static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 		   le32_to_cpu(fw.tx_ba_partial_ack),
 		   le32_to_cpu(fw.tx_ba_missing),
 		   le32_to_cpu(fw.tx_rts_fallback));
+	seq_puts(s, "fw_timing includes_preemption=1\n");
 	for (i = 0; i < SFA28_PROF_ISR_COUNT; i++) {
 		u32 calls = le32_to_cpu(fw.isr_calls[i]);
 		u32 max_c = le32_to_cpu(fw.isr_max_cycles[i]);
