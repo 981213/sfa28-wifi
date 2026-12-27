@@ -338,7 +338,7 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 	u8 sta_idx = desc->sta_idx;
 	u16 flags = le16_to_cpu(desc->rx_flags);
 	u16 sn_tid = le16_to_cpu(desc->qos_sn_tid);
-	u8 tid = (u8)(sn_tid >> 12);
+	u8 tid = (sn_tid >> 12) & 7;
 	u16 sn = sn_tid & 0x0FFFU;
 	bool is_amsdu_sub = !!(flags & SFA28_RX_FLAG_AMSDU_SUB);
 	bool is_amsdu_last = !!(flags & SFA28_RX_FLAG_AMSDU_LAST);
@@ -367,6 +367,14 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 
 	rx->host_rx_sta_matched++;
 	ssta = (struct sfa28_sta *)pubsta->drv_priv;
+	/* An in-flight completion can predate a change of address mode. */
+	if (unlikely(!!(sn_tid & SFA28_RX_QOS_4ADDR) != READ_ONCE(ssta->use_4addr))) {
+		rcu_read_unlock();
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	if (sn_tid & SFA28_RX_QOS_4ADDR)
+		rx->host_rx_decap_4addr++;
 	sfa28_rx_account_airtime(sdev, pubsta, ssta, skb, tid & 0x07U,
 				 is_amsdu_sub, is_amsdu_last);
 	if (unlikely(ssta->ps_sleeping) && sdev->vif_role == SFA28_VIF_ROLE_AP) {
@@ -525,6 +533,9 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 			__le16 fc = hdr->frame_control;
 			u8 rx_tid;
 
+			if (ieee80211_is_data(fc) && ieee80211_has_a4(fc))
+				rx->host_rx_raw_4addr++;
+
 			if ((ieee80211_is_data_qos(fc) ||
 			     ieee80211_is_qos_nullfunc(fc)) &&
 			    skb_headlen(skb) >= ieee80211_hdrlen(fc))
@@ -560,7 +571,7 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 					if (unlikely(ssta->ps_sleeping && pm &&
 						     (ieee80211_is_data_qos(fc) ||
 						      ieee80211_is_qos_nullfunc(fc)) &&
-						     skb_headlen(skb) >= 26)) {
+						     skb_headlen(skb) >= ieee80211_hdrlen(fc))) {
 						ieee80211_sta_uapsd_trigger(
 							pubsta,
 							ieee80211_get_tid(
@@ -576,7 +587,7 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 			 */
 			if (ieee80211_is_data_qos(fc) &&
 			    !ieee80211_is_qos_nullfunc(fc) &&
-			    skb_headlen(skb) >= IEEE80211_QOS_CTL_LEN + 24 &&
+			    skb_headlen(skb) >= ieee80211_hdrlen(fc) &&
 			    !is_multicast_ether_addr(hdr->addr1)) {
 				u8 tid = ieee80211_get_tid((struct ieee80211_hdr *)hdr);
 				u16 sn = le16_to_cpu(hdr->seq_ctrl) >> 4;

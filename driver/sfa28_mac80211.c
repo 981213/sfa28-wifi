@@ -722,6 +722,8 @@ static void sfa28_fill_peer_caps(const struct ieee80211_sta *sta,
 		flags |= SFA28_PEER_FLAG_ASSOC;
 	if (state >= IEEE80211_STA_AUTHORIZED)
 		flags |= SFA28_PEER_FLAG_AUTHORIZED;
+	if (ssta->use_4addr)
+		flags |= SFA28_PEER_FLAG_4ADDR;
 	if (ssta->decap_offload)
 		flags |= SFA28_PEER_FLAG_DECAP_OFFLOAD;
 
@@ -801,7 +803,9 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 	ssta->rx_amsdu_pn_ok = 0;
 	ssta->rx_last_sn_valid = 0;
 	WRITE_ONCE(ssta->assoc, false);
-	ssta->decap_offload = false;
+	/* mac80211 replays sta_state on restart without replaying the
+	 * four-address and decap callbacks. New STA private data is zeroed.
+	 */
 	ssta->ps_sleeping = false;
 	ssta->ptk_hw_loaded = false;
 	ssta->ptk_conf = NULL;
@@ -901,6 +905,7 @@ static bool sfa28_sta_remove_locked(struct sfa28_dev *sdev,
 	WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
 	WRITE_ONCE(ssta->assoc, false);
 	ssta->decap_offload = false;
+	WRITE_ONCE(ssta->use_4addr, false);
 	ssta->ptk_hw_loaded = false;
 	ssta->ptk_conf = NULL;
 	return cleared_late;
@@ -918,6 +923,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 
 	mutex_lock(&sdev->mac_lock);
 
+	ssta->state = new_state;
 	if (old_state == IEEE80211_STA_NOTEXIST &&
 	    new_state == IEEE80211_STA_NONE) {
 		ret = sfa28_sta_add_locked(sdev, vif, sta, new_state);
@@ -946,6 +952,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
 		WRITE_ONCE(ssta->assoc, false);
+		WRITE_ONCE(ssta->use_4addr, false);
 		sfa28_sec_flush_deferred_ptk_locked(sdev, sta);
 		sfa28_sta_update_locked(sdev, sta, new_state,
 					SFA28_STA_CHG_FLAGS | SFA28_STA_CHG_AID,
@@ -1318,6 +1325,32 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 	}
 }
 
+static void sfa28_update_rx_flags_locked(struct sfa28_dev *sdev,
+					 struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	int ret;
+
+	ret = sfa28_sta_update_locked(sdev, sta, ssta->state,
+				      SFA28_STA_CHG_FLAGS, false);
+	if (ret)
+		dev_warn(sdev->dev, "%s: RX flags update for %pM failed: %d\n",
+			 sdev->cfg->name, sta->addr, ret);
+}
+
+static void sfa28_ops_sta_set_4addr(struct ieee80211_hw *hw,
+				     struct ieee80211_vif *vif,
+				     struct ieee80211_sta *sta, bool enabled)
+{
+	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+
+	mutex_lock(&sdev->mac_lock);
+	WRITE_ONCE(ssta->use_4addr, enabled);
+	sfa28_update_rx_flags_locked(sdev, sta);
+	mutex_unlock(&sdev->mac_lock);
+}
+
 static void sfa28_ops_sta_set_decap_offload(struct ieee80211_hw *hw,
 					    struct ieee80211_vif *vif,
 					    struct ieee80211_sta *sta,
@@ -1328,10 +1361,7 @@ static void sfa28_ops_sta_set_decap_offload(struct ieee80211_hw *hw,
 
 	mutex_lock(&sdev->mac_lock);
 	ssta->decap_offload = enabled;
-	sfa28_sta_update_locked(sdev, sta,
-				READ_ONCE(ssta->assoc) ? IEEE80211_STA_AUTHORIZED :
-							 IEEE80211_STA_NONE,
-				SFA28_STA_CHG_FLAGS, false);
+	sfa28_update_rx_flags_locked(sdev, sta);
 	mutex_unlock(&sdev->mac_lock);
 }
 
@@ -1384,6 +1414,7 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.set_tim = sfa28_ops_set_tim,
 	.sta_state = sfa28_ops_sta_state,
 	.sta_pre_rcu_remove = sfa28_ops_sta_pre_rcu_remove,
+	.sta_set_4addr = sfa28_ops_sta_set_4addr,
 	.sta_set_decap_offload = sfa28_ops_sta_set_decap_offload,
 	.ampdu_action = sfa28_ops_ampdu_action,
 	.can_aggregate_in_amsdu = sfa28_ops_can_aggregate_in_amsdu,

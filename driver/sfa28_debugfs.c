@@ -316,6 +316,8 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 		   sdev->rx.host_rx_airtime_us,
 		   sdev->rx.host_rx_drops_alloc, sdev->rx.host_rx_drops_trunc,
 		   sdev->rx.host_rx_bad_id);
+	seq_printf(s, "host_rx_4addr decap_msdu=%llu raw_mpdu=%llu\n",
+		   sdev->rx.host_rx_decap_4addr, sdev->rx.host_rx_raw_4addr);
 
 	ret = sfa28_rpc_call(sdev, SFA28_CMD_GET_RX_STATS, NULL, 0, &resp,
 			     SFA28_RPC_TIMEOUT_MS);

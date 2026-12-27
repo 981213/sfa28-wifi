@@ -120,6 +120,8 @@ struct sfa28_sta {
 	u8 rx_last_sn_valid;
 	bool assoc;
 	bool decap_offload;
+	bool use_4addr;
+	enum ieee80211_sta_state state;
 	bool ps_sleeping;
 	bool ptk_hw_loaded;
 	u32 sta_gen;
@@ -204,6 +206,8 @@ struct sfa28_rx_ring {
 	u64 host_rx_sta_matched;
 	u64 host_rx_multi_frag;
 	u64 host_rx_decap_8023;
+	u64 host_rx_decap_4addr;
+	u64 host_rx_raw_4addr;
 	u64 host_rx_airtime_us;
 	u32 host_rx_drops_alloc;
 	u32 host_rx_drops_trunc;

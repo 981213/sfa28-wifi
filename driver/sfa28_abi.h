@@ -17,9 +17,9 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0900` adds GET_SURVEY and appends a survey to SET_CHANNEL responses.
+ * `0x0007_0A00` adds per-peer four-address RX decapsulation and its completion bit.
  */
-#define SFA28_ABI_VERSION 461056
+#define SFA28_ABI_VERSION 461312
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -783,6 +783,13 @@
 
 #define SFA28_PEER_FLAG_DECAP_OFFLOAD (1 << 6)
 
+#define SFA28_PEER_FLAG_4ADDR (1 << 7)
+
+/**
+ * Bit 15 of RxDoneDesc::qos_sn_tid. Decap supports TIDs 0..=7.
+ */
+#define SFA28_RX_QOS_4ADDR (1 << 15)
+
 /**
  * `StaUpdateReq::changed_mask` bitfield selectors.
  */
@@ -956,7 +963,7 @@ struct sfa28_rx_done_desc {
   uint8_t vif_idx;
   uint16_t ampdu_ref;
   /**
-   * Packed `(tid << 12) | (sn & 0x0FFF)` for `SFA28_RX_FLAG_DECAP_8023` BA reordering.
+   * Decap only: SN [11:0], TID [14:12], four-address frame [15].
    */
   uint16_t qos_sn_tid;
   /**
