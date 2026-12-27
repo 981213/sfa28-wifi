@@ -219,7 +219,7 @@
 #define SFA28_TX_RES_DMA_ERR 6
 
 /**
- * Per-frame TX request flags (`TxMetaDesc::tx_flags`, 16-bit).
+ * Per-frame TX request flags (`TxMetaHeader::tx_flags`, 16-bit).
  */
 #define SFA28_TX_FLAG_NO_ACK (1 << 0)
 
@@ -249,7 +249,7 @@
 #define SFA28_TX_FLAG_CAB (1 << 11)
 
 /**
- * Packed bitfield layout of [`TxMetaDesc::vif_key_tid`].
+ * Packed bitfield layout of [`TxMetaHeader::vif_key_tid`].
  */
 #define SFA28_TX_VIF_SHIFT 0
 
@@ -296,7 +296,7 @@
 #define SFA28_CAL_V2_SIZE 1693
 
 /**
- * MAC HW v10 `TxPolicyTbl::ratecntrlinfo[i]` bitfields shared between host `TxMetaDesc::rate_steps`
+ * MAC HW v10 `TxPolicyTbl::ratecntrlinfo[i]` bits shared by host `TxMetaHeader::rate_steps`
  * and firmware HAL (`sfa28_wifi_hal::tx::policy`).
  */
 #define SFA28_RCX_MCS_SHIFT 0
@@ -1028,15 +1028,9 @@ struct sfa28_tx_sg_seg {
 };
 
 /**
- * Host -> Firmware per-frame TX metadata record (`128 B` = two cache lines).
- *
- * Lives in pre-allocated 64-byte-aligned cached DDR (`TxSubDesc::meta_dma_addr`).
- * The first line holds the header and four segments. Only sync the second line for
- * more than four segments. When `nr_segs > 12` (up to
- * [`SFA28_TX_MAX_SEGS`]), `ext_segs_dma_addr` points to a 64-byte-aligned DDR array of
- * `nr_segs - 12` additional [`TxSgSeg`] entries.
+ * Fixed TX policy and length fields, copied independently of the inline SG list.
  */
-struct sfa28_tx_meta_desc {
+struct sfa28_tx_meta_header {
   uint16_t total_len;
   uint16_t tx_flags;
   uint8_t nr_segs;
@@ -1048,6 +1042,19 @@ struct sfa28_tx_meta_desc {
   uint16_t rts_thresh;
   uint32_t ext_segs_dma_addr;
   uint32_t rate_steps[4];
+};
+
+/**
+ * Host -> Firmware per-frame TX metadata record (`128 B` = two cache lines).
+ *
+ * Lives in pre-allocated 64-byte-aligned cached DDR (`TxSubDesc::meta_dma_addr`).
+ * The first line holds the header and four segments. Only sync the second line for
+ * more than four segments. When `nr_segs > 12` (up to
+ * [`SFA28_TX_MAX_SEGS`]), `ext_segs_dma_addr` points to a 64-byte-aligned DDR array of
+ * `nr_segs - 12` additional [`TxSgSeg`] entries.
+ */
+struct sfa28_tx_meta_desc {
+  struct sfa28_tx_meta_header header;
   struct sfa28_tx_sg_seg segs[SFA28_TX_INLINE_SEGS];
 };
 
@@ -1697,6 +1704,7 @@ static_assert(offsetof(struct sfa28_rx_done_desc, ccmp_pn_lo) == 36);
 static_assert(sizeof(struct sfa28_tx_sub_desc) == 8);
 static_assert(sizeof(struct sfa28_tx_cfm_desc) == 16);
 static_assert(sizeof(struct sfa28_tx_sg_seg) == 8);
+static_assert(sizeof(struct sfa28_tx_meta_header) == 32);
 static_assert(sizeof(struct sfa28_tx_meta_desc) == 128);
 static_assert(offsetof(struct sfa28_tx_meta_desc, segs) == 32);
 static_assert(sizeof(struct sfa28_ping_req) == 16);

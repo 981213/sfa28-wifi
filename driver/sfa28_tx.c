@@ -533,7 +533,8 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 					u8 tid, u8 hw_key_idx)
 {
 	struct sfa28_tx_slot *slot = &ring->slots[slot_id];
-	struct sfa28_tx_meta_desc *meta = slot->meta_va;
+	struct sfa28_tx_meta_desc *desc = slot->meta_va;
+	struct sfa28_tx_meta_header *meta = &desc->header;
 	dma_addr_t ext_dma = 0;
 	u16 rts_thresh;
 	u32 i;
@@ -611,13 +612,13 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	for (i = 0; i < 4; i++)
 		meta->rate_steps[i] = cpu_to_le32(plan->rate_steps[i]);
 	for (i = 0; i < min_t(u32, nr_segs, SFA28_TX_INLINE_SEGS); i++) {
-		meta->segs[i].dma_addr = cpu_to_le32((u32)seg_dmas[i]);
-		meta->segs[i].len = cpu_to_le16(seg_lens[i]);
-		meta->segs[i].reserved = 0;
+		desc->segs[i].dma_addr = cpu_to_le32((u32)seg_dmas[i]);
+		desc->segs[i].len = cpu_to_le16(seg_lens[i]);
+		desc->segs[i].reserved = 0;
 	}
 
 	dma_sync_single_for_device(sdev->dev, slot->meta_dma,
-				   nr_segs <= SFA28_TX_FIRST_LINE_SEGS ? 64 : sizeof(*meta),
+				   nr_segs <= SFA28_TX_FIRST_LINE_SEGS ? 64 : sizeof(*desc),
 				   DMA_TO_DEVICE);
 
 	sfa28_iram_wr32(sdev, off + offsetof(struct sfa28_tx_sub_desc, meta_dma_addr),
