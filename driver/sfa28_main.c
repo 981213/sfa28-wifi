@@ -64,7 +64,6 @@ static const struct sfa28_band_cfg sfa28_lb_cfg = {
 	.bus_clk_name = "bus2_clk",
 	.iram_phys = SFA28_IRAM_LB_PHYS,
 	.ldpc_max_bytes = 980U,
-	.rx_page_order = 0,
 	.default_freq = 2437U,
 };
 
@@ -76,7 +75,6 @@ static const struct sfa28_band_cfg sfa28_hb_cfg = {
 	.bus_clk_name = "bus3_clk",
 	.iram_phys = SFA28_IRAM_HB_PHYS,
 	.ldpc_max_bytes = 1500U,
-	.rx_page_order = 0,
 	.default_freq = 5180U,
 };
 

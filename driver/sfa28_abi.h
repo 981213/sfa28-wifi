@@ -81,6 +81,11 @@
 #define SFA28_TX_RING_SIZE 128
 
 /**
+ * Maximum number of host buffers for a raw MPDU, including its first slot.
+ */
+#define SFA28_RX_MAX_RAW_SLOTS 5
+
+/**
  * Per-TXQ flow-control credit limits shared between host TXQ scheduler and firmware BAW.
  */
 #define SFA28_TX_NON_BA_CREDITS 16

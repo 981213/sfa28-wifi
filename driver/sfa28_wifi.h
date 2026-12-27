@@ -146,7 +146,6 @@ struct sfa28_band_cfg {
 	const char *bus_clk_name;
 	phys_addr_t iram_phys;
 	size_t ldpc_max_bytes;
-	u8 rx_page_order;
 	u16 default_freq;
 };
 
@@ -166,6 +165,7 @@ struct sfa28_rpc_waiter {
 
 struct sfa28_rx_slot {
 	struct page *page;
+	u32 offset;
 	dma_addr_t dma;
 };
 
@@ -175,7 +175,6 @@ struct sfa28_rx_ring {
 	struct page_pool *pool;
 	struct delayed_work refill_work;
 	struct sfa28_rx_slot slots[SFA28_RX_RING_SIZE];
-	u32 alloc_size;
 	u32 payload_cap;
 	u32 cont_cap;
 	u32 reap_idx;

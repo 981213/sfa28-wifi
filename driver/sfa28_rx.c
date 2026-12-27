@@ -11,12 +11,15 @@
 #include <linux/etherdevice.h>
 #include <linux/io.h>
 #include <linux/netdevice.h>
+#include <linux/sizes.h>
 #include <linux/skbuff.h>
 #include <linux/timer.h>
 #include <net/mac80211.h>
 #include <net/page_pool/helpers.h>
 
 #include "sfa28_wifi.h"
+
+#define SFA28_RX_BUF_SIZE SZ_2K
 
 static inline u32 rx_ring_slot_off(u32 idx)
 {
@@ -27,7 +30,7 @@ static inline u32 rx_ring_slot_off(u32 idx)
 }
 
 /*
- * Allocate a 64-byte-aligned page from page_pool and hand slot `rx->refill_idx`
+ * Allocate a 64-byte-aligned fragment from page_pool and hand slot `rx->refill_idx`
  * to firmware by publishing `dma_addr` followed by `OWN_FW | payload_cap`.
  */
 static int sfa28_rx_post_one(struct sfa28_dev *sdev)
@@ -43,15 +46,16 @@ static int sfa28_rx_post_one(struct sfa28_dev *sdev)
 	if (WARN_ON(slot->page != NULL))
 		return -EBUSY;
 
-	page = page_pool_dev_alloc_pages(rx->pool);
+	page = page_pool_dev_alloc_frag(rx->pool, &slot->offset,
+					SFA28_RX_BUF_SIZE);
 	if (!page) {
 		rx->host_rx_drops_alloc++;
 		return -ENOMEM;
 	}
 
-	dma = page_pool_get_dma_addr(page);
+	dma = page_pool_get_dma_addr(page) + slot->offset;
 	if (WARN_ON((dma & 63U) != 0) ||
-	    (u64)dma + rx->alloc_size - 1 > 0x1FFFFFFFULL) {
+	    (u64)dma + SFA28_RX_BUF_SIZE - 1 > 0x1FFFFFFFULL) {
 		page_pool_put_full_page(rx->pool, page, false);
 		rx->host_rx_drops_alloc++;
 		return -ENOMEM;
@@ -753,8 +757,8 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 							DMA_FROM_DEVICE);
 				skb_add_rx_frag(rx->frag_skb,
 						skb_shinfo(rx->frag_skb)->nr_frags,
-						page, 0, seg_len,
-						rx->alloc_size);
+						page, slot->offset, seg_len,
+						SFA28_RX_BUF_SIZE);
 				if (!more) {
 					struct sk_buff *skb = rx->frag_skb;
 					u8 sta_idx = rx->frag_sta_idx;
@@ -774,7 +778,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		} else {
 			struct sfa28_rx_done_desc desc;
 			struct sk_buff *skb;
-			void *va = page_address(page);
+			void *va = page_address(page) + slot->offset;
 			bool is_decap;
 
 			/* Single DMA cache sync covering RxDoneDesc + ethhdr + payload. */
@@ -785,7 +789,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			is_decap = !!(le16_to_cpu(desc.rx_flags) &
 				      SFA28_RX_FLAG_DECAP_8023);
 
-			skb = napi_build_skb(va, rx->alloc_size);
+			skb = napi_build_skb(va, SFA28_RX_BUF_SIZE);
 			if (unlikely(!skb)) {
 				rx->host_rx_drops_alloc++;
 				page_pool_recycle_direct(rx->pool, page);
@@ -908,21 +912,22 @@ static void sfa28_rx_refill_work(struct work_struct *work)
 int sfa28_rx_init(struct sfa28_dev *sdev)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
-	u32 alloc_size = PAGE_SIZE << sdev->cfg->rx_page_order;
-	u32 tailroom = SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
 	struct page_pool_params pp_params = {
-		.order = sdev->cfg->rx_page_order,
 		.pool_size = SFA28_RX_RING_SIZE,
 		.nid = NUMA_NO_NODE,
 		.dev = sdev->dev,
 		.dma_dir = DMA_FROM_DEVICE,
 		.offset = 0,
-		.max_len = alloc_size,
+		/* Sync both fragments when the last reference returns. */
+		.max_len = PAGE_SIZE,
 		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
 	};
 	int ret;
 
-	if (alloc_size <= SFA28_RX_HEADROOM + tailroom + 64U)
+	rx->payload_cap = round_down(SKB_WITH_OVERHEAD(SFA28_RX_BUF_SIZE) -
+				     SFA28_RX_HEADROOM, 64U);
+	rx->cont_cap = rx->payload_cap + SFA28_RX_HEADROOM;
+	if (rx->payload_cap < ETH_DATA_LEN)
 		return -EINVAL;
 
 	spin_lock_init(&rx->ba_lock);
@@ -930,10 +935,6 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 	rx->ba_stored_total = 0;
 	INIT_DELAYED_WORK(&rx->refill_work, sfa28_rx_refill_work);
 	rx->deferred_cleanup = false;
-	rx->alloc_size = alloc_size;
-	rx->payload_cap = round_down(alloc_size - SFA28_RX_HEADROOM - tailroom,
-				     64U);
-	rx->cont_cap = rx->payload_cap + SFA28_RX_HEADROOM;
 
 	rx->napi_dev = alloc_netdev_dummy(0);
 	if (!rx->napi_dev)
@@ -1016,7 +1017,8 @@ int sfa28_rx_start(struct sfa28_dev *sdev)
 		  SFA28_RX_HEADROOM);
 	sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_buf_size),
 		  min_t(u32, sdev->max_rx_mpdu_len,
-			rx->payload_cap + 2U * rx->cont_cap));
+			rx->payload_cap + (SFA28_RX_MAX_RAW_SLOTS - 1) *
+			rx->cont_cap));
 	wmb();
 
 	posted = sfa28_rx_refill_ring(sdev);
