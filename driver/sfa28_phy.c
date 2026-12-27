@@ -447,6 +447,7 @@ int sfa28_phy_set_beacon(struct sfa28_dev *sdev, const struct sk_buff *skb,
 	struct sfa28_set_beacon_req req;
 
 	memset(&req, 0, sizeof(req));
+	req.vif_idx = 0;
 	if (!skb) {
 		req.enable = 0;
 		return sfa28_rpc_exec(sdev, SFA28_CMD_SET_BEACON,

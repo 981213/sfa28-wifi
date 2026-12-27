@@ -18,8 +18,9 @@
  * Shared ABI version (`major << 16 | minor`).
  *
  * `0x0007_0C00` expands TX metadata to two cache lines.
+ * `0x0007_0D00` selects the VIF for SET_BEACON.
  */
-#define SFA28_ABI_VERSION 461824
+#define SFA28_ABI_VERSION 462080
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -1360,7 +1361,8 @@ struct sfa28_set_beacon_req {
   uint16_t tim_offset;
   uint16_t tim_len;
   uint16_t beacon_int;
-  uint16_t reserved;
+  uint8_t vif_idx;
+  uint8_t reserved;
   uint32_t rate_ctrl;
 };
 
@@ -1733,6 +1735,8 @@ static_assert(sizeof(struct sfa28_set_bss_info_resp) == 12);
 static_assert(sizeof(struct sfa28_set_edca_req) == 8);
 static_assert(sizeof(struct sfa28_set_edca_resp) == 4);
 static_assert(sizeof(struct sfa28_set_beacon_req) == 16);
+static_assert(offsetof(struct sfa28_set_beacon_req, vif_idx) == 10);
+static_assert(offsetof(struct sfa28_set_beacon_req, rate_ctrl) == 12);
 static_assert(sizeof(struct sfa28_set_beacon_resp) == 8);
 static_assert(sizeof(struct sfa28_tsf_op_req) == 12);
 static_assert(sizeof(struct sfa28_tsf_op_resp) == 8);
