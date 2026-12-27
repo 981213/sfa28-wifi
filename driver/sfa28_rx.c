@@ -719,8 +719,6 @@ static int sfa28_rx_reap(struct sfa28_dev *sdev, int budget)
 	if (n)
 		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, rx_reap),
 				rx->reap_idx);
-	if (sfa28_rx_refill_ring(sdev))
-		sfa28_ipc_trigger_rx_refill(sdev);
 
 	return n;
 }
@@ -747,54 +745,15 @@ static void sfa28_rx_prepare(struct sfa28_dev *sdev,
 		net_prefetch(va + SFA28_RX_HEADROOM - ETH_HLEN);
 }
 
-static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
+static void sfa28_rx_process_batch(struct sfa28_dev *sdev, int n,
+				   struct list_head *rx_list,
+				   struct sfa28_rx_airtime *batch)
 {
-	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
-	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
-	struct sfa28_rx_airtime batch = {};
-	LIST_HEAD(rx_list);
-	int tx_done = 0;
-	int rx_done, i;
-	int work_done;
+	struct sfa28_rx_ring *rx = &sdev->rx;
+	int i;
 
-	if (unlikely(!budget))
-		return 0;
-
-	if (READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed)) {
-		napi_complete_done(napi, 0);
-		return 0;
-	}
-
-	/*
-	 * Share a single NAPI context on Core 1 for TX completions
-	 * (ieee80211_tx_status_skb) and RX delivery (ieee80211_rx_list) so
-	 * mac80211's BH serialization requirement holds across SMP VPEs.
-	 */
-	if (READ_ONCE(sdev->tx.running))
-		tx_done = sfa28_tx_poll(sdev, budget);
-
-	if (!READ_ONCE(rx->running)) {
-		if (tx_done < budget && napi_complete_done(napi, tx_done)) {
-			if (READ_ONCE(sdev->tx.running) &&
-			    !READ_ONCE(sdev->closing) &&
-			    !READ_ONCE(sdev->crashed)) {
-				sfa28_ipc_tx_irq_enable(sdev);
-				if (sfa28_tx_has_ready_slot(sdev)) {
-					sfa28_ipc_tx_irq_disable(sdev);
-					napi_schedule(napi);
-				}
-			}
-		}
-		return tx_done;
-	}
-
-	rx_done = sfa28_rx_reap(sdev, budget);
-	if (rx_done)
-		sfa28_rx_prepare(sdev, rx->reap_buf, rx->frag_skb || rx->frag_drop);
-
-	/* Keep each station alive from lookup through the last airtime flush. */
-	rcu_read_lock();
-	for (i = 0; i < rx_done; i++) {
+	sfa28_rx_prepare(sdev, rx->reap_buf, rx->frag_skb || rx->frag_drop);
+	for (i = 0; i < n; i++) {
 		const struct sfa28_rx_completion *done = &rx->reap_buf[i];
 		const struct sfa28_rx_slot *slot = &done->buf;
 		struct page *page = slot->page;
@@ -802,7 +761,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		bool more = done->len_flags & SFA28_RX_RING_FLAG_MORE;
 		bool trunc = done->len_flags & SFA28_RX_RING_FLAG_TRUNCATED;
 
-		if (i + 1 < rx_done)
+		if (i + 1 < n)
 			sfa28_rx_prepare(sdev, done + 1, more);
 
 		if (unlikely(!page)) {
@@ -845,7 +804,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 					rx->frag_skb = NULL;
 					rx->host_rx_multi_frag++;
 					sfa28_rx_deliver_skb(sdev, skb, sta_idx,
-							     rx_flags, &rx_list, &batch);
+							     rx_flags, rx_list, batch);
 				}
 			}
 		} else if (unlikely(seg_len == 0 || seg_len > rx->payload_cap ||
@@ -878,7 +837,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 							     IEEE80211_SKB_RXCB(skb),
 							     desc);
 					sfa28_rx_deliver_decap(sdev, skb, desc,
-							       &rx_list, &batch);
+							       rx_list, batch);
 				} else {
 					skb_reserve(skb, SFA28_RX_HEADROOM);
 					skb_put(skb, seg_len);
@@ -894,12 +853,78 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 						sfa28_rx_deliver_skb(
 							sdev, skb, desc->sta_idx,
 							le16_to_cpu(desc->rx_flags),
-							&rx_list, &batch);
+							rx_list, batch);
 					}
 				}
 			}
 		}
 	}
+}
+
+static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
+{
+	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
+	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
+	struct sfa28_rx_airtime batch = {};
+	LIST_HEAD(rx_list);
+	int tx_done = 0;
+	int rx_done = 0;
+	bool refill_pending = false;
+	int work_done;
+
+	if (unlikely(!budget))
+		return 0;
+
+	if (READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed)) {
+		napi_complete_done(napi, 0);
+		return 0;
+	}
+
+	/*
+	 * Share a single NAPI context on Core 1 for TX completions
+	 * (ieee80211_tx_status_skb) and RX delivery (ieee80211_rx_list) so
+	 * mac80211's BH serialization requirement holds across SMP VPEs.
+	 */
+	if (READ_ONCE(sdev->tx.running))
+		tx_done = sfa28_tx_poll(sdev, budget);
+
+	if (!READ_ONCE(rx->running)) {
+		if (tx_done < budget && napi_complete_done(napi, tx_done)) {
+			if (READ_ONCE(sdev->tx.running) &&
+			    !READ_ONCE(sdev->closing) &&
+			    !READ_ONCE(sdev->crashed)) {
+				sfa28_ipc_tx_irq_enable(sdev);
+				if (sfa28_tx_has_ready_slot(sdev)) {
+					sfa28_ipc_tx_irq_disable(sdev);
+					napi_schedule(napi);
+				}
+			}
+		}
+		return tx_done;
+	}
+
+	/* Keep each station alive from lookup through the last airtime flush. */
+	rcu_read_lock();
+	while (rx_done < budget) {
+		int n = sfa28_rx_reap(sdev, budget - rx_done);
+		u32 remaining = rx->refill_idx - rx->reap_idx;
+
+		if (sfa28_rx_refill_ring(sdev))
+			refill_pending = true;
+		if (!n)
+			break;
+
+		/* Publish every refill, but only interrupt firmware early under load. */
+		rx_done += n;
+		if (refill_pending && (remaining <= SFA28_RX_RING_SIZE / 2 ||
+				       rx_done == budget)) {
+			sfa28_ipc_trigger_rx_refill(sdev);
+			refill_pending = false;
+		}
+		sfa28_rx_process_batch(sdev, n, &rx_list, &batch);
+	}
+	if (refill_pending)
+		sfa28_ipc_trigger_rx_refill(sdev);
 	sfa28_rx_flush_airtime(&batch);
 	rcu_read_unlock();
 
