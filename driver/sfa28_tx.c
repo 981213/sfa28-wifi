@@ -1680,17 +1680,19 @@ void sfa28_tx_irq_notify(struct sfa28_dev *sdev)
 
 /* A host slot stays allocated through IRAM, DMA, CAB and all BA retries. */
 struct sfa28_tx_filter {
-	const struct sfa28_sta *sta;
+	u8 sta_idx;
+	u32 sta_gen;
 	int tid;
 	u8 key;
+	bool match_sta;
 };
 
 static bool sfa28_tx_matches(const struct sfa28_tx_slot *slot,
 			     const struct sfa28_tx_filter *filter)
 {
-	if (filter->sta)
-		return slot->sta_idx == filter->sta->sta_idx &&
-		       slot->sta_gen == filter->sta->sta_gen &&
+	if (filter->match_sta)
+		return slot->sta_idx == filter->sta_idx &&
+		       slot->sta_gen == filter->sta_gen &&
 		       (filter->tid < 0 || slot->tid == filter->tid);
 	if (filter->key != SFA28_KEY_IDX_NONE)
 		return slot->hw_key_idx == filter->key;
@@ -1730,6 +1732,8 @@ static bool sfa28_tx_pending(struct sfa28_dev *sdev,
 
 void sfa28_tx_retire_failed(struct sfa28_dev *sdev, int err)
 {
+	if (READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed))
+		return;
 	/* Never reuse a key/peer whose last hardware reference is unknown. */
 	dev_err(sdev->dev, "TX retirement failed (%d), quarantining band\n", err);
 	WRITE_ONCE(sdev->crashed, true);
@@ -1742,28 +1746,42 @@ static int sfa28_tx_drain(struct sfa28_dev *sdev,
 	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
 
 	while (sfa28_tx_pending(sdev, filter)) {
-		if (READ_ONCE(sdev->crashed))
+		if (READ_ONCE(sdev->crashed) || READ_ONCE(sdev->closing))
 			return -EIO;
-		if (time_after_eq(jiffies, deadline)) {
-			sfa28_tx_retire_failed(sdev, -ETIMEDOUT);
+		if (time_after_eq(jiffies, deadline))
 			return -ETIMEDOUT;
-		}
 		sfa28_tx_irq_notify(sdev);
 		usleep_range(200, 500);
 	}
-	return READ_ONCE(sdev->crashed) ? -EIO : 0;
+	return (READ_ONCE(sdev->crashed) || READ_ONCE(sdev->closing)) ? -EIO : 0;
 }
 
 int sfa28_tx_drain_sta(struct sfa28_dev *sdev, const struct sfa28_sta *sta, int tid)
 {
-	const struct sfa28_tx_filter filter = { .sta = sta, .tid = tid };
+	u8 sta_idx = READ_ONCE(sta->sta_idx);
+	struct sfa28_tx_filter filter;
 
+	if (sta_idx >= SFA28_MAX_PEERS)
+		return 0;
+
+	/* Pair with smp_wmb() in sfa28_sta_add_locked() before reading sta_gen. */
+	smp_rmb();
+	filter = (struct sfa28_tx_filter){
+		.sta_idx = sta_idx,
+		.sta_gen = READ_ONCE(sta->sta_gen),
+		.tid = tid,
+		.key = SFA28_KEY_IDX_NONE,
+		.match_sta = true,
+	};
 	return sfa28_tx_drain(sdev, &filter);
 }
 
 int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *key)
 {
-	const struct sfa28_tx_filter filter = { .key = key->hw_key_idx };
+	const struct sfa28_tx_filter filter = {
+		.tid = -1,
+		.key = key->hw_key_idx,
+	};
 	int ret;
 
 	/* Even ordinary multicast can be queued behind CAB until DTIM. */
@@ -1772,10 +1790,8 @@ int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *
 		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_QUIESCE_GTK, 0,
 					SFA28_STA_IDX_NONE, key->keyidx,
 					SFA28_KEY_CIPHER_NULL, 0, NULL, 0, NULL);
-		if (ret) {
-			sfa28_tx_retire_failed(sdev, ret);
+		if (ret)
 			return ret;
-		}
 	}
 
 	return sfa28_tx_drain(sdev, &filter);
@@ -1783,7 +1799,10 @@ int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *
 
 int sfa28_tx_drain_security(struct sfa28_dev *sdev)
 {
-	const struct sfa28_tx_filter filter = { .key = SFA28_KEY_IDX_NONE };
+	const struct sfa28_tx_filter filter = {
+		.tid = -1,
+		.key = SFA28_KEY_IDX_NONE,
+	};
 
 	return sfa28_tx_drain(sdev, &filter);
 }

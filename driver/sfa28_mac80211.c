@@ -892,11 +892,13 @@ static bool sfa28_sta_remove_locked(struct sfa28_dev *sdev,
 		cleared_late = true;
 	}
 	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
-	    !READ_ONCE(sdev->crashed) &&
-	    !sfa28_tx_drain_sta(sdev, ssta, -1)) {
-		int dret = sfa28_phy_sta_del(sdev, sta_idx, ssta->vif_idx, NULL);
+	    !READ_ONCE(sdev->crashed)) {
+		int dret = sfa28_tx_drain_sta(sdev, ssta, -1);
 
-		if (dret)
+		if (!dret)
+			dret = sfa28_phy_sta_del(sdev, sta_idx, ssta->vif_idx,
+						 NULL);
+		if (dret && dret != -ENOENT)
 			sfa28_tx_retire_failed(sdev, dret);
 		dev_info(sdev->dev,
 			 "%s: STA %pM removed (sta_idx=%u ret=%d)\n",
@@ -1001,7 +1003,12 @@ static int sfa28_ops_set_tim(struct ieee80211_hw *hw,
 static void sfa28_ops_flush_sta(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 				struct ieee80211_sta *sta)
 {
-	sfa28_tx_drain_sta(sfa28_hw_to_dev(hw), (struct sfa28_sta *)sta->drv_priv, -1);
+	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+
+	if (sfa28_tx_drain_sta(sdev, ssta, -1) == -ETIMEDOUT)
+		dev_warn(sdev->dev, "%s: flush_sta timeout for %pM\n",
+			 sdev->cfg->name, sta->addr);
 }
 
 static void sfa28_ops_flush(struct ieee80211_hw *hw,
@@ -1271,10 +1278,18 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 		return ret;
 	case IEEE80211_AMPDU_TX_START:
 		/*
-		 * Drain any pre-BA non-aggregated frames on this AC so firmware's
-		 * per-TID QoS sequence counter reflects the exact starting SN.
+		 * Drain any pre-BA non-aggregated frames for this (sta, tid) so
+		 * firmware's per-TID QoS sequence counter reflects the exact
+		 * starting SN without stalling behind unrelated CAB or peers.
 		 */
-		sfa28_tx_flush(sdev, false);
+		ret = sfa28_tx_drain_sta(sdev, ssta, tid);
+		if (ret) {
+			if (ret == -ETIMEDOUT)
+				dev_warn(sdev->dev,
+					 "%s: BA TX_START drain timeout sta_idx=%u tid=%u\n",
+					 sdev->cfg->name, sta_idx, tid);
+			return ret;
+		}
 		mutex_lock(&sdev->mac_lock);
 		ret = sfa28_phy_ba_action(sdev, SFA28_BA_ACTION_TX_START,
 					  sta_idx, (u8)tid, 0, 0, 0, &resp);
@@ -1318,10 +1333,12 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 		mutex_unlock(&sdev->mac_lock);
 		if (ret)
 			sfa28_tx_retire_failed(sdev, ret);
+		else if (sfa28_tx_drain_sta(sdev, ssta, tid) == -ETIMEDOUT)
+			dev_warn(sdev->dev,
+				 "%s: BA TX_STOP drain timeout sta_idx=%u tid=%u\n",
+				 sdev->cfg->name, sta_idx, tid);
 		sfa28_tx_update_ba_credits(sdev, sta->txq[tid],
 					   SFA28_TX_NON_BA_CREDITS, false);
-		if (!ret)
-			sfa28_tx_drain_sta(sdev, ssta, tid);
 		if (cont) {
 			ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
 			dev_info(sdev->dev,

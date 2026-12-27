@@ -41,11 +41,14 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 		rcu_assign_pointer(sdev->peers[i], NULL);
 
 	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
-	    !READ_ONCE(sdev->crashed) && !sfa28_tx_drain_security(sdev)) {
-		int ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_CLEAR_ALL, 0,
-					    SFA28_STA_IDX_NONE, 0, SFA28_KEY_CIPHER_NULL,
-					    0, NULL, 0, NULL);
+	    !READ_ONCE(sdev->crashed)) {
+		int ret = sfa28_tx_drain_security(sdev);
 
+		if (!ret)
+			ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_CLEAR_ALL, 0,
+						SFA28_STA_IDX_NONE, 0,
+						SFA28_KEY_CIPHER_NULL, 0,
+						NULL, 0, NULL);
 		if (ret)
 			sfa28_tx_retire_failed(sdev, ret);
 	}
@@ -71,7 +74,7 @@ void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
 					SFA28_KEY_CIPHER_NULL,
 					SFA28_KEY_FLAG_PAIRWISE, NULL, 0,
 					&hw_slot);
-		if (ret)
+		if (ret && ret != -ENOENT)
 			sfa28_tx_retire_failed(sdev, ret);
 		dev_info(sdev->dev,
 			 "%s: flushed deferred HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
@@ -188,7 +191,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				WRITE_ONCE(ssta->ptk_conf, NULL);
 				ret = sfa28_tx_drain_key(sdev, key);
 				if (ret)
-					goto out;
+					goto retire_err;
 				/*
 				 * MT76-style in-place PTK0 replacement: while the
 				 * peer remains associated, keep the old PTK in
@@ -223,7 +226,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			WRITE_ONCE(sdev->gtk_conf[key->keyidx], NULL);
 			ret = sfa28_tx_drain_key(sdev, key);
 			if (ret)
-				goto out;
+				goto retire_err;
 			ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, 0,
 						SFA28_STA_IDX_NONE, key->keyidx,
 						SFA28_KEY_CIPHER_NULL, 0,
@@ -232,11 +235,11 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				 "%s: removed HW CCMP-128 GTK vif=0 slot=%u keyidx=%u (ret=%d)\n",
 				 sdev->cfg->name, hw_slot, key->keyidx, ret);
 		}
+retire_err:
 		if (ret)
 			sfa28_tx_retire_failed(sdev, ret);
 	}
 
-out:
 	mutex_unlock(&sdev->mac_lock);
 
 	/* Synchronize any active NAPI RX poll after pairwise key transition. */
