@@ -776,7 +776,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			page_pool_recycle_direct(rx->pool, page);
 			rx->frag_drop = more;
 		} else {
-			struct sfa28_rx_done_desc desc;
+			const struct sfa28_rx_done_desc *desc;
 			struct sk_buff *skb;
 			void *va = page_address(page) + slot->offset;
 			bool is_decap;
@@ -785,8 +785,12 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 			dma_sync_single_for_cpu(sdev->dev, dma,
 						SFA28_RX_HEADROOM + seg_len,
 						DMA_FROM_DEVICE);
-			memcpy(&desc, va, sizeof(desc));
-			is_decap = !!(le16_to_cpu(desc.rx_flags) &
+			prefetch(va);
+			net_prefetch(va + SFA28_RX_HEADROOM - ETH_HLEN);
+
+			/* The descriptor stays in skb headroom until delivery. */
+			desc = va;
+			is_decap = !!(le16_to_cpu(desc->rx_flags) &
 				      SFA28_RX_FLAG_DECAP_8023);
 
 			skb = napi_build_skb(va, SFA28_RX_BUF_SIZE);
@@ -801,24 +805,24 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 					skb_put(skb, ETH_HLEN + seg_len);
 					sfa28_fill_rx_status(sdev,
 							     IEEE80211_SKB_RXCB(skb),
-							     &desc);
-					sfa28_rx_deliver_decap(sdev, skb, &desc,
+							     desc);
+					sfa28_rx_deliver_decap(sdev, skb, desc,
 							       &rx_list);
 				} else {
 					skb_reserve(skb, SFA28_RX_HEADROOM);
 					skb_put(skb, seg_len);
 					sfa28_fill_rx_status(sdev,
 							     IEEE80211_SKB_RXCB(skb),
-							     &desc);
+							     desc);
 					if (more) {
 						rx->frag_skb = skb;
-						rx->frag_sta_idx = desc.sta_idx;
+						rx->frag_sta_idx = desc->sta_idx;
 						rx->frag_rx_flags =
-							le16_to_cpu(desc.rx_flags);
+							le16_to_cpu(desc->rx_flags);
 					} else {
 						sfa28_rx_deliver_skb(
-							sdev, skb, desc.sta_idx,
-							le16_to_cpu(desc.rx_flags),
+							sdev, skb, desc->sta_idx,
+							le16_to_cpu(desc->rx_flags),
 							&rx_list);
 					}
 				}
