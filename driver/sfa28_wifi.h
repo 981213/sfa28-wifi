@@ -280,7 +280,26 @@ struct sfa28_tx_ac_ring {
 	u64 prof_linearized;
 };
 
+#define SFA28_TX_REAP_BATCH 32
+
+struct sfa28_tx_completion {
+	struct sfa28_tx_slot *slot;
+	struct sk_buff *skb;
+	struct ieee80211_sta *sta;
+	struct ieee80211_txq *wake_txq;
+	u32 status;
+	u32 ampdu_stat;
+	u32 stage_tries;
+	u16 airtime_us;
+	bool airtime_valid;
+	u8 tid;
+	u8 rate_stages;
+	u8 rate_tries[4];
+};
+
 struct sfa28_tx_state {
+	/* Shared NAPI is the sole consumer across all ACs. */
+	struct sfa28_tx_completion batch[SFA28_TX_REAP_BATCH];
 	void *meta_pool_raw;
 	struct sfa28_tx_meta_desc *meta_pool;
 	dma_addr_t meta_pool_dma;

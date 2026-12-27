@@ -8,6 +8,7 @@
  * completion for Siflower SF19A28.
  */
 
+#include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -83,19 +84,6 @@ static inline int sfa28_tx_alloc_slot_locked(struct sfa28_tx_ac_ring *ring)
 		return bit + 64;
 	}
 	return -1;
-}
-
-static inline void sfa28_tx_free_slot_locked(struct sfa28_tx_ac_ring *ring,
-					     u32 slot_id)
-{
-	u64 bit = BIT_ULL(slot_id & 63U);
-	u32 word = (slot_id >> 6) & 1U;
-
-	if (WARN_ON_ONCE(ring->free_mask[word] & bit))
-		return;
-	ring->free_mask[word] |= bit;
-	if (ring->in_flight > 0)
-		ring->in_flight--;
 }
 
 static inline void sfa28_tx_stop_linux_q_locked(struct sfa28_dev *sdev,
@@ -1325,9 +1313,117 @@ static void sfa28_tx_report_status(struct sfa28_dev *sdev,
 	ieee80211_tx_status_ext(sdev->hw, &status);
 }
 
+static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit)
+{
+	struct sfa28_tx_completion *batch = sdev->tx.batch;
+	struct sfa28_tx_ac_ring *ring = &sdev->tx.ac[ac];
+	u64 released[ARRAY_SIZE(ring->free_mask)] = {};
+	int consumed = 0, count = 0, i;
+
+	spin_lock(&ring->lock);
+	while (consumed < limit) {
+		struct sfa28_tx_completion *done = &batch[count];
+		u32 off = tx_cfm_slot_off(ac, ring->cfm_cons);
+		u32 status_off = off + offsetof(struct sfa28_tx_cfm_desc, status);
+		struct sfa28_tx_slot *slot;
+		u32 st, meta, id, word;
+		u64 bit;
+
+		st = sfa28_iram_rd32(sdev, status_off);
+		if (!(st & SFA28_TX_CFM_OWN_HOST))
+			break;
+		/* Read the payload after observing firmware ownership transfer. */
+		rmb();
+		meta = sfa28_iram_rd32(sdev, off + offsetof(struct sfa28_tx_cfm_desc, slot_meta));
+		done->ampdu_stat = sfa28_iram_rd32(sdev, off + offsetof(struct sfa28_tx_cfm_desc,
+									ampdu_stat));
+		done->stage_tries = sfa28_iram_rd32(sdev, off + offsetof(struct sfa28_tx_cfm_desc,
+									 stage_tries));
+		/* Finish reading before returning the entry to firmware. */
+		rmb();
+		sfa28_iram_wr32(sdev, status_off, 0);
+		/* Publish the clear before advancing the consumer. */
+		wmb();
+		ring->cfm_cons++;
+		consumed++;
+
+		id = FIELD_GET(SFA28_TX_CFM_SLOT_MASK, meta);
+		word = id / 64;
+		bit = BIT_ULL(id % 64);
+		if (WARN_ON_ONCE(id >= SFA28_TX_RING_SIZE ||
+				 (ring->free_mask[word] | released[word]) & bit))
+			continue;
+		released[word] |= bit;
+		slot = &ring->slots[id];
+		done->slot = slot;
+		done->skb = slot->skb;
+		done->status = st;
+		done->tid = slot->tid;
+		done->rate_stages = slot->rate_stages;
+		memcpy(done->rate_tries, slot->rate_tries, sizeof(done->rate_tries));
+		done->airtime_valid = meta & SFA28_TX_CFM_FLAG_AIRTIME_VALID;
+		done->airtime_us = FIELD_GET(SFA28_TX_CFM_AIRTIME_MASK, done->ampdu_stat);
+		done->sta = sfa28_tx_lookup_peer_rcu(sdev, slot->sta_idx, slot->sta_gen);
+		done->wake_txq = NULL;
+		if (slot->txq_credited) {
+			u32 credits = FIELD_GET(SFA28_TX_CFM_CREDITS_MASK, meta);
+
+			/* Only the first positive credit transition wakes a TXQ
+			 * while the ring lock excludes all credit consumption.
+			 */
+			done->wake_txq = sfa28_tx_restore_credits_locked(done->sta, credits,
+									 done->tid);
+		}
+		ring->completed++;
+		ring->airtime_hw_us += done->airtime_us;
+		if (st & SFA28_TX_DONE_ACKED)
+			ring->acked++;
+		else if (FIELD_GET(SFA28_TX_DONE_RESULT_MASK, st) == SFA28_TX_RES_NO_ACK_OK)
+			ring->no_ack_ok++;
+		else
+			ring->failed++;
+		count++;
+	}
+	spin_unlock(&ring->lock);
+	if (!count)
+		return consumed;
+
+	/* Keep slots allocated and peer/key tags visible to drains until
+	 * unmap completes. Teardown disables shared NAPI before ring reset.
+	 */
+	for (i = 0; i < count; i++) {
+		sfa28_tx_unmap_slot(sdev, batch[i].slot);
+		batch[i].slot->skb = NULL;
+	}
+
+	spin_lock(&ring->lock);
+	for (i = 0; i < ARRAY_SIZE(released); i++)
+		ring->free_mask[i] |= released[i];
+	ring->in_flight -= count;
+	if (ring->stopped_q_mask && ring->in_flight <= SFA28_TX_RING_SIZE - 4)
+		sfa28_tx_wake_stopped_qs_locked(sdev, ring);
+	spin_unlock(&ring->lock);
+
+	for (i = 0; i < count; i++) {
+		struct sfa28_tx_completion *done = &batch[i];
+		u32 st = done->status;
+
+		if (done->wake_txq)
+			ieee80211_return_txq(sdev->hw, done->wake_txq, false);
+		sfa28_tx_report_status(sdev, ring, done->sta, done->skb, done->tid,
+				       st & SFA28_TX_DONE_ACKED, st & SFA28_TX_DONE_RETRY_LIMIT,
+				       FIELD_GET(SFA28_TX_DONE_RESULT_MASK, st),
+				       FIELD_GET(SFA28_TX_DONE_MPDU_RETRIES_MASK, st),
+				       FIELD_GET(SFA28_TX_DONE_RTS_RETRIES_MASK, st),
+				       done->ampdu_stat, done->stage_tries,
+				       done->airtime_valid, done->airtime_us,
+				       done->rate_stages, done->rate_tries);
+	}
+	return consumed;
+}
+
 int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 {
-	struct sfa28_tx_state *tx = &sdev->tx;
 	int work_done = 0;
 	u32 reaped_ac_mask = 0;
 	int ac;
@@ -1335,116 +1431,15 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 	/* Drain highest-priority AC3 (VO) down to AC0 (BK). */
 	rcu_read_lock();
 	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0 && work_done < budget; ac--) {
-		struct sfa28_tx_ac_ring *ring = &tx->ac[ac];
-
 		while (work_done < budget) {
-			struct sfa28_tx_slot *slot;
-			struct sk_buff *skb = NULL;
-			struct ieee80211_sta *pubsta = NULL;
-			struct ieee80211_txq *wake_txq = NULL;
-			u32 cfm_idx, off, st, slot_meta, ampdu_stat, stage_tries;
-			u32 slot_id, credits_released;
-			u16 airtime_us;
-			u8 res, mpdu_retries, rts_retries;
-			u8 rate_stages = 0, rate_tries[4] = { 0, 0, 0, 0 };
-			u8 slot_sta_idx = SFA28_STA_IDX_NONE;
-			u8 slot_tid = 0;
-			bool slot_txq_credited = false;
-			u32 slot_sta_gen = 0;
-			bool acked, retry_limit, airtime_valid;
+			int limit = min(budget - work_done, SFA28_TX_REAP_BATCH);
+			int n = sfa28_tx_reap_batch(sdev, ac, limit);
 
-			spin_lock(&ring->lock);
-			cfm_idx = ring->cfm_cons;
-			off = tx_cfm_slot_off((u32)ac, cfm_idx);
-			st = sfa28_iram_rd32(sdev,
-					     off + offsetof(struct sfa28_tx_cfm_desc, status));
-			if (!(st & SFA28_TX_CFM_OWN_HOST)) {
-				spin_unlock(&ring->lock);
+			if (n)
+				reaped_ac_mask |= BIT(ac);
+			work_done += n;
+			if (n < limit)
 				break;
-			}
-			rmb();
-
-			slot_meta = sfa28_iram_rd32(sdev,
-						    off + offsetof(struct sfa28_tx_cfm_desc, slot_meta));
-			ampdu_stat = sfa28_iram_rd32(sdev,
-						     off + offsetof(struct sfa28_tx_cfm_desc, ampdu_stat));
-			stage_tries = sfa28_iram_rd32(sdev,
-						      off + offsetof(struct sfa28_tx_cfm_desc, stage_tries));
-			rmb();
-			sfa28_iram_wr32(sdev,
-					off + offsetof(struct sfa28_tx_cfm_desc, status),
-					0);
-			wmb();
-			ring->cfm_cons = cfm_idx + 1;
-
-			slot_id = (slot_meta & SFA28_TX_CFM_SLOT_MASK) >>
-				  SFA28_TX_CFM_SLOT_SHIFT;
-			credits_released = (slot_meta & SFA28_TX_CFM_CREDITS_MASK) >>
-					   SFA28_TX_CFM_CREDITS_SHIFT;
-			airtime_valid = !!(slot_meta & SFA28_TX_CFM_FLAG_AIRTIME_VALID);
-			airtime_us = (u16)((ampdu_stat & SFA28_TX_CFM_AIRTIME_MASK) >>
-					   SFA28_TX_CFM_AIRTIME_SHIFT);
-
-			if (likely(slot_id < SFA28_TX_RING_SIZE)) {
-				slot = &ring->slots[slot_id];
-				skb = slot->skb;
-				slot->skb = NULL;
-				rate_stages = slot->rate_stages;
-				memcpy(rate_tries, slot->rate_tries,
-				       sizeof(rate_tries));
-				slot_sta_idx = slot->sta_idx;
-				slot_tid = slot->tid;
-				slot_txq_credited = slot->txq_credited;
-				slot_sta_gen = slot->sta_gen;
-				slot->sta_idx = SFA28_STA_IDX_NONE;
-				slot->txq_credited = false;
-				sfa28_tx_unmap_slot(sdev, slot);
-				sfa28_tx_free_slot_locked(ring, slot_id);
-			}
-
-			ring->completed++;
-			ring->airtime_hw_us += airtime_us;
-			reaped_ac_mask |= BIT(ac);
-			if (ring->stopped_q_mask &&
-			    ring->in_flight <= SFA28_TX_RING_SIZE - 4)
-				sfa28_tx_wake_stopped_qs_locked(sdev, ring);
-
-			acked = !!(st & SFA28_TX_DONE_ACKED);
-			retry_limit = !!(st & SFA28_TX_DONE_RETRY_LIMIT);
-			res = (u8)((st & SFA28_TX_DONE_RESULT_MASK) >>
-				   SFA28_TX_DONE_RESULT_SHIFT);
-			mpdu_retries = (u8)((st & SFA28_TX_DONE_MPDU_RETRIES_MASK) >>
-					    SFA28_TX_DONE_MPDU_RETRIES_SHIFT);
-			rts_retries = (u8)(st & SFA28_TX_DONE_RTS_RETRIES_MASK);
-			if (acked)
-				ring->acked++;
-			else if (res == SFA28_TX_RES_NO_ACK_OK)
-				ring->no_ack_ok++;
-			else
-				ring->failed++;
-
-			pubsta = sfa28_tx_lookup_peer_rcu(sdev, slot_sta_idx,
-							  slot_sta_gen);
-			if (slot_txq_credited)
-				wake_txq = sfa28_tx_restore_credits_locked(
-					pubsta, credits_released, slot_tid);
-			spin_unlock(&ring->lock);
-
-			if (wake_txq)
-				ieee80211_return_txq(sdev->hw, wake_txq, false);
-
-			if (unlikely(!skb)) {
-				work_done++;
-				continue;
-			}
-
-			sfa28_tx_report_status(sdev, ring, pubsta, skb,
-					       slot_tid, acked, retry_limit,
-					       res, mpdu_retries, rts_retries,
-					       ampdu_stat, stage_tries,
-					       airtime_valid, airtime_us,
-					       rate_stages, rate_tries);
-			work_done++;
 		}
 	}
 	rcu_read_unlock();
