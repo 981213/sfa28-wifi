@@ -14,6 +14,7 @@
 #include <linux/sizes.h>
 #include <linux/skbuff.h>
 #include <linux/timer.h>
+#include <net/gro.h>
 #include <net/mac80211.h>
 #include <net/page_pool/helpers.h>
 
@@ -656,6 +657,26 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 	rcu_read_unlock();
 }
 
+static void sfa28_rx_deliver_list(struct napi_struct *napi, struct list_head *list)
+{
+	struct sk_buff *skb, *tmp;
+	unsigned int count = 0;
+
+	list_for_each_entry_safe(skb, tmp, list, list) {
+		skb_list_del_init(skb);
+		napi_gro_receive(napi, skb);
+
+		/*
+		 * RPS counts a fraglist as one backlog entry. Limit how
+		 * many RX buffers it can pin under small-packet overload.
+		 */
+		if (++count == 8) {
+			napi_gro_flush(napi, false);
+			count = 0;
+		}
+	}
+}
+
 static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
@@ -847,12 +868,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	if (sfa28_rx_refill_ring(sdev) > 0)
 		sfa28_ipc_trigger_rx_refill(sdev);
 
-	/*
-	 * Deliver batched RX frames without WiFi-side software GRO: SF19A28's
-	 * DWMAC 3.73a lacks hardware TSO, so coalescing into GRO super-SKBs
-	 * forces immediate software skb_gso_segment() on WiFi->Eth forwarding.
-	 */
-	netif_receive_skb_list(&rx_list);
+	sfa28_rx_deliver_list(napi, &rx_list);
 
 	/*
 	 * If allocation failure left the ring completely empty, schedule a
