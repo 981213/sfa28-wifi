@@ -1,18 +1,3 @@
-# Local machine-specific configuration (never commit)
-local.mk
-*.local.mk
-.env.local
-*.local.toml
-*.local.json
-.cargo/config.local.toml
-
-# Rust build artifacts
-/target/
-**/target/
-*.bin
-!blobs/*.bin
-*.elf
-
 # Linux kernel module build artifacts
 *.o
 *.ko
@@ -28,9 +13,7 @@ local.mk
 Module.symvers
 modules.order
 
-# Python / editor / temporary files
-__pycache__/
-*.pyc
+# Editor / temporary files
 *.log
 *.swp
 *~
