@@ -35,15 +35,20 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 
 	lockdep_assert_held(&sdev->mac_lock);
 
-	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
-	    !READ_ONCE(sdev->crashed))
-		sfa28_phy_set_key(sdev, SFA28_KEY_OP_CLEAR_ALL, 0,
-				  SFA28_STA_IDX_NONE, 0, SFA28_KEY_CIPHER_NULL,
-				  0, NULL, 0, NULL);
-
-	memset(sdev->gtk_conf, 0, sizeof(sdev->gtk_conf));
+	for (i = 0; i < ARRAY_SIZE(sdev->gtk_conf); i++)
+		WRITE_ONCE(sdev->gtk_conf[i], NULL);
 	for (i = 0; i < SFA28_MAX_PEERS; i++)
 		rcu_assign_pointer(sdev->peers[i], NULL);
+
+	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
+	    !READ_ONCE(sdev->crashed) && !sfa28_tx_drain_security(sdev)) {
+		int ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_CLEAR_ALL, 0,
+					    SFA28_STA_IDX_NONE, 0, SFA28_KEY_CIPHER_NULL,
+					    0, NULL, 0, NULL);
+
+		if (ret)
+			sfa28_tx_retire_failed(sdev, ret);
+	}
 }
 
 void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
@@ -66,6 +71,8 @@ void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
 					SFA28_KEY_CIPHER_NULL,
 					SFA28_KEY_FLAG_PAIRWISE, NULL, 0,
 					&hw_slot);
+		if (ret)
+			sfa28_tx_retire_failed(sdev, ret);
 		dev_info(sdev->dev,
 			 "%s: flushed deferred HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
 			 sdev->cfg->name, sta_idx, hw_slot, ssta->ptk_keyidx,
@@ -80,6 +87,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 {
 	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
 	bool pairwise = !!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
+	struct sfa28_sta *ssta = sta ? (struct sfa28_sta *)sta->drv_priv : NULL;
 	u8 hw_slot = SFA28_KEY_IDX_NONE;
 	int ret = 0;
 
@@ -91,21 +99,8 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	if (key->cipher != WLAN_CIPHER_SUITE_CCMP || key->keylen != 16)
 		return -EOPNOTSUPP;
 
-	if (key->keyidx >= 4)
+	if (key->keyidx < 0 || key->keyidx >= 4)
 		return -EOPNOTSUPP;
-
-	/*
-	 * Drain queued TX frames before retiring or overwriting an active
-	 * pairwise PTK so every frame carrying a mac80211-generated old-key
-	 * CCMP IV finishes transmitting while PTK_old is still loaded in Key
-	 * RAM (avoiding both cross-key PN reuse and a cType=NULL gap).
-	 */
-	if (pairwise && sta) {
-		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
-
-		if (READ_ONCE(ssta->ptk_hw_loaded))
-			sfa28_tx_flush(sdev, false);
-	}
 
 	mutex_lock(&sdev->mac_lock);
 	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
@@ -125,13 +120,10 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		}
 
 		if (pairwise) {
-			struct sfa28_sta *ssta;
-
 			if (!sta) {
 				mutex_unlock(&sdev->mac_lock);
 				return -EINVAL;
 			}
-			ssta = (struct sfa28_sta *)sta->drv_priv;
 			sta_idx = READ_ONCE(ssta->sta_idx);
 			vif_idx = ssta->vif_idx;
 			if (sta_idx >= SFA28_MAX_PEERS) {
@@ -143,6 +135,11 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				key_flags |= SFA28_KEY_FLAG_SPP_AMSDU;
 		}
 
+		/* A same-slot replacement must go through DISABLE_KEY first. */
+		if (pairwise ? ssta->ptk_conf : sdev->gtk_conf[key->keyidx]) {
+			mutex_unlock(&sdev->mac_lock);
+			return -EBUSY;
+		}
 		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_ADD, vif_idx,
 					sta_idx, key->keyidx,
 					SFA28_KEY_CIPHER_CCMP_128, key_flags,
@@ -152,17 +149,15 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			return ret;
 		}
 
+		key->hw_key_idx = hw_slot;
 		if (pairwise) {
-			struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
-
-			ssta->ptk_conf = key;
+			WRITE_ONCE(ssta->ptk_conf, key);
 			ssta->ptk_hw_loaded = true;
 			ssta->ptk_keyidx = key->keyidx;
 		} else {
-			sdev->gtk_conf[key->keyidx] = key;
+			WRITE_ONCE(sdev->gtk_conf[key->keyidx], key);
 		}
 
-		key->hw_key_idx = hw_slot;
 		/*
 		 * Request mac80211 to generate and prepend the 8-byte CCMP IV
 		 * header while hardware computes/appends the 8-byte MIC on TX.
@@ -181,17 +176,19 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				 key->keyidx);
 	} else {
 		if (pairwise) {
-			struct sfa28_sta *ssta;
 			u8 sta_idx;
 
 			if (!sta) {
 				mutex_unlock(&sdev->mac_lock);
 				return 0;
 			}
-			ssta = (struct sfa28_sta *)sta->drv_priv;
 			sta_idx = READ_ONCE(ssta->sta_idx);
 			if (sta_idx < SFA28_MAX_PEERS && ssta->ptk_conf == key) {
-				ssta->ptk_conf = NULL;
+				/* Old IVs, including firmware retries, must use the old PTK. */
+				WRITE_ONCE(ssta->ptk_conf, NULL);
+				ret = sfa28_tx_drain_key(sdev, key);
+				if (ret)
+					goto out;
 				/*
 				 * MT76-style in-place PTK0 replacement: while the
 				 * peer remains associated, keep the old PTK in
@@ -223,17 +220,23 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				}
 			}
 		} else if (sdev->gtk_conf[key->keyidx] == key) {
+			WRITE_ONCE(sdev->gtk_conf[key->keyidx], NULL);
+			ret = sfa28_tx_drain_key(sdev, key);
+			if (ret)
+				goto out;
 			ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, 0,
 						SFA28_STA_IDX_NONE, key->keyidx,
 						SFA28_KEY_CIPHER_NULL, 0,
 						NULL, 0, &hw_slot);
-			sdev->gtk_conf[key->keyidx] = NULL;
 			dev_info(sdev->dev,
 				 "%s: removed HW CCMP-128 GTK vif=0 slot=%u keyidx=%u (ret=%d)\n",
 				 sdev->cfg->name, hw_slot, key->keyidx, ret);
 		}
+		if (ret)
+			sfa28_tx_retire_failed(sdev, ret);
 	}
 
+out:
 	mutex_unlock(&sdev->mac_lock);
 
 	/* Synchronize any active NAPI RX poll after pairwise key transition. */

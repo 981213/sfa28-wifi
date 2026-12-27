@@ -17,9 +17,9 @@
 /**
  * Shared ABI version (`major << 16 | minor`).
  *
- * `0x0007_0A00` adds per-peer four-address RX decapsulation and its completion bit.
+ * `0x0007_0B00` requires host TX retirement before reusing a key or peer slot.
  */
-#define SFA28_ABI_VERSION 461312
+#define SFA28_ABI_VERSION 461568
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -809,6 +809,11 @@
 #define SFA28_KEY_OP_ADD 1
 
 #define SFA28_KEY_OP_CLEAR_ALL 2
+
+/**
+ * Reject new GTK submissions and discard queued CAB, retaining Key RAM until DEL.
+ */
+#define SFA28_KEY_OP_QUIESCE_GTK 3
 
 /**
  * Key RAM cipher types (`SetKeyReq::cipher`, matching MAC Core v10 `ENCR_CNTRL.C_TYPE_RAM`).

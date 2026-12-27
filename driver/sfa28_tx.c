@@ -542,7 +542,7 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 					u32 nr_segs, u16 tx_flags, bool no_ack,
 					bool linearized, u16 stop_linux_ac,
 					u8 sta_idx, u8 vif_idx, u8 key_id,
-					u8 tid)
+					u8 tid, u8 hw_key_idx)
 {
 	struct sfa28_tx_slot *slot = &ring->slots[slot_id];
 	struct sfa28_tx_meta_desc *meta = slot->meta_va;
@@ -551,6 +551,7 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	u32 i;
 
 	slot->skb = skb;
+	slot->hw_key_idx = hw_key_idx;
 	slot->nr_segs = (u8)nr_segs;
 	slot->seg_page_mask = seg_page_mask;
 	slot->rate_stages = plan->rate_stages;
@@ -685,6 +686,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	u16 tx_flags, stop_linux_ac;
 	u8 sta_idx = SFA28_STA_IDX_NONE;
 	u8 vif_idx = 0, key_id = 0, tid = 0;
+	u8 hw_key_idx = SFA28_KEY_IDX_NONE;
 	__le16 fc;
 	int slot_id;
 	struct ieee80211_key_conf *hw_key = info->control.hw_key;
@@ -743,6 +745,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	tx_flags = no_ack ? SFA28_TX_FLAG_NO_ACK : 0;
 	if (hw_key && hw_key->cipher == WLAN_CIPHER_SUITE_CCMP) {
 		key_id = (u8)(hw_key->keyidx & 0x03U);
+		hw_key_idx = hw_key->hw_key_idx;
 		if (hw_key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
 			if (sta_idx >= SFA28_MAX_PEERS) {
 				atomic_inc(&tx->host_tx_drops_invalid);
@@ -802,6 +805,28 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		goto err_unmap_segs;
 	}
 
+	/*
+	 * Retirement unpublishes the peer/key before taking each ring lock.
+	 * A concurrent enqueue either owns a visible slot or drops here, even
+	 * if it started mapping before DISABLE_KEY and the slot was reused.
+	 */
+	if (sta_idx < SFA28_MAX_PEERS &&
+	    unlikely(rcu_access_pointer(sdev->peers[sta_idx]) != sta))
+		goto stale;
+	if (tx_flags & SFA28_TX_FLAG_CCMP) {
+		const struct sfa28_sta *ssta;
+		const struct ieee80211_key_conf *current_key;
+
+		if (tx_flags & SFA28_TX_FLAG_KEY_PAIRWISE) {
+			ssta = (const struct sfa28_sta *)sta->drv_priv;
+			current_key = READ_ONCE(ssta->ptk_conf);
+		} else {
+			current_key = READ_ONCE(sdev->gtk_conf[key_id]);
+		}
+		if (unlikely(current_key != hw_key))
+			goto stale;
+	}
+
 	sub_idx = ring->sub_prod;
 	off = tx_sub_slot_off(ceva_ac, sub_idx);
 	stop_linux_ac = (tx_flags & SFA28_TX_FLAG_CAB) ?
@@ -829,10 +854,13 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 				    (u32)slot_id, sta, skb, txq, &plan, seg_dmas,
 				    seg_lens, seg_page_mask, nr_segs, tx_flags,
 				    no_ack, linearized, stop_linux_ac, sta_idx,
-				    vif_idx, key_id, tid);
+				    vif_idx, key_id, tid, hw_key_idx);
 	spin_unlock_bh(&ring->lock);
 	return true;
 
+stale:
+	spin_unlock_bh(&ring->lock);
+	atomic_inc(&tx->host_tx_drops_invalid);
 err_unmap_segs:
 	sfa28_tx_unmap_sg(sdev, seg_dmas, seg_lens, seg_page_mask, nr_segs);
 drop_free:
@@ -1651,6 +1679,116 @@ void sfa28_tx_irq_notify(struct sfa28_dev *sdev)
 {
 	if (READ_ONCE(sdev->tx.running) && sdev->rx.napi_dev)
 		napi_schedule(&sdev->rx.napi);
+}
+
+/* A host slot stays allocated through IRAM, DMA, CAB and all BA retries. */
+struct sfa28_tx_filter {
+	const struct sfa28_sta *sta;
+	int tid;
+	u8 key;
+};
+
+static bool sfa28_tx_matches(const struct sfa28_tx_slot *slot,
+			     const struct sfa28_tx_filter *filter)
+{
+	if (filter->sta)
+		return slot->sta_idx == filter->sta->sta_idx &&
+		       slot->sta_gen == filter->sta->sta_gen &&
+		       (filter->tid < 0 || slot->tid == filter->tid);
+	if (filter->key != SFA28_KEY_IDX_NONE)
+		return slot->hw_key_idx == filter->key;
+	/* CLEAR_ALL retires all peers and keys, including unprotected STA TX. */
+	return slot->sta_idx != SFA28_STA_IDX_NONE ||
+	       slot->hw_key_idx != SFA28_KEY_IDX_NONE;
+}
+
+static bool sfa28_tx_pending(struct sfa28_dev *sdev,
+			     const struct sfa28_tx_filter *filter)
+{
+	unsigned int ac, word;
+
+	if (!READ_ONCE(sdev->tx.running))
+		return false;
+	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
+		struct sfa28_tx_ac_ring *ring = &sdev->tx.ac[ac];
+
+		spin_lock_bh(&ring->lock);
+		for (word = 0; word < ARRAY_SIZE(ring->free_mask); word++) {
+			u64 used = ~ring->free_mask[word];
+
+			while (used) {
+				unsigned int id = word * 64 + __ffs64(used);
+
+				if (sfa28_tx_matches(&ring->slots[id], filter)) {
+					spin_unlock_bh(&ring->lock);
+					return true;
+				}
+				used &= used - 1;
+			}
+		}
+		spin_unlock_bh(&ring->lock);
+	}
+	return false;
+}
+
+void sfa28_tx_retire_failed(struct sfa28_dev *sdev, int err)
+{
+	/* Never reuse a key/peer whose last hardware reference is unknown. */
+	dev_err(sdev->dev, "TX retirement failed (%d), quarantining band\n", err);
+	WRITE_ONCE(sdev->crashed, true);
+	sfa28_schedule_recovery(sdev);
+}
+
+static int sfa28_tx_drain(struct sfa28_dev *sdev,
+			  const struct sfa28_tx_filter *filter)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(1000);
+
+	while (sfa28_tx_pending(sdev, filter)) {
+		if (READ_ONCE(sdev->crashed))
+			return -EIO;
+		if (time_after_eq(jiffies, deadline)) {
+			sfa28_tx_retire_failed(sdev, -ETIMEDOUT);
+			return -ETIMEDOUT;
+		}
+		sfa28_tx_irq_notify(sdev);
+		usleep_range(200, 500);
+	}
+	return READ_ONCE(sdev->crashed) ? -EIO : 0;
+}
+
+int sfa28_tx_drain_sta(struct sfa28_dev *sdev, const struct sfa28_sta *sta, int tid)
+{
+	const struct sfa28_tx_filter filter = { .sta = sta, .tid = tid };
+
+	return sfa28_tx_drain(sdev, &filter);
+}
+
+int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *key)
+{
+	const struct sfa28_tx_filter filter = { .key = key->hw_key_idx };
+	int ret;
+
+	/* Even ordinary multicast can be queued behind CAB until DTIM. */
+	if (!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
+	    sfa28_tx_pending(sdev, &filter)) {
+		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_QUIESCE_GTK, 0,
+					SFA28_STA_IDX_NONE, key->keyidx,
+					SFA28_KEY_CIPHER_NULL, 0, NULL, 0, NULL);
+		if (ret) {
+			sfa28_tx_retire_failed(sdev, ret);
+			return ret;
+		}
+	}
+
+	return sfa28_tx_drain(sdev, &filter);
+}
+
+int sfa28_tx_drain_security(struct sfa28_dev *sdev)
+{
+	const struct sfa28_tx_filter filter = { .key = SFA28_KEY_IDX_NONE };
+
+	return sfa28_tx_drain(sdev, &filter);
 }
 
 static bool sfa28_tx_rings_empty(struct sfa28_dev *sdev)

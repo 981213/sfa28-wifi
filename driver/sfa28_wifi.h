@@ -239,8 +239,13 @@ struct sfa28_tx_slot {
 	u8 sta_idx;
 	u8 tid;
 	bool txq_credited;
+	u8 hw_key_idx;
 	u32 sta_gen;
 };
+
+/* Keep the key tag in the existing padding before sta_gen. */
+static_assert(ALIGN(offsetof(struct sfa28_tx_slot, hw_key_idx), 4) ==
+	      offsetof(struct sfa28_tx_slot, sta_gen));
 
 struct sfa28_tx_ac_ring {
 	spinlock_t sched_lock;
@@ -617,6 +622,10 @@ void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev,
 int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
 bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);
+int sfa28_tx_drain_sta(struct sfa28_dev *sdev, const struct sfa28_sta *sta, int tid);
+int sfa28_tx_drain_key(struct sfa28_dev *sdev, const struct ieee80211_key_conf *key);
+int sfa28_tx_drain_security(struct sfa28_dev *sdev);
+void sfa28_tx_retire_failed(struct sfa28_dev *sdev, int err);
 void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop);
 u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev);
 

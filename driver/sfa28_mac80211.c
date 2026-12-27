@@ -275,10 +275,6 @@ static void sfa28_datapath_stop_locked(struct sfa28_dev *sdev,
 		rx_quiesced = (sfa28_phy_set_rx_config(sdev, false,
 						       sdev->cur_filter_flags) == 0);
 
-	/* Clear Key RAM and peer table only after TX and RX are quiesced. */
-	if (clear_sec)
-		sfa28_sec_clear_all_locked(sdev);
-
 	/* Disable shared NAPI via sfa28_rx_stop() BEFORE tearing down TX rings. */
 	if (tx_was_running)
 		sfa28_ipc_tx_irq_disable(sdev);
@@ -286,6 +282,9 @@ static void sfa28_datapath_stop_locked(struct sfa28_dev *sdev,
 		sfa28_rx_stop(sdev, rx_quiesced);
 	if (tx_was_running)
 		sfa28_tx_stop(sdev, tx_quiesced);
+	/* The TX stop path quarantines the band on unconfirmed DMA ownership. */
+	if (clear_sec)
+		sfa28_sec_clear_all_locked(sdev);
 }
 
 static int sfa28_ops_start(struct ieee80211_hw *hw)
@@ -808,7 +807,7 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 	 */
 	ssta->ps_sleeping = false;
 	ssta->ptk_hw_loaded = false;
-	ssta->ptk_conf = NULL;
+	WRITE_ONCE(ssta->ptk_conf, NULL);
 
 	if (!sdev->phy_ready || READ_ONCE(sdev->crashed))
 		return -EIO;
@@ -893,9 +892,12 @@ static bool sfa28_sta_remove_locked(struct sfa28_dev *sdev,
 		cleared_late = true;
 	}
 	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
-	    !READ_ONCE(sdev->crashed)) {
+	    !READ_ONCE(sdev->crashed) &&
+	    !sfa28_tx_drain_sta(sdev, ssta, -1)) {
 		int dret = sfa28_phy_sta_del(sdev, sta_idx, ssta->vif_idx, NULL);
 
+		if (dret)
+			sfa28_tx_retire_failed(sdev, dret);
 		dev_info(sdev->dev,
 			 "%s: STA %pM removed (sta_idx=%u ret=%d)\n",
 			 sdev->cfg->name, sta->addr, sta_idx, dret);
@@ -907,7 +909,7 @@ static bool sfa28_sta_remove_locked(struct sfa28_dev *sdev,
 	ssta->decap_offload = false;
 	WRITE_ONCE(ssta->use_4addr, false);
 	ssta->ptk_hw_loaded = false;
-	ssta->ptk_conf = NULL;
+	WRITE_ONCE(ssta->ptk_conf, NULL);
 	return cleared_late;
 }
 
@@ -994,6 +996,12 @@ static int sfa28_ops_set_tim(struct ieee80211_hw *hw,
 	if (!READ_ONCE(sdev->closing) && !READ_ONCE(sdev->crashed))
 		schedule_work(&sdev->tim_work);
 	return 0;
+}
+
+static void sfa28_ops_flush_sta(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+				struct ieee80211_sta *sta)
+{
+	sfa28_tx_drain_sta(sfa28_hw_to_dev(hw), (struct sfa28_sta *)sta->drv_priv, -1);
 }
 
 static void sfa28_ops_flush(struct ieee80211_hw *hw,
@@ -1298,28 +1306,30 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 		return 0;
 	}
 	case IEEE80211_AMPDU_TX_STOP_CONT:
-		mutex_lock(&sdev->mac_lock);
-		sfa28_phy_ba_action(sdev, SFA28_BA_ACTION_TX_STOP_CONT,
-				    sta_idx, (u8)tid, 0, 0, 0, NULL);
-		mutex_unlock(&sdev->mac_lock);
-		sfa28_tx_update_ba_credits(sdev, sta->txq[tid],
-					   SFA28_TX_NON_BA_CREDITS, false);
-		sfa28_tx_flush(sdev, false);
-		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
-		dev_info(sdev->dev,
-			 "%s: BA TX_STOP_CONT sta_idx=%u tid=%u\n",
-			 sdev->cfg->name, sta_idx, tid);
-		return 0;
 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT: {
+		bool cont = params->action == IEEE80211_AMPDU_TX_STOP_CONT;
+		u8 action = cont ? SFA28_BA_ACTION_TX_STOP_CONT :
+				   SFA28_BA_ACTION_TX_STOP_FLUSH;
+
 		mutex_lock(&sdev->mac_lock);
-		sfa28_phy_ba_action(sdev, SFA28_BA_ACTION_TX_STOP_FLUSH,
-				    sta_idx, (u8)tid, 0, 0, 0, NULL);
+		ret = sfa28_phy_ba_action(sdev, action, sta_idx, (u8)tid,
+					  0, 0, 0, NULL);
 		mutex_unlock(&sdev->mac_lock);
+		if (ret)
+			sfa28_tx_retire_failed(sdev, ret);
 		sfa28_tx_update_ba_credits(sdev, sta->txq[tid],
 					   SFA28_TX_NON_BA_CREDITS, false);
-		sfa28_tx_flush(sdev, true);
+		if (!ret)
+			sfa28_tx_drain_sta(sdev, ssta, tid);
+		if (cont) {
+			ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
+			dev_info(sdev->dev,
+				 "%s: BA TX_STOP_CONT sta_idx=%u tid=%u\n",
+				 sdev->cfg->name, sta_idx, tid);
+		}
 		return 0;
+	}
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -1423,6 +1433,7 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.set_tsf = sfa28_ops_set_tsf,
 	.reset_tsf = sfa28_ops_reset_tsf,
 	.flush = sfa28_ops_flush,
+	.flush_sta = sfa28_ops_flush_sta,
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
 	.change_chanctx = ieee80211_emulate_change_chanctx,
