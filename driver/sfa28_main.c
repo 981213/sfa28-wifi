@@ -819,5 +819,6 @@ static struct platform_driver sfa28_wifi_driver = {
 
 module_platform_driver(sfa28_wifi_driver);
 
+MODULE_IMPORT_NS("SFA28_RF");
 MODULE_DESCRIPTION("Siflower SF19A28 open-source WiFi driver");
 MODULE_LICENSE("GPL v2");

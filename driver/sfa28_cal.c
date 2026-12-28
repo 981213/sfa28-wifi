@@ -69,10 +69,7 @@ static int sfa28_cal_freq_to_chan_idx(u32 band, u16 freq)
 
 static u8 sfa28_cal_base_gain(struct sfa28_dev *sdev)
 {
-	if (sdev->cfg->band == SFA28_BAND_HB &&
-	    (sdev->rf_features & SFA28_RF_FEAT_EXPA_HB))
-		return 10U;
-	return 16U;
+	return sdev->rf_base_gain;
 }
 
 static int sfa28_cal_parse_blob_locked(struct sfa28_dev *sdev,

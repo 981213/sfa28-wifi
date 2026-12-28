@@ -1,0 +1,388 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/wireless/siflower,sf19a2890-rf.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Siflower SF19A2890 Catena WFAC2x2 (Begonia) Dual-Band WiFi RF
+
+maintainers:
+  - Chuanhong Guo <gch981213@gmail.com>
+
+description: |
+  The Siflower SF19A2890 SoC integrates a shared Catena WFAC2x2 (Begonia)
+  dual-band 2x2 MIMO RF front-end controller serving both the 2.4 GHz
+  (low-band, PHY index 0) and 5 GHz (high-band, PHY index 1) WMAC cores.
+  It also generates the 960 MHz reference clock required before accessing
+  either WMAC/Modem MMIO block, so both WMAC nodes reference it via `phys`.
+
+  Fail-safe PA Mode Policy
+  ------------------------
+  Driving Catena's high-power internal PA (iPA) gain table into an external
+  FEM/PA input can overdrive or permanently damage the external front-end.
+  Therefore, EVERY board Devicetree MUST explicitly declare the PA topology
+  for both bands:
+    - Low band (2.4 GHz): either `siflower,lb-internal-pa` OR `siflower,lb-fem-ctrl`
+    - High band (5 GHz):  either `siflower,hb-internal-pa` OR `siflower,hb-fem-ctrl`
+  Omitting both or specifying both on either band is rejected with `-EINVAL`.
+
+  Built-in Gain Presets vs. Optional Overrides
+  --------------------------------------------
+  The driver ships Catena's standard silicon-level TX gain LUT presets for
+  internal-PA and external-PA modes (and snapshots the native iPA tables from
+  `rf_default_reg.bin` at load time). Most boards only need to declare the
+  per-band PA mode and, for EXPA bands, the board-specific FEM pin truth table
+  (`siflower,{lb,hb}-fem-ctrl` and optional `siflower,hb-fem-rx-step2`).
+  Optional `siflower,{hb,lb}-tx-gain-table`, `siflower,lb-dbb-gain-table`,
+  and `siflower,{lb,hb}-base-gain` properties are provided only for boards
+  that deviate from the standard Catena presets.
+
+  Building a Board DT from Siflower Vendor Firmware
+  -------------------------------------------------
+  When porting a router from stock Siflower OpenWrt / 1806 SDK firmware,
+  inspect the extracted rootfs (typically squashfs) and vendor DTB / boot log:
+
+  1. Determine whether LB (2.4 GHz) and HB (5 GHz) use iPA or EXPA
+     CAUTION: Do NOT rely solely on the presence of `/lib/firmware/sf_rf_expa_config.ini`,
+     because Siflower's SDK installs a default copy even on iPA boards. Confirm via:
+       a) Stock boot log (`dmesg`): look for
+            `hb_ex_pa_exist <0|1>, lb_ex_pa_exist <0|1>`
+          and whether `rf_trx_set_rfappconfig` / `command header: 8368` is printed.
+       b) Stock DTB (`wlan_rf` node): check `force_expa` / `gpio-expa` (active-low
+          on stock boards) and inspect the PCB for external 2.4/5 GHz FEM ICs.
+       c) `/lib/firmware/sf_rf_expa_config.ini`: if one band's entries are all
+          `0xf0` (IDLE/RX/TX/PA = `0xf0`, as on vendor `sf_rf_expa_config_hwa.ini`),
+          that is a strong hint that the band has no external FEM—still confirm
+          with stock `dmesg` (`*_ex_pa_exist`) and PCB inspection before setting
+          `siflower,*-internal-pa`.
+
+  2. Convert `/lib/firmware/sf_rf_expa_config.ini` (EXPA bands only)
+     Vendor keys are grouped per chain and state:
+       LB1_EXTERNAL_PA_CONF_IN_IDLE=0xA0   LB2_EXTERNAL_PA_CONF_IN_IDLE=0xB0
+       LB1_EXTERNAL_PA_CONF_IN_RX=0xA1     LB2_EXTERNAL_PA_CONF_IN_RX=0xB1
+       LB1_EXTERNAL_PA_CONF_IN_TX=0xA2     LB2_EXTERNAL_PA_CONF_IN_TX=0xB2
+       LB1_EXTERNAL_PA_CONF_IN_PA=0xA3     LB2_EXTERNAL_PA_CONF_IN_PA=0xB3
+     Pack them into 8 bytes in per-chain `[idle rx tx pa]` order:
+       siflower,lb-fem-ctrl = [ A0 A1 A2 A3  B0 B1 B2 B3 ];
+     Do the same for `HB1_*` / `HB2_*` -> `siflower,hb-fem-ctrl`.
+     If HB uses EXPA and `/lib/firmware/sf_rf_expa_config.ini` sets:
+       HB_RX_STEP2_VALUE=0xXX  -> siflower,hb-fem-rx-step2 = /bits/ 8 <0xXX>;
+       HB_RX_STEP2_DELAY=0xYY  -> siflower,hb-fem-rx-step2-delay = /bits/ 8 <0xYY>; (omit if 0xc8)
+       HB_TX_STEP2_DELAY=0xZZ  -> siflower,hb-fem-tx-step2-delay = /bits/ 8 <0xZZ>; (omit if 0xc8)
+     Note: On SF19A28 Fullmask silicon, pad OEN polarity is inverted, so valid
+     enabled FEM control bytes normally have the high nibble set (`0xf_`).
+
+  3. Convert `/lib/firmware/rf_trx_path.ini` (optional)
+     Contains `TRX_PATH_CFG=0xNN` (bitmask: bit0..7 = lb1_rx, lb1_tx, lb2_rx,
+     lb2_tx, hb1_rx, hb1_tx, hb2_rx, hb2_tx).
+       - If `0xFF` (standard 2T2R dual-band): omit `siflower,trx-path-mask`.
+       - Otherwise (e.g. 1T1R SKU): set `siflower,trx-path-mask = /bits/ 8 <0xNN>;`.
+
+  4. Check `/lib/firmware/rf_hb_gain_table.ini` and `/lib/firmware/rf_lb_gain_table.ini`
+     Compare the 32 values (`rf_{hb,lb}_gain_table_0..31=0xNNNN`) against the
+     driver's built-in tables in `driver/rf/sfa28_rf_gain.c`:
+       - Standard HB EXPA starts at `0x0005` and ends at `0x01b5` -> omit DT override.
+       - Standard LB iPA starts at `0x009d` and ends at `0x01ff` -> omit DT override.
+       - Standard LB EXPA starts at `0x0006` and ends at `0x0162` -> omit DT override.
+       - Only if a vendor board uses a genuinely custom table, copy the 32
+         16-bit values in index order 0..31 into `siflower,{hb,lb}-tx-gain-table`.
+
+  5. Check `BASE_GAIN` overrides (rare, e.g. CSD variants)
+     In stock `dmesg`, look for:
+       `property_id 44 property_value <HB_BASE_GAIN>`
+       `property_id 45 property_value <LB_BASE_GAIN>`
+     Standard defaults are LB=16, HB=16 (iPA), HB=10 (EXPA). Only add
+     `siflower,{lb,hb}-base-gain` if the board uses a non-default value (for
+     example, some vendor CSD builds use `HB_BASE_GAIN = 3` with the native
+     `rf_default_reg.bin` table).
+
+  6. Map the `factory` SPI NOR partition via `nvmem-cells`
+     Find the `factory` partition offset in the stock DTB/partition table:
+       - `calibration` cell: offset `0x800`, length `0xd36` (V4 dual-antenna
+         table, header `"V4"`) or `0x69d` (legacy V2/V3/XO table). Bytes `[2..3]`
+         hold the little-endian XO crystal capacitor value.
+       - `cooling-temperature` cell (optional): offset `0xae`, length `0x2`.
+
+  7. Vendor files NOT placed in Devicetree
+       - `/lib/firmware/rf_pmem.bin` and `/lib/firmware/rf_default_reg.bin`:
+         chip firmware blobs loaded via `request_firmware()`.
+       - `/lib/firmware/rf_gain_table.ini`: obsolete vendor subband offset file.
+       - `/lib/firmware/dig_gaintable*.ini`: Modem/RC digital gain LUT belonging
+         to the WMAC cores, not `wlan_rf`.
+
+properties:
+  compatible:
+    const: siflower,sf19a2890-rf
+
+  reg:
+    items:
+      - description: Catena RF APB MMIO register space
+      - description: System manager RF SRAM memory-control register
+      - description: System manager CATIP_SYSM_RESET register
+
+  reg-names:
+    items:
+      - const: rf
+      - const: memory-control
+      - const: system-reset
+
+  interrupts:
+    maxItems: 1
+    description: Catena RF management Port 1 interrupt (GIC shared 187, level-low).
+
+  clocks:
+    minItems: 4
+    maxItems: 4
+
+  clock-names:
+    items:
+      - const: bus
+      - const: axi
+      - const: boot
+      - const: lp
+
+  resets:
+    maxItems: 1
+
+  "#phy-cells":
+    const: 1
+    description: |
+      0 = 2.4 GHz (low-band) WMAC consumer
+      1 = 5 GHz (high-band) WMAC consumer
+
+  "#thermal-sensor-cells":
+    const: 0
+
+  nvmem-cells:
+    minItems: 1
+    maxItems: 2
+
+  nvmem-cell-names:
+    minItems: 1
+    maxItems: 2
+    items:
+      enum:
+        - calibration
+        - cooling-temperature
+
+  siflower,lb-internal-pa:
+    type: boolean
+    description: |
+      Declare that the 2.4 GHz band uses Catena's internal PA with no external
+      FEM. Mutually exclusive with `siflower,lb-fem-ctrl`.
+
+  siflower,hb-internal-pa:
+    type: boolean
+    description: |
+      Declare that the 5 GHz band uses Catena's internal PA with no external
+      FEM. Mutually exclusive with `siflower,hb-fem-ctrl`.
+
+  siflower,lb-fem-ctrl:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 8
+    maxItems: 8
+    description: |
+      External 2.4 GHz FEM control pin truth table for both RF chains, ordered
+      as `[lb1_idle, lb1_rx, lb1_tx, lb1_pa, lb2_idle, lb2_rx, lb2_tx, lb2_pa]`.
+      Presence enables LB external PA mode. Mutually exclusive with
+      `siflower,lb-internal-pa`.
+
+  siflower,hb-fem-ctrl:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 8
+    maxItems: 8
+    description: |
+      External 5 GHz FEM control pin truth table for both RF chains, ordered
+      as `[hb1_idle, hb1_rx, hb1_tx, hb1_pa, hb2_idle, hb2_rx, hb2_tx, hb2_pa]`.
+      Presence enables HB external PA mode. Mutually exclusive with
+      `siflower,hb-internal-pa`.
+
+  siflower,hb-fem-rx-step2:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    description: |
+      Optional 5 GHz external FEM two-stage RX control pin byte (applied to both
+      HB1 and HB2 via Catena property 51 on firmware >= 1.10). Only valid when
+      `siflower,hb-fem-ctrl` is present.
+
+  siflower,hb-fem-rx-step2-delay:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    default: 0xc8
+    description: |
+      Two-stage RX transition delay programmed to Catena property 49 when
+      `siflower,hb-fem-rx-step2` is set.
+
+  siflower,hb-fem-tx-step2-delay:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    default: 0xc8
+    description: |
+      Two-stage TX transition delay programmed to Catena property 50 when
+      `siflower,hb-fem-rx-step2` is set.
+
+  siflower,trx-path-mask:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    minimum: 1
+    maximum: 255
+    default: 0xff
+    description: |
+      8-bit Catena TRX chain enable mask passed to `APP_ConfigTrx`:
+      bit0=lb1_rx, bit1=lb1_tx, bit2=lb2_rx, bit3=lb2_tx,
+      bit4=hb1_rx, bit5=hb1_tx, bit6=hb2_rx, bit7=hb2_tx.
+
+  siflower,lb-base-gain:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    minimum: 0
+    maximum: 31
+    default: 16
+    description: |
+      Optional override for Catena `LB_BASE_GAIN` (property 45) in dual-cal mode.
+
+  siflower,hb-base-gain:
+    $ref: /schemas/types.yaml#/definitions/uint8
+    minimum: 0
+    maximum: 31
+    description: |
+      Optional override for Catena `HB_BASE_GAIN` (property 44) in dual-cal mode.
+      Defaults to 16 for internal PA and 10 for external FEM.
+
+  siflower,hb-tx-gain-table:
+    $ref: /schemas/types.yaml#/definitions/uint16-array
+    minItems: 32
+    maxItems: 32
+    description: |
+      Optional custom 32-entry 5 GHz analog TX gain table written to
+      `HB_TX_GAIN_TABLE_0` (0x01a0..0x01bf) after Catena activation.
+
+  siflower,lb-tx-gain-table:
+    $ref: /schemas/types.yaml#/definitions/uint16-array
+    minItems: 32
+    maxItems: 32
+    description: |
+      Optional custom 32-entry 2.4 GHz analog TX gain table written to
+      `LB_TX_GAIN_TABLE_0` (0x11a0..0x11bf) after Catena activation.
+
+  siflower,lb-dbb-gain-table:
+    $ref: /schemas/types.yaml#/definitions/uint16-array
+    minItems: 16
+    maxItems: 16
+    description: |
+      Optional custom 16-entry 2.4 GHz TX digital baseband gain table written
+      to `LB_TX_DBB_GAIN_TABLE_0` (0x11d0..0x11df) after Catena activation.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - clocks
+  - clock-names
+  - resets
+  - "#phy-cells"
+
+allOf:
+  - oneOf:
+      - required:
+          - siflower,lb-internal-pa
+      - required:
+          - siflower,lb-fem-ctrl
+  - oneOf:
+      - required:
+          - siflower,hb-internal-pa
+      - required:
+          - siflower,hb-fem-ctrl
+  - if:
+      required:
+        - siflower,hb-internal-pa
+    then:
+      properties:
+        siflower,hb-fem-rx-step2: false
+        siflower,hb-fem-rx-step2-delay: false
+        siflower,hb-fem-tx-step2-delay: false
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/clock/siflower,sf19a2890-clk.h>
+    #include <dt-bindings/interrupt-controller/mips-gic.h>
+
+    /* Example 1: Internal-PA board (SF19A2890 EVB) */
+    phy@11c00000 {
+        compatible = "siflower,sf19a2890-rf";
+        reg = <0x11c00000 0x600000>,
+              <0x19e08814 0x4>,
+              <0x19e02c6c 0x2>;
+        reg-names = "rf", "memory-control", "system-reset";
+        interrupts = <GIC_SHARED 187 IRQ_TYPE_LEVEL_LOW>;
+        clocks = <&clk CLK_MUXDIV_BUS2>, <&rfclk 1>, <&rfclk 2>, <&rfclk 3>;
+        clock-names = "bus", "axi", "boot", "lp";
+        resets = <&rfrst 0>;
+        #phy-cells = <1>;
+        #thermal-sensor-cells = <0>;
+        siflower,lb-internal-pa;
+        siflower,hb-internal-pa;
+        nvmem-cells = <&wifi_calibration_factory_800>,
+                      <&cooling_temperature_factory_ae>;
+        nvmem-cell-names = "calibration", "cooling-temperature";
+    };
+
+  - |
+    #include <dt-bindings/clock/siflower,sf19a2890-clk.h>
+    #include <dt-bindings/interrupt-controller/mips-gic.h>
+
+    /*
+     * Example 2: Dual-band external FEM router (Tenda AC10 V5 sf_rf_expa_config.ini;
+     * generic Siflower 1806 SDK dual-EXPA boards instead use HB [f0 f0 f0 f1] and
+     * step2 0xf6).
+     */
+    phy@11c00000 {
+        compatible = "siflower,sf19a2890-rf";
+        reg = <0x11c00000 0x600000>,
+              <0x19e08814 0x4>,
+              <0x19e02c6c 0x2>;
+        reg-names = "rf", "memory-control", "system-reset";
+        interrupts = <GIC_SHARED 187 IRQ_TYPE_LEVEL_LOW>;
+        clocks = <&clk CLK_MUXDIV_BUS2>, <&rfclk 1>, <&rfclk 2>, <&rfclk 3>;
+        clock-names = "bus", "axi", "boot", "lp";
+        resets = <&rfrst 0>;
+        #phy-cells = <1>;
+        #thermal-sensor-cells = <0>;
+        /* Per chain: idle, rx, tx, pa */
+        siflower,lb-fem-ctrl = [
+            f0 f6 f4 f1
+            f0 f6 f4 f1
+        ];
+        siflower,hb-fem-ctrl = [
+            f0 f4 f4 f3
+            f0 f4 f4 f3
+        ];
+        siflower,hb-fem-rx-step2 = /bits/ 8 <0xf4>;
+        nvmem-cells = <&wifi_calibration_factory_800>;
+        nvmem-cell-names = "calibration";
+    };
+
+  - |
+    #include <dt-bindings/clock/siflower,sf19a2890-clk.h>
+    #include <dt-bindings/interrupt-controller/mips-gic.h>
+
+    /* Example 3: Mixed LB internal PA + HB external FEM board */
+    phy@11c00000 {
+        compatible = "siflower,sf19a2890-rf";
+        reg = <0x11c00000 0x600000>,
+              <0x19e08814 0x4>,
+              <0x19e02c6c 0x2>;
+        reg-names = "rf", "memory-control", "system-reset";
+        interrupts = <GIC_SHARED 187 IRQ_TYPE_LEVEL_LOW>;
+        clocks = <&clk CLK_MUXDIV_BUS2>, <&rfclk 1>, <&rfclk 2>, <&rfclk 3>;
+        clock-names = "bus", "axi", "boot", "lp";
+        resets = <&rfrst 0>;
+        #phy-cells = <1>;
+        #thermal-sensor-cells = <0>;
+        siflower,lb-internal-pa;
+        siflower,hb-fem-ctrl = [
+            f0 f4 f4 f5
+            f0 f4 f4 f5
+        ];
+        siflower,hb-fem-rx-step2 = /bits/ 8 <0xf8>;
+        nvmem-cells = <&wifi_calibration_factory_800>;
+        nvmem-cell-names = "calibration";
+    };

@@ -493,6 +493,7 @@ struct sfa28_dev {
 	bool rf_registered;
 	bool phy_ready;
 	u32 rf_features;
+	u8 rf_base_gain;
 	u8 mac_addr[ETH_ALEN];
 	u32 mon_count;
 	u32 assoc_sta_count;

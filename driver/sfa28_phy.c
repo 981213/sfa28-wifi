@@ -12,7 +12,7 @@
 #include <linux/slab.h>
 
 #include "sfa28_wifi.h"
-#include "sf_wifi_rf.h"
+#include "sfa28_rf.h"
 
 static int sfa28_fw_status_to_errno(s16 st)
 {
@@ -191,30 +191,45 @@ int sfa28_phy_load_microcode(struct sfa28_dev *sdev)
 				      SFA28_PHY_RAM_AGC, 2048U);
 }
 
-static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
+static int sfa28_rf_event_cb(void *data, enum sfa28_rf_event event)
 {
 	struct sfa28_dev *sdev = data;
 	struct sfa28_rf_event_req req;
 	int ret;
 
-	if (READ_ONCE(sdev->closing) || !READ_ONCE(sdev->dsp_running) ||
-	    READ_ONCE(sdev->crashed) || READ_ONCE(sdev->recovering) ||
-	    !READ_ONCE(sdev->phy_ready))
-		return RF_RET_OK;
+	if (READ_ONCE(sdev->closing))
+		return 0;
+
+	/*
+	 * Handle FATAL_RESET even during single-band recovery so a concurrent
+	 * RF reset marks the in-flight boot crashed and re-queues recovery_work.
+	 */
+	if (event == SFA28_RF_EVENT_FATAL_RESET) {
+		dev_err(sdev->dev,
+			"%s: Catena RF fatal reset; scheduling band recovery\n",
+			sdev->cfg->name);
+		WRITE_ONCE(sdev->crashed, true);
+		sfa28_schedule_recovery(sdev);
+		return 0;
+	}
+
+	if (!READ_ONCE(sdev->dsp_running) || READ_ONCE(sdev->crashed) ||
+	    READ_ONCE(sdev->recovering) || !READ_ONCE(sdev->phy_ready))
+		return 0;
 
 	memset(&req, 0, sizeof(req));
 	switch (event) {
-	case RF_EVENT_STOP_BUSINESS:
+	case SFA28_RF_EVENT_STOP_BUSINESS:
 		req.event = cpu_to_le32(SFA28_RF_EVT_STOP_BUSINESS);
 		break;
-	case RF_EVENT_START_BUSINESS:
+	case SFA28_RF_EVENT_START_BUSINESS:
 		req.event = cpu_to_le32(SFA28_RF_EVT_START_BUSINESS);
 		break;
-	case RF_EVENT_TRX_RECALI:
+	case SFA28_RF_EVENT_TRX_RECALI:
 		req.event = cpu_to_le32(SFA28_RF_EVT_TRX_RECALI);
 		break;
 	default:
-		return RF_RET_OK;
+		return 0;
 	}
 
 	mutex_lock(&sdev->mac_lock);
@@ -222,7 +237,7 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 	    READ_ONCE(sdev->crashed) || READ_ONCE(sdev->recovering) ||
 	    !READ_ONCE(sdev->phy_ready)) {
 		mutex_unlock(&sdev->mac_lock);
-		return RF_RET_OK;
+		return 0;
 	}
 	ret = sfa28_rpc_exec(sdev, SFA28_CMD_RF_EVENT, &req, sizeof(req),
 			     NULL, 0);
@@ -230,15 +245,15 @@ static int sfa28_rf_event_cb(void *data, u32 event, u32 flags, void *parameters)
 
 	if (ret) {
 		dev_warn(sdev->dev, "RF event %u failed: %d\n", event, ret);
-		return RF_RET_FAILED;
+		return ret;
 	}
-	return RF_RET_OK;
+	return 0;
 }
 
 int sfa28_phy_reinit(struct sfa28_dev *sdev)
 {
 	struct sfa28_phy_mac_init_req req;
-	int rf_feat_raw;
+	struct sfa28_rf_caps rf_caps;
 	u32 rf_feat = 0;
 	int ret;
 
@@ -249,14 +264,20 @@ int sfa28_phy_reinit(struct sfa28_dev *sdev)
 				 SFA28_RX_FILTER_ACCEPT_CONTROL |
 				 SFA28_RX_FILTER_ACCEPT_OTHER_BSS;
 
-	rf_feat_raw = sf_wifi_rf_get_features(sdev->rf_phy);
-	if (rf_feat_raw & RF_FEATURE_SUPPORT_EXTERNAL_PA_LB)
+	ret = sfa28_rf_get_caps(sdev->rf_phy, &rf_caps);
+	if (ret) {
+		dev_err(sdev->dev, "sfa28_rf_get_caps failed: %d\n", ret);
+		return ret;
+	}
+	if (rf_caps.ext_pa_lb)
 		rf_feat |= SFA28_RF_FEAT_EXPA_LB;
-	if (rf_feat_raw & RF_FEATURE_SUPPORT_EXTERNAL_PA_HB)
+	if (rf_caps.ext_pa_hb)
 		rf_feat |= SFA28_RF_FEAT_EXPA_HB;
-	if (rf_feat_raw & RF_FEATURE_DUAL_ANTENNA_CALIBRATE)
+	if (rf_caps.dual_cal)
 		rf_feat |= SFA28_RF_FEAT_DUAL_CAL;
 	sdev->rf_features = rf_feat;
+	sdev->rf_base_gain = (sdev->cfg->band == SFA28_BAND_HB) ?
+			     rf_caps.hb_base_gain : rf_caps.lb_base_gain;
 
 	memset(&req, 0, sizeof(req));
 	req.rf_features = cpu_to_le32(rf_feat);
@@ -264,6 +285,8 @@ int sfa28_phy_reinit(struct sfa28_dev *sdev)
 	req.init_center1_freq = cpu_to_le16(sdev->cur_center1);
 	req.init_bw = sdev->cur_bw;
 	memcpy(req.mac_addr, sdev->mac_addr, ETH_ALEN);
+	req.rf_base_gain = SFA28_RF_BASE_GAIN_VALID |
+			   (sdev->rf_base_gain & SFA28_RF_BASE_GAIN_MASK);
 	req.rx_filter_flags = cpu_to_le32(sdev->cur_filter_flags);
 
 	ret = sfa28_rpc_exec(sdev, SFA28_CMD_PHY_MAC_INIT, &req, sizeof(req),
@@ -306,24 +329,29 @@ int sfa28_phy_init(struct sfa28_dev *sdev)
 {
 	int ret;
 
-	ret = sfa28_phy_reinit(sdev);
-	if (ret)
-		return ret;
-
 	/*
-	 * Register the RF event callback once at probe time; single-band crash
-	 * recovery keeps the registration active (returning RF_RET_OK while
-	 * recovering) so we never acquire sfa28_rf's bb_mtx under mac_lock.
+	 * Register the RF event callback before initializing PHY/MAC (outside
+	 * mac_lock, preserving state_lock -> mac_lock order) so an RF IRQ can
+	 * serialize behind mac_lock once init starts. Single-band crash
+	 * recovery keeps the registration active.
 	 */
 	if (!sdev->rf_registered) {
-		ret = sf_wifi_rf_register(sdev->rf_phy, sfa28_rf_event_cb, sdev);
+		ret = sfa28_rf_register_client(sdev->rf_phy, sfa28_rf_event_cb,
+					       sdev);
 		if (ret) {
-			dev_err(sdev->dev, "sf_wifi_rf_register failed: %d\n",
-				ret);
-			WRITE_ONCE(sdev->phy_ready, false);
+			dev_err(sdev->dev,
+				"sfa28_rf_register_client failed: %d\n", ret);
 			return ret;
 		}
 		sdev->rf_registered = true;
+	}
+
+	mutex_lock(&sdev->mac_lock);
+	ret = sfa28_phy_reinit(sdev);
+	mutex_unlock(&sdev->mac_lock);
+	if (ret) {
+		sfa28_phy_fini(sdev);
+		return ret;
 	}
 	return 0;
 }
@@ -331,7 +359,7 @@ int sfa28_phy_init(struct sfa28_dev *sdev)
 void sfa28_phy_fini(struct sfa28_dev *sdev)
 {
 	if (sdev->rf_registered) {
-		sf_wifi_rf_unregister(sdev->rf_phy);
+		sfa28_rf_unregister_client(sdev->rf_phy);
 		sdev->rf_registered = false;
 	}
 	WRITE_ONCE(sdev->phy_ready, false);
