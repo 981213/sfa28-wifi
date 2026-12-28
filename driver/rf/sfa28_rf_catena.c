@@ -50,10 +50,10 @@ int sfa28_rf_rsbus_read(struct sfa28_rf *rf, u16 addr, u16 *val)
 	return 0;
 }
 
-static int sfa28_rf_cmd_locked(struct sfa28_rf *rf, u16 cmd,
-			       const u16 *args, u8 nargs,
-			       u16 *resp_data, u8 expected_data,
-			       unsigned int timeout_us)
+static int sfa28_rf_cmd_locked_opts(struct sfa28_rf *rf, u16 cmd,
+				    const u16 *args, u8 nargs,
+				    u16 *resp_data, u8 expected_data,
+				    unsigned int timeout_us, bool quiet)
 {
 	u16 hdr, rtc;
 	u8 argc, i;
@@ -72,39 +72,45 @@ static int sfa28_rf_cmd_locked(struct sfa28_rf *rf, u16 cmd,
 		(hdr & SFA28_RF_RSP_READY) && FIELD_GET(SFA28_RF_RSP_ID_MASK, hdr),
 		100, timeout_us);
 	if (ret) {
-		dev_err(rf->dev, "ASP cmd 0x%04x timed out (rsp_hdr=0x%04x)\n",
-			cmd, hdr);
+		if (!quiet)
+			dev_err(rf->dev,
+				"ASP cmd 0x%04x timed out (rsp_hdr=0x%04x)\n",
+				cmd, hdr);
 		return -ETIMEDOUT;
 	}
 
 	if (hdr & SFA28_RF_RSP_ERR) {
 		rtc = sfa28_rf_read(rf, SFA28_RF_CMD_ML_P1 + SFA28_RF_CMD_OFF_RSP_RTC);
-		dev_err(rf->dev,
-			"ASP cmd 0x%04x failed (rsp_hdr=0x%04x rtc=0x%04x)\n",
-			cmd, hdr, rtc);
+		if (!quiet)
+			dev_err(rf->dev,
+				"ASP cmd 0x%04x failed (rsp_hdr=0x%04x rtc=0x%04x)\n",
+				cmd, hdr, rtc);
 		return -EIO;
 	}
 
 	if (FIELD_GET(SFA28_RF_RSP_ID_MASK, hdr) !=
 	    FIELD_GET(SFA28_RF_RSP_ID_MASK, cmd)) {
-		dev_err(rf->dev,
-			"ASP cmd 0x%04x response ID mismatch (rsp_hdr=0x%04x)\n",
-			cmd, hdr);
+		if (!quiet)
+			dev_err(rf->dev,
+				"ASP cmd 0x%04x response ID mismatch (rsp_hdr=0x%04x)\n",
+				cmd, hdr);
 		return -EPROTO;
 	}
 
 	argc = FIELD_GET(SFA28_RF_RSP_ARGC_MASK, hdr);
 	if (argc != expected_data + 1) {
-		dev_err(rf->dev,
-			"ASP cmd 0x%04x unexpected argc %u (expected %u)\n",
-			cmd, argc, expected_data + 1);
+		if (!quiet)
+			dev_err(rf->dev,
+				"ASP cmd 0x%04x unexpected argc %u (expected %u)\n",
+				cmd, argc, expected_data + 1);
 		return -EPROTO;
 	}
 
 	rtc = sfa28_rf_read(rf, SFA28_RF_CMD_ML_P1 + SFA28_RF_CMD_OFF_RSP_RTC);
 	if (rtc != 0) {
-		dev_err(rf->dev, "ASP cmd 0x%04x returned rtc=0x%04x\n",
-			cmd, rtc);
+		if (!quiet)
+			dev_err(rf->dev, "ASP cmd 0x%04x returned rtc=0x%04x\n",
+				cmd, rtc);
 		return -EIO;
 	}
 
@@ -115,13 +121,24 @@ static int sfa28_rf_cmd_locked(struct sfa28_rf *rf, u16 cmd,
 	return 0;
 }
 
-int sfa28_rf_get_property_locked(struct sfa28_rf *rf, u8 prop_id, u16 *val)
+static int sfa28_rf_cmd_locked(struct sfa28_rf *rf, u16 cmd,
+			       const u16 *args, u8 nargs,
+			       u16 *resp_data, u8 expected_data,
+			       unsigned int timeout_us)
+{
+	return sfa28_rf_cmd_locked_opts(rf, cmd, args, nargs,
+					resp_data, expected_data,
+					timeout_us, false);
+}
+
+int sfa28_rf_get_property_locked(struct sfa28_rf *rf, u8 prop_id, u16 *val,
+				 bool quiet)
 {
 	u16 args[2] = { prop_id, 1 };
 
-	return sfa28_rf_cmd_locked(rf, SFA28_RF_CMD_GEN_GET_PROPERTY,
-				   args, ARRAY_SIZE(args), val, 1,
-				   SFA28_RF_CMD_TIMEOUT_US);
+	return sfa28_rf_cmd_locked_opts(rf, SFA28_RF_CMD_GEN_GET_PROPERTY,
+					args, ARRAY_SIZE(args), val, 1,
+					SFA28_RF_CMD_TIMEOUT_US, quiet);
 }
 
 int sfa28_rf_set_property_locked(struct sfa28_rf *rf, u8 prop_id, u16 val)

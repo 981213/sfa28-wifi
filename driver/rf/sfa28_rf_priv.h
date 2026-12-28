@@ -126,13 +126,19 @@ struct sfa28_rf {
 
 	struct sfa28_rf_client clients[SFA28_RF_NUM_BANDS];
 	struct sfa28_rf_phy phys[SFA28_RF_NUM_BANDS];
+
+#ifdef CONFIG_DEBUG_FS
+	struct dentry *debugfs;
+	u16 dbg_reg_addr;
+#endif
 };
 
 /* sfa28_rf_catena.c */
 u16 sfa28_rf_read(struct sfa28_rf *rf, u16 addr);
 void sfa28_rf_write(struct sfa28_rf *rf, u16 addr, u16 val);
 int sfa28_rf_rsbus_read(struct sfa28_rf *rf, u16 addr, u16 *val);
-int sfa28_rf_get_property_locked(struct sfa28_rf *rf, u8 prop_id, u16 *val);
+int sfa28_rf_get_property_locked(struct sfa28_rf *rf, u8 prop_id, u16 *val,
+				 bool quiet);
 int sfa28_rf_set_property_locked(struct sfa28_rf *rf, u8 prop_id, u16 val);
 int sfa28_rf_load_fw_locked(struct sfa28_rf *rf);
 void sfa28_rf_heat_pa_locked(struct sfa28_rf *rf, unsigned int duration_ms);
@@ -146,10 +152,22 @@ int sfa28_rf_get_trx_status_locked(struct sfa28_rf *rf, unsigned int band,
 /* sfa28_rf_core.c */
 int sfa28_rf_read_strict_u8(struct device *dev, const char *prop,
 			    u8 *val, bool *present);
+int sfa28_rf_read_temp_dev(struct sfa28_rf *rf, int *temp_mc);
+int sfa28_rf_trigger_recal(struct sfa28_rf *rf, u16 irq_bits);
 
 /* sfa28_rf_gain.c */
 int sfa28_rf_parse_gain_dt(struct sfa28_rf *rf);
 void sfa28_rf_apply_gain_tables_locked(struct sfa28_rf *rf);
 void sfa28_rf_restore_def_gain_tables_locked(struct sfa28_rf *rf);
+
+/* sfa28_rf_debugfs.c */
+#ifdef CONFIG_DEBUG_FS
+int sfa28_rf_debugfs_init(struct sfa28_rf *rf);
+#else
+static inline int sfa28_rf_debugfs_init(struct sfa28_rf *rf)
+{
+	return 0;
+}
+#endif
 
 #endif /* _SFA28_RF_PRIV_H_ */

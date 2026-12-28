@@ -7,9 +7,12 @@ sfa28_rf-y := \
 	rf/sfa28_rf_catena.o \
 	rf/sfa28_rf_gain.o
 
-CFLAGS_rf/sfa28_rf_core.o   := -I$(src) -I$(src)/rf
-CFLAGS_rf/sfa28_rf_catena.o := -I$(src) -I$(src)/rf
-CFLAGS_rf/sfa28_rf_gain.o   := -I$(src) -I$(src)/rf
+sfa28_rf-$(CONFIG_DEBUG_FS) += rf/sfa28_rf_debugfs.o
+
+CFLAGS_rf/sfa28_rf_core.o    := -I$(src) -I$(src)/rf
+CFLAGS_rf/sfa28_rf_catena.o  := -I$(src) -I$(src)/rf
+CFLAGS_rf/sfa28_rf_gain.o    := -I$(src) -I$(src)/rf
+CFLAGS_rf/sfa28_rf_debugfs.o := -I$(src) -I$(src)/rf
 
 sfa28_wifi-y := \
 	sfa28_main.o \

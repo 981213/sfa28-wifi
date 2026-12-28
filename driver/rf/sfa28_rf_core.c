@@ -11,6 +11,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/hwmon.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -18,6 +19,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/thermal.h>
 #include <linux/unaligned.h>
 
 #include "sfa28_rf_priv.h"
@@ -385,7 +387,7 @@ static int sfa28_rf_notify_band_locked(struct sfa28_rf *rf, unsigned int band,
 	return client->cb(client->priv, event);
 }
 
-static void sfa28_rf_reset_and_reboot_locked(struct sfa28_rf *rf)
+static int sfa28_rf_reset_and_reboot_locked(struct sfa28_rf *rf)
 {
 	unsigned int band;
 	int ret;
@@ -399,20 +401,24 @@ static void sfa28_rf_reset_and_reboot_locked(struct sfa28_rf *rf)
 	ret = sfa28_rf_hw_enable(rf);
 	if (!ret)
 		ret = sfa28_rf_boot_with_retries_locked(rf);
-	if (!ret)
+	if (!ret) {
 		rf->booted = true;
+		(void)sfa28_rf_read(rf, SFA28_RF_REG_IRQ_SOURCE);
+	}
 	mutex_unlock(&rf->cmd_lock);
 
 	if (ret) {
 		dev_err(rf->dev, "Catena RF recovery boot failed: %d\n", ret);
-		return;
+		return ret;
 	}
 
 	for (band = 0; band < SFA28_RF_NUM_BANDS; band++)
 		sfa28_rf_notify_band_locked(rf, band, SFA28_RF_EVENT_FATAL_RESET);
+
+	return 0;
 }
 
-static void sfa28_rf_handle_boot_error_locked(struct sfa28_rf *rf)
+static int sfa28_rf_handle_boot_error_locked(struct sfa28_rf *rf)
 {
 	unsigned int band;
 
@@ -422,13 +428,14 @@ static void sfa28_rf_handle_boot_error_locked(struct sfa28_rf *rf)
 	for (band = 0; band < SFA28_RF_NUM_BANDS; band++)
 		sfa28_rf_notify_band_locked(rf, band, SFA28_RF_EVENT_STOP_BUSINESS);
 
-	sfa28_rf_reset_and_reboot_locked(rf);
+	return sfa28_rf_reset_and_reboot_locked(rf);
 }
 
-static void sfa28_rf_resume_bands_locked(struct sfa28_rf *rf,
-					 unsigned int band_mask)
+static int sfa28_rf_resume_bands_locked(struct sfa28_rf *rf,
+					unsigned int band_mask)
 {
 	unsigned int band;
+	int err = 0;
 
 	lockdep_assert_held(&rf->state_lock);
 
@@ -446,15 +453,19 @@ static void sfa28_rf_resume_bands_locked(struct sfa28_rf *rf,
 				band, ret);
 			sfa28_rf_notify_band_locked(rf, band,
 						    SFA28_RF_EVENT_FATAL_RESET);
+			if (!err)
+				err = ret;
 		}
 	}
+
+	return err;
 }
 
-static void sfa28_rf_handle_app_recal_locked(struct sfa28_rf *rf, bool full_clk)
+static int sfa28_rf_handle_app_recal_locked(struct sfa28_rf *rf, bool full_clk)
 {
 	unsigned int stopped_mask = 0;
 	unsigned int band;
-	int ret;
+	int ret, resume_ret;
 
 	lockdep_assert_held(&rf->state_lock);
 
@@ -469,7 +480,7 @@ static void sfa28_rf_handle_app_recal_locked(struct sfa28_rf *rf, bool full_clk)
 				"band %u STOP_BUSINESS failed (%d); aborting %s recalibration\n",
 				band, ret, full_clk ? "clock" : "system");
 			sfa28_rf_resume_bands_locked(rf, stopped_mask);
-			return;
+			return ret;
 		}
 		stopped_mask |= BIT(band);
 	}
@@ -488,11 +499,12 @@ static void sfa28_rf_handle_app_recal_locked(struct sfa28_rf *rf, bool full_clk)
 			 * property restore leaves Catena in an unverified state.
 			 */
 			sfa28_rf_reset_and_reboot_locked(rf);
-			return;
+			return ret;
 		}
 	}
 
-	sfa28_rf_resume_bands_locked(rf, stopped_mask);
+	resume_ret = sfa28_rf_resume_bands_locked(rf, stopped_mask);
+	return ret ? ret : resume_ret;
 }
 
 static irqreturn_t sfa28_rf_irq_handler(int irq, void *data)
@@ -534,6 +546,42 @@ static irqreturn_t sfa28_rf_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static int sfa28_rf_dispatch_irq_locked(struct sfa28_rf *rf, u16 pending)
+{
+	int ret = 0;
+
+	lockdep_assert_held(&rf->state_lock);
+
+	WRITE_ONCE(rf->recalibrating, true);
+	dev_info(rf->dev, "handling RF IRQ 0x%03x\n", pending);
+
+	if (pending & SFA28_RF_IRQ_BOOT_ERROR) {
+		ret = sfa28_rf_handle_boot_error_locked(rf);
+	} else if (pending & SFA28_RF_IRQ_CAL_REQ_CLK) {
+		ret = sfa28_rf_handle_app_recal_locked(rf, true);
+	} else if (pending & SFA28_RF_IRQ_CAL_REQ_SYS) {
+		ret = sfa28_rf_handle_app_recal_locked(rf, false);
+	} else {
+		if (pending & SFA28_RF_IRQ_STOP_REQ_LB) {
+			int r = sfa28_rf_notify_band_locked(rf, SFA28_RF_BAND_LB,
+							    SFA28_RF_EVENT_TRX_RECALI);
+			if (r && !ret)
+				ret = r;
+		}
+		if (pending & SFA28_RF_IRQ_STOP_REQ_HB) {
+			int r = sfa28_rf_notify_band_locked(rf, SFA28_RF_BAND_HB,
+							    SFA28_RF_EVENT_TRX_RECALI);
+			if (r && !ret)
+				ret = r;
+		}
+	}
+
+	if (!ret)
+		rf->recal_count++;
+	WRITE_ONCE(rf->recalibrating, false);
+	return ret;
+}
+
 static irqreturn_t sfa28_rf_irq_thread(int irq, void *data)
 {
 	struct sfa28_rf *rf = data;
@@ -554,26 +602,7 @@ static irqreturn_t sfa28_rf_irq_thread(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	rf->recalibrating = true;
-	dev_info(rf->dev, "handling RF IRQ 0x%03x\n", pending);
-
-	if (pending & SFA28_RF_IRQ_BOOT_ERROR) {
-		sfa28_rf_handle_boot_error_locked(rf);
-	} else if (pending & SFA28_RF_IRQ_CAL_REQ_CLK) {
-		sfa28_rf_handle_app_recal_locked(rf, true);
-	} else if (pending & SFA28_RF_IRQ_CAL_REQ_SYS) {
-		sfa28_rf_handle_app_recal_locked(rf, false);
-	} else {
-		if (pending & SFA28_RF_IRQ_STOP_REQ_LB)
-			sfa28_rf_notify_band_locked(rf, SFA28_RF_BAND_LB,
-						    SFA28_RF_EVENT_TRX_RECALI);
-		if (pending & SFA28_RF_IRQ_STOP_REQ_HB)
-			sfa28_rf_notify_band_locked(rf, SFA28_RF_BAND_HB,
-						    SFA28_RF_EVENT_TRX_RECALI);
-	}
-
-	rf->recal_count++;
-	rf->recalibrating = false;
+	(void)sfa28_rf_dispatch_irq_locked(rf, pending);
 
 	mutex_lock(&rf->cmd_lock);
 	if (!rf->removing && rf->booted)
@@ -582,6 +611,40 @@ static irqreturn_t sfa28_rf_irq_thread(int irq, void *data)
 	mutex_unlock(&rf->state_lock);
 
 	return IRQ_HANDLED;
+}
+
+int sfa28_rf_trigger_recal(struct sfa28_rf *rf, u16 irq_bits)
+{
+	int ret = 0;
+
+	if (!(irq_bits & SFA28_RF_IRQ_ACTION_MASK) ||
+	    (irq_bits & ~SFA28_RF_IRQ_ACTION_MASK))
+		return -EINVAL;
+
+	/* Serialize against any in-flight hardware IRQ thread before locking. */
+	disable_irq(rf->irq);
+	mutex_lock(&rf->state_lock);
+	if (rf->removing || !rf->booted) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+
+	/* Mask without reading IRQ_SOURCE so genuine latched IRQs stay pending. */
+	mutex_lock(&rf->cmd_lock);
+	sfa28_rf_write(rf, SFA28_RF_REG_IRQ_ENABLE, 0);
+	mutex_unlock(&rf->cmd_lock);
+
+	ret = sfa28_rf_dispatch_irq_locked(rf, irq_bits);
+
+	mutex_lock(&rf->cmd_lock);
+	if (!rf->removing && rf->booted)
+		sfa28_rf_write(rf, SFA28_RF_REG_IRQ_ENABLE, SFA28_RF_IRQ_UNMASK);
+	mutex_unlock(&rf->cmd_lock);
+
+out_unlock:
+	mutex_unlock(&rf->state_lock);
+	enable_irq(rf->irq);
+	return ret;
 }
 
 static struct sfa28_rf_phy *sfa28_rf_phy_from_handle(struct phy *phy)
@@ -735,16 +798,10 @@ void sfa28_rf_unregister_client(struct phy *phy)
 }
 EXPORT_SYMBOL_NS_GPL(sfa28_rf_unregister_client, "SFA28_RF");
 
-int sfa28_rf_get_temp(struct phy *phy, int *temp_mc)
+int sfa28_rf_read_temp_dev(struct sfa28_rf *rf, int *temp_mc)
 {
-	struct sfa28_rf_phy *rf_phy = sfa28_rf_phy_from_handle(phy);
-	struct sfa28_rf *rf;
 	int ret;
 
-	if (!rf_phy || !temp_mc)
-		return -EINVAL;
-
-	rf = rf_phy->rf;
 	mutex_lock(&rf->cmd_lock);
 	if (!rf->booted || rf->removing) {
 		mutex_unlock(&rf->cmd_lock);
@@ -758,7 +815,127 @@ int sfa28_rf_get_temp(struct phy *phy, int *temp_mc)
 	mutex_unlock(&rf->cmd_lock);
 	return ret;
 }
+
+int sfa28_rf_get_temp(struct phy *phy, int *temp_mc)
+{
+	struct sfa28_rf_phy *rf_phy = sfa28_rf_phy_from_handle(phy);
+
+	if (!rf_phy || !temp_mc)
+		return -EINVAL;
+
+	return sfa28_rf_read_temp_dev(rf_phy->rf, temp_mc);
+}
 EXPORT_SYMBOL_NS_GPL(sfa28_rf_get_temp, "SFA28_RF");
+
+#if IS_REACHABLE(CONFIG_HWMON)
+static umode_t sfa28_rf_hwmon_is_visible(const void *drvdata,
+					 enum hwmon_sensor_types type,
+					 u32 attr, int channel)
+{
+	if (type != hwmon_temp || channel != 0)
+		return 0;
+
+	if (attr == hwmon_temp_input || attr == hwmon_temp_label)
+		return 0444;
+
+	return 0;
+}
+
+static int sfa28_rf_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			       u32 attr, int channel, long *val)
+{
+	struct sfa28_rf *rf = dev_get_drvdata(dev);
+	int temp_mc, ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input || channel != 0)
+		return -EOPNOTSUPP;
+
+	ret = sfa28_rf_read_temp_dev(rf, &temp_mc);
+	if (ret)
+		return ret;
+
+	*val = temp_mc;
+	return 0;
+}
+
+static int sfa28_rf_hwmon_read_string(struct device *dev,
+				      enum hwmon_sensor_types type, u32 attr,
+				      int channel, const char **str)
+{
+	if (type != hwmon_temp || attr != hwmon_temp_label || channel != 0)
+		return -EOPNOTSUPP;
+
+	*str = "rf_die";
+	return 0;
+}
+
+static const struct hwmon_ops sfa28_rf_hwmon_ops = {
+	.is_visible = sfa28_rf_hwmon_is_visible,
+	.read = sfa28_rf_hwmon_read,
+	.read_string = sfa28_rf_hwmon_read_string,
+};
+
+static const struct hwmon_channel_info * const sfa28_rf_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL),
+	NULL
+};
+
+static const struct hwmon_chip_info sfa28_rf_hwmon_chip_info = {
+	.ops = &sfa28_rf_hwmon_ops,
+	.info = sfa28_rf_hwmon_info,
+};
+
+static int sfa28_rf_hwmon_init(struct sfa28_rf *rf)
+{
+	struct device *hwmon;
+
+	hwmon = devm_hwmon_device_register_with_info(rf->dev, "sfa28_rf", rf,
+						     &sfa28_rf_hwmon_chip_info,
+						     NULL);
+	if (IS_ERR(hwmon))
+		return dev_err_probe(rf->dev, PTR_ERR(hwmon),
+				     "failed to register RF hwmon device\n");
+	return 0;
+}
+#else
+static int sfa28_rf_hwmon_init(struct sfa28_rf *rf)
+{
+	return 0;
+}
+#endif
+
+#if IS_REACHABLE(CONFIG_THERMAL) && IS_ENABLED(CONFIG_THERMAL_OF)
+static int sfa28_rf_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct sfa28_rf *rf = thermal_zone_device_priv(tz);
+
+	return sfa28_rf_read_temp_dev(rf, temp);
+}
+
+static const struct thermal_zone_device_ops sfa28_rf_thermal_ops = {
+	.get_temp = sfa28_rf_thermal_get_temp,
+};
+
+static int sfa28_rf_thermal_init(struct sfa28_rf *rf)
+{
+	struct thermal_zone_device *tzd;
+
+	tzd = devm_thermal_of_zone_register(rf->dev, 0, rf,
+					    &sfa28_rf_thermal_ops);
+	if (IS_ERR(tzd)) {
+		if (PTR_ERR(tzd) == -ENODEV)
+			return 0;
+		return dev_err_probe(rf->dev, PTR_ERR(tzd),
+				     "failed to register RF thermal zone\n");
+	}
+	return 0;
+}
+#else
+static int sfa28_rf_thermal_init(struct sfa28_rf *rf)
+{
+	return 0;
+}
+#endif
 
 static int sfa28_rf_probe(struct platform_device *pdev)
 {
@@ -875,6 +1052,18 @@ static int sfa28_rf_probe(struct platform_device *pdev)
 	if (IS_ERR(provider))
 		return dev_err_probe(dev, PTR_ERR(provider),
 				     "failed to register RF PHY provider\n");
+
+	ret = sfa28_rf_hwmon_init(rf);
+	if (ret)
+		return ret;
+
+	ret = sfa28_rf_thermal_init(rf);
+	if (ret)
+		return ret;
+
+	ret = sfa28_rf_debugfs_init(rf);
+	if (ret)
+		return ret;
 
 	dev_info(dev,
 		 "Catena %s RF ready (hw=0x%04x fw=%u.%u.%u lb=%s hb=%s base=%u/%u trx=0x%02x dual_cal=%u)\n",
