@@ -3,7 +3,7 @@
  * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
  *
  * debugfs interface for SF19A28 WiFi firmware diagnostics:
- *   /sys/kernel/debug/sfa28_wifi/{lb,hb}/
+ *   /sys/kernel/debug/ieee80211/phyN/sfa28/
  *     - defmt        : streaming raw rzcobs defmt byte stream (read + poll)
  *     - ping         : read triggers CMD_PING and prints PONG summary
  *     - cache_test : read runs bidirectional 64B D-Cache streaming DDR tests
@@ -27,8 +27,6 @@
 #include <linux/uaccess.h>
 
 #include "sfa28_wifi.h"
-
-static struct dentry *sfa28_dbg_root;
 
 static int sfa28_dbg_defmt_open(struct inode *inode, struct file *file)
 {
@@ -990,23 +988,14 @@ static const struct file_operations sfa28_dbg_cal_table_fops = {
 	.release = single_release,
 };
 
-void sfa28_debugfs_global_init(void)
-{
-	sfa28_dbg_root = debugfs_create_dir("sfa28_wifi", NULL);
-}
-
-void sfa28_debugfs_global_exit(void)
-{
-	debugfs_remove_recursive(sfa28_dbg_root);
-	sfa28_dbg_root = NULL;
-}
-
 void sfa28_debugfs_init(struct sfa28_dev *sdev)
 {
-	if (IS_ERR_OR_NULL(sfa28_dbg_root))
+	struct dentry *parent = sdev->hw->wiphy->debugfsdir;
+
+	if (IS_ERR_OR_NULL(parent))
 		return;
 
-	sdev->dbg_dir = debugfs_create_dir(sdev->cfg->name, sfa28_dbg_root);
+	sdev->dbg_dir = debugfs_create_dir("sfa28", parent);
 	if (IS_ERR_OR_NULL(sdev->dbg_dir))
 		return;
 

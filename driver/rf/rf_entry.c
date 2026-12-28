@@ -2068,7 +2068,7 @@ static int sf_wifi_rf_probe(struct platform_device *pdev)
 
 #ifdef CONFIG_SF16A18_RF_SYSFS_DEBUG
     /*Step7:create proc debug node*/
-    if((ret = sf_wifi_rf_sysfs_register(pdev, "aetnensis"))){
+    if((ret = sf_wifi_rf_sysfs_register(pdev, "sfa28_rf"))){
         printk("sf_wifi_rf_sysfs_register failed, ret = %d!\n", ret);
         goto error_irqs_unregister;
     }

@@ -774,22 +774,19 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	WRITE_ONCE(sdev->removing, true);
 	cancel_work_sync(&sdev->recovery_work);
 
+	/*
+	 * Wake blocking defmt readers before removing the wiphy subtree.
+	 * Keep IPC running for mac80211 teardown.
+	 */
+	sfa28_ipc_detach_log_stream(sdev);
+	sfa28_debugfs_fini(sdev);
 	sfa28_mac80211_unregister(sdev);
 	/* Stop shared NAPI via rx_fini_pre_reset() before tearing down TX state. */
 	sfa28_rx_fini_pre_reset(sdev);
 	sfa28_tx_fini_pre_reset(sdev);
 	sfa28_phy_fini(sdev);
 
-	/*
-	 * Signal shutdown and detach the refcounted log_stream BEFORE removing
-	 * debugfs entries so debugfs_remove_recursive() cannot deadlock on an
-	 * active blocking read(). Open fds/epoll registrations keep log_stream
-	 * alive via kref until closed.
-	 */
 	WRITE_ONCE(sdev->closing, true);
-	sfa28_ipc_detach_log_stream(sdev);
-	sfa28_debugfs_fini(sdev);
-
 	sfa28_dsp_stop(sdev);
 	sfa28_ipc_fini(sdev);
 	cancel_work_sync(&sdev->recovery_work);
@@ -820,25 +817,7 @@ static struct platform_driver sfa28_wifi_driver = {
 	},
 };
 
-static int __init sfa28_wifi_init(void)
-{
-	int ret;
-
-	sfa28_debugfs_global_init();
-	ret = platform_driver_register(&sfa28_wifi_driver);
-	if (ret)
-		sfa28_debugfs_global_exit();
-	return ret;
-}
-
-static void __exit sfa28_wifi_exit(void)
-{
-	platform_driver_unregister(&sfa28_wifi_driver);
-	sfa28_debugfs_global_exit();
-}
-
-module_init(sfa28_wifi_init);
-module_exit(sfa28_wifi_exit);
+module_platform_driver(sfa28_wifi_driver);
 
 MODULE_DESCRIPTION("Siflower SF19A28 open-source WiFi driver");
 MODULE_LICENSE("GPL v2");

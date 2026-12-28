@@ -741,8 +741,6 @@ void sfa28_mac80211_unregister(struct sfa28_dev *sdev);
 void sfa28_mac80211_free(struct sfa28_dev *sdev);
 
 /* sfa28_debugfs.c */
-void sfa28_debugfs_global_init(void);
-void sfa28_debugfs_global_exit(void);
 void sfa28_debugfs_init(struct sfa28_dev *sdev);
 void sfa28_debugfs_fini(struct sfa28_dev *sdev);
 
