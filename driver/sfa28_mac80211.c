@@ -905,12 +905,15 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 		return ret;
 	}
 
+	ssta->ba_rx_start = 0;
+	ssta->ba_tx_operational = 0;
+	ssta->ptk_rekeys = 0;
 	WRITE_ONCE(ssta->sta_gen, ++sdev->next_sta_gen);
 	smp_wmb();
 	WRITE_ONCE(ssta->sta_idx, sta_idx);
 	rcu_assign_pointer(sdev->peers[sta_idx], sta);
-	dev_info(sdev->dev, "%s: STA %pM added (sta_idx=%u hw_slot=%u)\n",
-		 sdev->cfg->name, sta->addr, sta_idx, hw_slot);
+	dev_dbg(sdev->dev, "%s: STA %pM added (sta_idx=%u hw_slot=%u)\n",
+		sdev->cfg->name, sta->addr, sta_idx, hw_slot);
 	return 0;
 }
 
@@ -972,9 +975,9 @@ bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 						 NULL);
 		if (dret && dret != -ENOENT)
 			sfa28_tx_retire_failed(sdev, dret);
-		dev_info(sdev->dev,
-			 "%s: STA %pM removed (sta_idx=%u ret=%d)\n",
-			 sdev->cfg->name, sta->addr, sta_idx, dret);
+		dev_dbg(sdev->dev,
+			"%s: STA %pM removed (sta_idx=%u ret=%d)\n",
+			sdev->cfg->name, sta->addr, sta_idx, dret);
 	}
 	sfa28_tx_reset_sta_txqs(sdev, sta);
 	sfa28_rx_ba_stop_sta(sdev, sta);
@@ -1023,10 +1026,10 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 				 READ_ONCE(ssta->sta_idx), ret);
 		WRITE_ONCE(ssta->assoc, true);
 		sdev->assoc_sta_count++;
-		dev_info(sdev->dev,
-			 "%s: STA %pM associated (sta_idx=%u aid=%u total=%u)\n",
-			 sdev->cfg->name, sta->addr, READ_ONCE(ssta->sta_idx),
-			 sta->aid, sdev->assoc_sta_count);
+		dev_dbg(sdev->dev,
+			"%s: STA %pM associated (sta_idx=%u aid=%u total=%u)\n",
+			sdev->cfg->name, sta->addr, READ_ONCE(ssta->sta_idx),
+			sta->aid, sdev->assoc_sta_count);
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
 		WRITE_ONCE(ssta->assoc, false);
@@ -1038,10 +1041,10 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 					true);
 		if (sdev->assoc_sta_count > 0)
 			sdev->assoc_sta_count--;
-		dev_info(sdev->dev,
-			 "%s: STA %pM disassociated (sta_idx=%u total=%u)\n",
-			 sdev->cfg->name, sta->addr, READ_ONCE(ssta->sta_idx),
-			 sdev->assoc_sta_count);
+		dev_dbg(sdev->dev,
+			"%s: STA %pM disassociated (sta_idx=%u total=%u)\n",
+			sdev->cfg->name, sta->addr, READ_ONCE(ssta->sta_idx),
+			sdev->assoc_sta_count);
 	} else if ((old_state == IEEE80211_STA_ASSOC &&
 		    new_state == IEEE80211_STA_AUTHORIZED) ||
 		   (old_state == IEEE80211_STA_AUTHORIZED &&
@@ -1350,14 +1353,16 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 		ret = sfa28_phy_ba_action(sdev, SFA28_BA_ACTION_RX_START,
 					  sta_idx, (u8)tid, win, params->ssn,
 					  params->timeout, NULL);
+		if (!ret)
+			ssta->ba_rx_start++;
 		mutex_unlock(&sdev->mac_lock);
 		if (ret) {
 			sfa28_rx_ba_stop(sdev, sta, (u8)tid);
 			return ret;
 		}
-		dev_info(sdev->dev,
-			 "%s: BA RX_START sta_idx=%u tid=%u win=%u ssn=%u\n",
-			 sdev->cfg->name, sta_idx, tid, win, params->ssn);
+		dev_dbg(sdev->dev,
+			"%s: BA RX_START sta_idx=%u tid=%u win=%u ssn=%u\n",
+			sdev->cfg->name, sta_idx, tid, win, params->ssn);
 		return 0;
 	}
 	case IEEE80211_AMPDU_RX_STOP:
@@ -1388,9 +1393,9 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 		if (ret)
 			return ret;
 		params->ssn = le16_to_cpu(resp.ssn) & 0x0FFFU;
-		dev_info(sdev->dev,
-			 "%s: BA TX_START sta_idx=%u tid=%u ssn=%u\n",
-			 sdev->cfg->name, sta_idx, tid, params->ssn);
+		dev_dbg(sdev->dev,
+			"%s: BA TX_START sta_idx=%u tid=%u ssn=%u\n",
+			sdev->cfg->name, sta_idx, tid, params->ssn);
 		return IEEE80211_AMPDU_TX_START_IMMEDIATE;
 	case IEEE80211_AMPDU_TX_OPERATIONAL: {
 		u8 win = (u8)clamp_t(u16, params->buf_size, 1,
@@ -1399,16 +1404,18 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 		mutex_lock(&sdev->mac_lock);
 		ret = sfa28_phy_ba_action(sdev, SFA28_BA_ACTION_TX_OPERATIONAL,
 					  sta_idx, (u8)tid, win, 0, 0, &resp);
+		if (!ret)
+			ssta->ba_tx_operational++;
 		mutex_unlock(&sdev->mac_lock);
 		if (ret)
 			return ret;
 		if (resp.win_size >= 1 && resp.win_size <= SFA28_TX_MAX_BA_WIN)
 			win = resp.win_size;
 		sfa28_tx_update_ba_credits(sdev, sta->txq[tid], win, true);
-		dev_info(sdev->dev,
-			 "%s: BA TX_OPERATIONAL sta_idx=%u tid=%u win=%u ssn=%u\n",
-			 sdev->cfg->name, sta_idx, tid, win,
-			 le16_to_cpu(resp.ssn));
+		dev_dbg(sdev->dev,
+			"%s: BA TX_OPERATIONAL sta_idx=%u tid=%u win=%u ssn=%u\n",
+			sdev->cfg->name, sta_idx, tid, win,
+			le16_to_cpu(resp.ssn));
 		return 0;
 	}
 	case IEEE80211_AMPDU_TX_STOP_CONT:
@@ -1432,9 +1439,9 @@ static int sfa28_ops_ampdu_action(struct ieee80211_hw *hw,
 					   SFA28_TX_NON_BA_CREDITS, false);
 		if (cont) {
 			ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
-			dev_info(sdev->dev,
-				 "%s: BA TX_STOP_CONT sta_idx=%u tid=%u\n",
-				 sdev->cfg->name, sta_idx, tid);
+			dev_dbg(sdev->dev,
+				"%s: BA TX_STOP_CONT sta_idx=%u tid=%u\n",
+				sdev->cfg->name, sta_idx, tid);
 		}
 		return 0;
 	}

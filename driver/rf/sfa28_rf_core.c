@@ -324,8 +324,8 @@ static int sfa28_rf_read_calibration(struct sfa28_rf *rf)
 	}
 
 	rf->xo_config = get_unaligned_le16(buf + 2);
-	dev_info(rf->dev, "calibration NVMEM %c%c, XO=0x%04x, dual_cal=%u\n",
-		 buf[0], buf[1], rf->xo_config, rf->dual_cal);
+	dev_dbg(rf->dev, "calibration NVMEM %c%c, XO=0x%04x, dual_cal=%u\n",
+		buf[0], buf[1], rf->xo_config, rf->dual_cal);
 
 out:
 	kfree(buf);
@@ -553,7 +553,7 @@ static int sfa28_rf_dispatch_irq_locked(struct sfa28_rf *rf, u16 pending)
 	lockdep_assert_held(&rf->state_lock);
 
 	WRITE_ONCE(rf->recalibrating, true);
-	dev_info(rf->dev, "handling RF IRQ 0x%03x\n", pending);
+	dev_dbg(rf->dev, "handling RF IRQ 0x%03x\n", pending);
 
 	if (pending & SFA28_RF_IRQ_BOOT_ERROR) {
 		ret = sfa28_rf_handle_boot_error_locked(rf);
@@ -685,8 +685,8 @@ static int sfa28_rf_phy_init(struct phy *phy)
 	}
 
 	client->active = true;
-	dev_info(rf->dev, "%s-band WMAC client registered\n",
-		 rf_phy->band == SFA28_RF_BAND_LB ? "low" : "high");
+	dev_dbg(rf->dev, "%s-band WMAC client registered\n",
+		rf_phy->band == SFA28_RF_BAND_LB ? "low" : "high");
 out:
 	mutex_unlock(&rf->state_lock);
 	return ret;

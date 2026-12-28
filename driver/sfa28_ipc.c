@@ -722,9 +722,10 @@ int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms)
 	}
 
 	dev_info(sdev->dev,
-		 "firmware %s READY: abi=0x%08x features=0x%x log_dma=%pad crash_dma=%pad\n",
-		 sdev->cfg->name, fw_abi, fw_feat, &sdev->log_dma,
-		 &sdev->crash_dma);
+		 "firmware %s READY: abi=0x%08x features=0x%x\n",
+		 sdev->cfg->name, fw_abi, fw_feat);
+	dev_dbg(sdev->dev, "log_dma=%pad crash_dma=%pad\n",
+		&sdev->log_dma, &sdev->crash_dma);
 	return 0;
 }
 

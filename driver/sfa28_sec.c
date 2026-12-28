@@ -79,9 +79,9 @@ static int sfa28_delete_gtk_locked(struct sfa28_dev *sdev, struct sfa28_vif *svi
 	ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, svif->vif_idx,
 				SFA28_STA_IDX_NONE, key->keyidx,
 				SFA28_KEY_CIPHER_NULL, 0, NULL, 0, &hw_slot);
-	dev_info(sdev->dev,
-		 "%s: removed HW CCMP-128 GTK vif=%u slot=%u keyidx=%u (ret=%d)\n",
-		 sdev->cfg->name, svif->vif_idx, hw_slot, key->keyidx, ret);
+	dev_dbg(sdev->dev,
+		"%s: removed HW CCMP-128 GTK vif=%u slot=%u keyidx=%u (ret=%d)\n",
+		sdev->cfg->name, svif->vif_idx, hw_slot, key->keyidx, ret);
 	return ret;
 }
 
@@ -139,10 +139,10 @@ void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
 					&hw_slot);
 		if (ret && ret != -ENOENT)
 			sfa28_tx_retire_failed(sdev, ret);
-		dev_info(sdev->dev,
-			 "%s: flushed deferred HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
-			 sdev->cfg->name, sta_idx, hw_slot, ssta->ptk_keyidx,
-			 sta->addr, ret);
+		dev_dbg(sdev->dev,
+			"%s: flushed deferred HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
+			sdev->cfg->name, sta_idx, hw_slot, ssta->ptk_keyidx,
+			sta->addr, ret);
 	}
 	ssta->ptk_hw_loaded = false;
 }
@@ -214,6 +214,10 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 
 		key->hw_key_idx = hw_slot;
 		if (pairwise) {
+			/* A loaded PTK without a config was deferred by DISABLE_KEY. */
+			if (ssta->ptk_hw_loaded && ssta->ptk_slot == hw_slot)
+				ssta->ptk_rekeys++;
+			ssta->ptk_slot = hw_slot;
 			WRITE_ONCE(ssta->ptk_conf, key);
 			ssta->ptk_hw_loaded = true;
 			ssta->ptk_keyidx = key->keyidx;
@@ -228,15 +232,15 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		key->flags |= IEEE80211_KEY_FLAG_GENERATE_IV;
 
 		if (pairwise)
-			dev_info(sdev->dev,
-				 "%s: installed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM\n",
-				 sdev->cfg->name, sta_idx, hw_slot,
-				 key->keyidx, sta->addr);
+			dev_dbg(sdev->dev,
+				"%s: installed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM\n",
+				sdev->cfg->name, sta_idx, hw_slot,
+				key->keyidx, sta->addr);
 		else
-			dev_info(sdev->dev,
-				 "%s: installed HW CCMP-128 GTK vif=%u slot=%u keyidx=%u\n",
-				 sdev->cfg->name, vif_idx, hw_slot,
-				 key->keyidx);
+			dev_dbg(sdev->dev,
+				"%s: installed HW CCMP-128 GTK vif=%u slot=%u keyidx=%u\n",
+				sdev->cfg->name, vif_idx, hw_slot,
+				key->keyidx);
 	} else {
 		if (pairwise) {
 			u8 sta_idx;
@@ -260,11 +264,11 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				 * instead disassociates, sta_state flushes it.
 				 */
 				if (ssta->assoc) {
-					dev_info(sdev->dev,
-						 "%s: removed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (deferred in-place, ret=0)\n",
-						 sdev->cfg->name, sta_idx,
-						 key->hw_key_idx, key->keyidx,
-						 sta->addr);
+					dev_dbg(sdev->dev,
+						"%s: removed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (deferred in-place, ret=0)\n",
+						sdev->cfg->name, sta_idx,
+						key->hw_key_idx, key->keyidx,
+						sta->addr);
 				} else {
 					ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL,
 								ssta->vif_idx, sta_idx,
@@ -273,10 +277,10 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 								SFA28_KEY_FLAG_PAIRWISE,
 								NULL, 0, &hw_slot);
 					ssta->ptk_hw_loaded = false;
-					dev_info(sdev->dev,
-						 "%s: removed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
-						 sdev->cfg->name, sta_idx, hw_slot,
-						 key->keyidx, sta->addr, ret);
+					dev_dbg(sdev->dev,
+						"%s: removed HW CCMP-128 PTK sta_idx=%u slot=%u keyidx=%u peer=%pM (ret=%d)\n",
+						sdev->cfg->name, sta_idx, hw_slot,
+						key->keyidx, sta->addr, ret);
 				}
 			}
 		} else if (svif->gtk_conf[key->keyidx] == key) {
@@ -402,6 +406,8 @@ void sfa28_sec_dump_peers(struct sfa28_dev *sdev, struct seq_file *s)
 	mask = ((u64)le32_to_cpu(sum.active_mask_hi) << 32) |
 	       le32_to_cpu(sum.active_mask_lo);
 	for (i = 0; i < SFA28_MAX_PEERS; i++) {
+		struct ieee80211_sta *sta;
+		struct sfa28_sta *ssta;
 		const char *ptk_name;
 		u32 tid;
 		bool first_tid = true;
@@ -432,6 +438,14 @@ void sfa28_sec_dump_peers(struct sfa28_dev *sdev, struct seq_file *s)
 					   le16_to_cpu(p.tx_qos_seq[tid]));
 				first_tid = false;
 			}
+		}
+		sta = rcu_dereference_protected(sdev->peers[i],
+						lockdep_is_held(&sdev->mac_lock));
+		if (sta) {
+			ssta = (struct sfa28_sta *)sta->drv_priv;
+			seq_printf(s, " sta_gen=%u ba_rx_start=%u ba_tx_operational=%u ptk_rekeys=%u",
+				   ssta->sta_gen, ssta->ba_rx_start,
+				   ssta->ba_tx_operational, ssta->ptk_rekeys);
 		}
 		seq_putc(s, '\n');
 	}

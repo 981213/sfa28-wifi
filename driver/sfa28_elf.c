@@ -243,9 +243,9 @@ int sfa28_elf_load_firmware(struct sfa28_dev *sdev)
 	/* Ensure all uncached writes reach DDR before releasing M6251 reset. */
 	wmb();
 
-	dev_info(sdev->dev,
-		 "loaded %s (%u PT_LOAD segs, image span %u bytes -> phys %pa)\n",
-		 sdev->cfg->fw_name, loaded_segs, max_end_off, &sdev->dsp_phys);
+	dev_dbg(sdev->dev,
+		"loaded %s (%u PT_LOAD segs, image span %u bytes -> phys %pa)\n",
+		sdev->cfg->fw_name, loaded_segs, max_end_off, &sdev->dsp_phys);
 	ret = 0;
 
 out_release:

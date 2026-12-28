@@ -172,9 +172,9 @@ static int sfa28_load_one_phy_ram(struct sfa28_dev *sdev, const char *fw_name,
 		return ret;
 	}
 
-	dev_info(sdev->dev, "loaded %s (%u B via host-dma, ticks=%u)\n",
-		 fw_name, le32_to_cpu(lr.bytes_written),
-		 le32_to_cpu(lr.elapsed_ticks));
+	dev_dbg(sdev->dev, "loaded %s (%u B via host-dma, ticks=%u)\n",
+		fw_name, le32_to_cpu(lr.bytes_written),
+		le32_to_cpu(lr.elapsed_ticks));
 	return 0;
 }
 
@@ -313,15 +313,17 @@ int sfa28_phy_reinit(struct sfa28_dev *sdev)
 			 "%s: initial TX power cal push failed: %d\n",
 			 sdev->cfg->name, ret);
 
-	dev_info(sdev->dev,
-		 "PHY/MAC ready (%s): mac_v1=0x%08x hdmcfg=0x%08x hdmver=0x%08x riu=0x%08x rf_feat=0x%x max_mpdu=%u/%u tx_be=%u mac=%pM\n",
-		 sdev->cfg->name,
-		 le32_to_cpu(sdev->hw_info.mac_ver1),
-		 le32_to_cpu(sdev->hw_info.mdm_hdmconfig),
-		 le32_to_cpu(sdev->hw_info.mdm_hdmversion),
-		 le32_to_cpu(sdev->hw_info.riu_version),
-		 rf_feat, sdev->max_tx_mpdu_len, sdev->max_rx_mpdu_len,
-		 sdev->shram_tx_be_bytes, sdev->mac_addr);
+	dev_info(sdev->dev, "PHY/MAC ready (%s): mac=%pM\n",
+		 sdev->cfg->name, sdev->mac_addr);
+	dev_dbg(sdev->dev,
+		"%s: mac_v1=0x%08x hdmcfg=0x%08x hdmver=0x%08x riu=0x%08x rf_feat=0x%x max_mpdu=%u/%u tx_be=%u\n",
+		sdev->cfg->name,
+		le32_to_cpu(sdev->hw_info.mac_ver1),
+		le32_to_cpu(sdev->hw_info.mdm_hdmconfig),
+		le32_to_cpu(sdev->hw_info.mdm_hdmversion),
+		le32_to_cpu(sdev->hw_info.riu_version),
+		rf_feat, sdev->max_tx_mpdu_len, sdev->max_rx_mpdu_len,
+		sdev->shram_tx_be_bytes);
 	return 0;
 }
 

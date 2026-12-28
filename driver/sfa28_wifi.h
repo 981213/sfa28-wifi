@@ -144,7 +144,11 @@ struct sfa28_sta {
 	atomic_t ps_filtered_cnt;
 	atomic_t tx_in_flight;
 	bool ptk_hw_loaded;
+	u8 ptk_slot;
 	u32 sta_gen;
+	u32 ba_rx_start;
+	u32 ba_tx_operational;
+	u32 ptk_rekeys;
 	const struct ieee80211_key_conf *ptk_conf;
 	u16 rx_last_sn[SFA28_NUM_QOS_TIDS];
 	u64 rx_ccmp_pn[SFA28_NUM_QOS_TIDS];
