@@ -1226,23 +1226,23 @@ sfa28_tx_restore_credits_locked(struct ieee80211_sta *pubsta,
 	return (was_starved && stxq->credits > 0) ? txq : NULL;
 }
 
-static void sfa28_tx_report_status(struct sfa28_dev *sdev,
-				   struct sfa28_tx_ac_ring *ring,
-				   struct ieee80211_sta *pubsta,
-				   struct sk_buff *skb, u8 tid,
-				   bool acked, bool retry_limit, u8 res,
-				   u8 mpdu_retries, u8 rts_retries,
-				   u32 ampdu_stat, u32 stage_tries,
-				   bool airtime_valid, u16 airtime_us,
-				   u8 rate_stages, const u8 rate_tries[4])
+static void sfa28_tx_prepare_status(struct sfa28_dev *sdev,
+				    struct sfa28_tx_ac_ring *ring,
+				    struct sfa28_tx_completion *done)
 {
+	struct sk_buff *skb = done->skb;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-	struct ieee80211_tx_status status = {
-		.sta = pubsta,
-		.info = info,
-		.skb = skb,
-	};
-	u8 max_stages = min_t(u8, rate_stages,
+	struct ieee80211_sta *pubsta = done->sta;
+	u32 st = done->status;
+	bool acked = st & SFA28_TX_DONE_ACKED;
+	bool retry_limit = st & SFA28_TX_DONE_RETRY_LIMIT;
+	u8 res = FIELD_GET(SFA28_TX_DONE_RESULT_MASK, st);
+	u8 mpdu_retries = FIELD_GET(SFA28_TX_DONE_MPDU_RETRIES_MASK, st);
+	u8 rts_retries = FIELD_GET(SFA28_TX_DONE_RTS_RETRIES_MASK, st);
+	u32 ampdu_stat = done->ampdu_stat;
+	u32 stage_tries = done->stage_tries;
+	const u8 *rate_tries = done->rate_tries;
+	u8 max_stages = min_t(u8, done->rate_stages,
 			      min_t(u8, 4U, IEEE80211_TX_MAX_RATES));
 
 	ieee80211_tx_info_clear_status(info);
@@ -1312,9 +1312,9 @@ static void sfa28_tx_report_status(struct sfa28_dev *sdev,
 	}
 
 	if (pubsta) {
-		u32 tx_airtime = airtime_us;
+		u32 tx_airtime = done->airtime_us;
 
-		if (unlikely(!airtime_valid &&
+		if (unlikely(!done->airtime_valid &&
 			     (acked || res == SFA28_TX_RES_NO_ACK_OK ||
 			      retry_limit || mpdu_retries > 0 ||
 			      rts_retries > 0))) {
@@ -1329,18 +1329,77 @@ static void sfa28_tx_report_status(struct sfa28_dev *sdev,
 			}
 		}
 		if (tx_airtime > 0)
-			ieee80211_sta_register_airtime(pubsta, tid,
+			ieee80211_sta_register_airtime(pubsta, done->tid,
 						       tx_airtime, 0);
 	}
-
-	ieee80211_tx_status_ext(sdev->hw, &status);
 }
 
-static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit)
+static bool sfa28_tx_simple_ack(struct sfa28_tx_completion *done,
+				struct ieee80211_tx_info *info)
+{
+	u32 retries = SFA28_TX_DONE_RETRY_LIMIT | SFA28_TX_DONE_MPDU_RETRIES_MASK |
+		      SFA28_TX_DONE_RTS_RETRIES_MASK;
+	u32 special = IEEE80211_TX_CTL_REQ_TX_STATUS | IEEE80211_TX_INTFL_MLME_CONN_TX |
+		      IEEE80211_TX_STATUS_EOSP | IEEE80211_TX_CTL_INJECTED;
+
+	return done->sta && (done->status & SFA28_TX_DONE_ACKED) &&
+	       !(done->status & retries) && done->airtime_valid &&
+	       !(done->ampdu_stat & SFA28_TX_CFM_AMPDU_VALID) &&
+	       (info->flags & IEEE80211_TX_CTL_AMPDU) && !(info->flags & special) &&
+	       !info->status_data_idr && !info->status_data;
+}
+
+static void sfa28_tx_report_status(struct sfa28_dev *sdev,
+				   struct sfa28_tx_ac_ring *ring,
+				   struct sfa28_tx_completion *done,
+				   struct list_head *free_list, int budget)
+{
+	struct sk_buff *skb = done->skb;
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_tx_status status = {
+		.sta = done->sta,
+		.skb = skb,
+		.free_list = free_list,
+	};
+	struct sk_buff *frags = NULL, *child, *next;
+	bool monitor = READ_ONCE(sdev->mon_count) ||
+		       (READ_ONCE(sdev->hw->conf.flags) & IEEE80211_CONF_MONITOR);
+
+	/* Firmware reports aggregate rates on the first confirmation. Keep
+	 * full status for STA connection tracking and monitor radiotap.
+	 */
+	if (!monitor && !READ_ONCE(sdev->sta_vif_count) &&
+	    sfa28_tx_simple_ack(done, info)) {
+		/* mac80211 still releases AQL and reads ACK for socket owners. */
+		info->flags |= IEEE80211_TX_STAT_ACK;
+		if (unlikely(done->airtime_us))
+			ieee80211_sta_register_airtime(done->sta, done->tid,
+						       done->airtime_us, 0);
+	} else {
+		sfa28_tx_prepare_status(sdev, ring, done);
+		status.info = info;
+	}
+
+	/* Unacked frames can be requeued for a sleeping peer. */
+	if (!monitor && (done->status & SFA28_TX_DONE_ACKED) &&
+	    skb_has_frag_list(skb)) {
+		frags = skb_shinfo(skb)->frag_list;
+		skb_shinfo(skb)->frag_list = NULL;
+	}
+	ieee80211_tx_status_ext(sdev->hw, &status);
+	skb_list_walk_safe(frags, child, next) {
+		skb_mark_not_on_list(child);
+		napi_consume_skb(child, budget);
+	}
+}
+
+static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit, int budget)
 {
 	struct sfa28_tx_completion *batch = sdev->tx.batch;
 	struct sfa28_tx_ac_ring *ring = &sdev->tx.ac[ac];
 	u64 released[ARRAY_SIZE(ring->free_mask)] = {};
+	struct sk_buff *skb, *next;
+	LIST_HEAD(free_list);
 	int consumed = 0, count = 0, i;
 
 	spin_lock(&ring->lock);
@@ -1429,18 +1488,14 @@ static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit)
 
 	for (i = 0; i < count; i++) {
 		struct sfa28_tx_completion *done = &batch[i];
-		u32 st = done->status;
 
 		if (done->wake_txq)
 			ieee80211_return_txq(sdev->hw, done->wake_txq, false);
-		sfa28_tx_report_status(sdev, ring, done->sta, done->skb, done->tid,
-				       st & SFA28_TX_DONE_ACKED, st & SFA28_TX_DONE_RETRY_LIMIT,
-				       FIELD_GET(SFA28_TX_DONE_RESULT_MASK, st),
-				       FIELD_GET(SFA28_TX_DONE_MPDU_RETRIES_MASK, st),
-				       FIELD_GET(SFA28_TX_DONE_RTS_RETRIES_MASK, st),
-				       done->ampdu_stat, done->stage_tries,
-				       done->airtime_valid, done->airtime_us,
-				       done->rate_stages, done->rate_tries);
+		sfa28_tx_report_status(sdev, ring, done, &free_list, budget);
+	}
+	list_for_each_entry_safe(skb, next, &free_list, list) {
+		skb_list_del_init(skb);
+		napi_consume_skb(skb, budget);
 	}
 	return consumed;
 }
@@ -1456,7 +1511,7 @@ int sfa28_tx_poll(struct sfa28_dev *sdev, int budget)
 	for (ac = SFA28_TX_AC_COUNT - 1; ac >= 0 && work_done < budget; ac--) {
 		while (work_done < budget) {
 			int limit = min(budget - work_done, SFA28_TX_REAP_BATCH);
-			int n = sfa28_tx_reap_batch(sdev, ac, limit);
+			int n = sfa28_tx_reap_batch(sdev, ac, limit, budget);
 
 			if (n)
 				reaped_ac_mask |= BIT(ac);
