@@ -9,6 +9,7 @@
  *     - cache_test : read runs bidirectional 64B D-Cache streaming DDR tests
  *     - rx_stats   : read prints host/IRAM/firmware RX & MAC MIB counters
  *     - tx_stats   : read prints host/firmware per-AC TX & MAC MIB counters
+ *     - ps_stats   : read prints AP client power-save / U-APSD counters & peer state
  *     - keys       : read prints firmware-authoritative active Key RAM slots
  *     - peers      : read prints firmware PeerTable entries, capabilities & QoS SNs
  *     - fault_test : write exc, panic, mac or dma to exercise firmware fault paths
@@ -440,6 +441,74 @@ static int sfa28_dbg_tx_stats_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_tx_stats);
+
+static int sfa28_dbg_ps_stats_show(struct seq_file *s, void *unused)
+{
+	struct sfa28_dev *sdev = s->private;
+	struct sfa28_tx_state *tx = &sdev->tx;
+	u64 host_mask = 0;
+	u64 iram_mask = 0;
+	u32 filtered_queued = 0;
+	u32 ac, i;
+
+	if (tx->locks_inited) {
+		spin_lock_bh(&tx->ps_mask_lock);
+		host_mask = tx->sta_ps_mask;
+		spin_unlock_bh(&tx->ps_mask_lock);
+	}
+	if (sdev->iram_enabled) {
+		u32 lo = sfa28_iram_rd32(sdev,
+					 offsetof(struct sfa28_iram_header,
+						  sta_ps_mask));
+		u32 hi = sfa28_iram_rd32(sdev,
+					 offsetof(struct sfa28_iram_header,
+						  sta_ps_mask) + sizeof(u32));
+		iram_mask = ((u64)hi << 32) | lo;
+	}
+	for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++)
+		filtered_queued += (u32)atomic_read(&tx->ac[ac].ps_filtered_cnt);
+
+	seq_printf(s, "band=%s host_ps_mask=0x%016llx iram_ps_mask=0x%016llx filtered_queued=%u\n",
+		   sdev->cfg->name, host_mask, iram_mask, filtered_queued);
+	seq_printf(s, "transitions sleep_enter=%d sleep_exit=%d pspoll_rx=%d uapsd_trigger_rx=%d\n",
+		   atomic_read(&tx->ps_sleep_enter),
+		   atomic_read(&tx->ps_sleep_exit),
+		   atomic_read(&tx->ps_poll_rx),
+		   atomic_read(&tx->uapsd_trigger_rx));
+	seq_printf(s, "release calls=%d frames=%d eosp_null=%d eosp_unacked=%d\n",
+		   atomic_read(&tx->ps_release_calls),
+		   atomic_read(&tx->ps_release_frames),
+		   atomic_read(&tx->ps_eosp_null),
+		   atomic_read(&tx->ps_eosp_unacked));
+	seq_printf(s, "filter fw=%d requeue=%d park=%d block_awake=%d unblock_awake=%d\n",
+		   atomic_read(&tx->ps_filtered_fw),
+		   atomic_read(&tx->ps_filtered_requeue),
+		   atomic_read(&tx->ps_filtered_park),
+		   atomic_read(&tx->ps_block_awake),
+		   atomic_read(&tx->ps_unblock_awake));
+
+	rcu_read_lock();
+	for (i = 0; i < SFA28_MAX_PEERS; i++) {
+		struct ieee80211_sta *sta = rcu_dereference(sdev->peers[i]);
+		struct sfa28_sta *ssta;
+
+		if (!sta)
+			continue;
+		ssta = (struct sfa28_sta *)sta->drv_priv;
+		seq_printf(s,
+			   "sta_idx=%u mac=%pM sleeping=%d blocked=%d inflight=%d filtered=%d requeue=%d uapsd_q=0x%02x max_sp=%u\n",
+			   i, sta->addr,
+			   READ_ONCE(ssta->ps_sleeping) ? 1 : 0,
+			   atomic_read(&ssta->ps_blocked),
+			   atomic_read(&ssta->tx_in_flight),
+			   atomic_read(&ssta->ps_filtered_cnt),
+			   atomic_read(&ssta->ps_requeue_cnt),
+			   sta->uapsd_queues, sta->max_sp);
+	}
+	rcu_read_unlock();
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_ps_stats);
 
 static int sfa28_dbg_keys_show(struct seq_file *s, void *unused)
 {
@@ -951,6 +1020,8 @@ void sfa28_debugfs_init(struct sfa28_dev *sdev)
 			    &sfa28_dbg_rx_stats_fops);
 	debugfs_create_file("tx_stats", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_tx_stats_fops);
+	debugfs_create_file("ps_stats", 0444, sdev->dbg_dir, sdev,
+			    &sfa28_dbg_ps_stats_fops);
 	debugfs_create_file("keys", 0444, sdev->dbg_dir, sdev,
 			    &sfa28_dbg_keys_fops);
 	debugfs_create_file("peers", 0444, sdev->dbg_dir, sdev,

@@ -593,6 +593,7 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 					  SFA28_RX_FLAG_PHY_ERR)) &&
 			    sfa28_rx_ap_peer(sdev, ssta, NULL)) {
 				if (unlikely(ieee80211_is_pspoll(fc))) {
+					atomic_inc(&sdev->tx.ps_poll_rx);
 					if (!READ_ONCE(ssta->ps_sleeping))
 						sfa28_tx_ps_sleep_enter(sdev, pubsta);
 					ieee80211_sta_pspoll(pubsta);
@@ -619,10 +620,24 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 							    (ieee80211_is_data_qos(fc) ||
 							     ieee80211_is_qos_nullfunc(fc)) &&
 							    skb_headlen(skb) >= ieee80211_hdrlen(fc))) {
+						static const u8 tid_to_uapsd_ac[8] = {
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_BE,
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_BK,
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_BK,
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_BE,
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_VI,
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_VI,
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_VO,
+							IEEE80211_WMM_IE_STA_QOSINFO_AC_VO,
+						};
+						u8 trig_tid = ieee80211_get_tid(
+							(struct ieee80211_hdr *)hdr);
+
+						if (pubsta->uapsd_queues &
+						    tid_to_uapsd_ac[trig_tid & 0x07U])
+							atomic_inc(&sdev->tx.uapsd_trigger_rx);
 						ieee80211_sta_uapsd_trigger(
-							pubsta,
-							ieee80211_get_tid(
-								(struct ieee80211_hdr *)hdr));
+							pubsta, trig_tid);
 					}
 				}
 			}

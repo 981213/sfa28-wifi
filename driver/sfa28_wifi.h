@@ -356,6 +356,21 @@ struct sfa28_tx_state {
 	atomic_t host_tx_drops_full;
 	atomic_t host_tx_drops_invalid;
 	atomic_t host_tx_drops_map;
+
+	/* AP-side client power-save / U-APSD telemetry */
+	atomic_t ps_sleep_enter;
+	atomic_t ps_sleep_exit;
+	atomic_t ps_poll_rx;
+	atomic_t uapsd_trigger_rx;
+	atomic_t ps_release_calls;
+	atomic_t ps_release_frames;
+	atomic_t ps_eosp_null;
+	atomic_t ps_eosp_unacked;
+	atomic_t ps_filtered_fw;
+	atomic_t ps_filtered_requeue;
+	atomic_t ps_filtered_park;
+	atomic_t ps_block_awake;
+	atomic_t ps_unblock_awake;
 };
 
 /*
