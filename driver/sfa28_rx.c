@@ -419,10 +419,8 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 				 is_amsdu_sub, is_amsdu_last, batch);
 	if (unlikely(READ_ONCE(ssta->ps_sleeping)) &&
 	    READ_ONCE(ssta->assoc) &&
-	    sfa28_rx_ap_peer(sdev, ssta, NULL)) {
-		WRITE_ONCE(ssta->ps_sleeping, false);
-		ieee80211_sta_ps_transition(pubsta, false);
-	}
+	    sfa28_rx_ap_peer(sdev, ssta, NULL))
+		sfa28_tx_ps_sleep_exit(sdev, pubsta);
 
 	spin_lock(&rx->ba_lock);
 	if (has_pn && unlikely(!sfa28_rx_sync_key_gen_locked(rx, ssta, key_gen))) {
@@ -595,11 +593,8 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 					  SFA28_RX_FLAG_PHY_ERR)) &&
 			    sfa28_rx_ap_peer(sdev, ssta, NULL)) {
 				if (unlikely(ieee80211_is_pspoll(fc))) {
-					if (!READ_ONCE(ssta->ps_sleeping)) {
-						WRITE_ONCE(ssta->ps_sleeping, true);
-						ieee80211_sta_ps_transition(
-							pubsta, true);
-					}
+					if (!READ_ONCE(ssta->ps_sleeping))
+						sfa28_tx_ps_sleep_enter(sdev, pubsta);
 					ieee80211_sta_pspoll(pubsta);
 					dev_kfree_skb_any(skb);
 					return;
@@ -614,9 +609,12 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 						READ_ONCE(ssta->ps_sleeping);
 
 					if (unlikely(pm != was_sleeping)) {
-						WRITE_ONCE(ssta->ps_sleeping, pm);
-						ieee80211_sta_ps_transition(
-							pubsta, pm);
+						if (pm)
+							sfa28_tx_ps_sleep_enter(
+								sdev, pubsta);
+						else
+							sfa28_tx_ps_sleep_exit(
+								sdev, pubsta);
 					} else if (unlikely(was_sleeping && pm &&
 							    (ieee80211_is_data_qos(fc) ||
 							     ieee80211_is_qos_nullfunc(fc)) &&

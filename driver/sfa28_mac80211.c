@@ -875,6 +875,8 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 	 * four-address and decap callbacks. New STA private data is zeroed.
 	 */
 	WRITE_ONCE(ssta->ps_sleeping, false);
+	atomic_set(&ssta->ps_blocked, 0);
+	atomic_set(&ssta->tx_in_flight, 0);
 	ssta->ptk_hw_loaded = false;
 	WRITE_ONCE(ssta->ptk_conf, NULL);
 
@@ -956,6 +958,7 @@ bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 	if (sta_idx >= SFA28_MAX_PEERS)
 		return false;
 
+	sfa28_tx_ps_sta_cleanup(sdev, sta);
 	if (rcu_access_pointer(sdev->peers[sta_idx]) == sta) {
 		rcu_assign_pointer(sdev->peers[sta_idx], NULL);
 		cleared_late = true;
@@ -1027,7 +1030,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
 		WRITE_ONCE(ssta->assoc, false);
-		WRITE_ONCE(ssta->ps_sleeping, false);
+		sfa28_tx_ps_sta_cleanup(sdev, sta);
 		WRITE_ONCE(ssta->use_4addr, false);
 		sfa28_sec_flush_deferred_ptk_locked(sdev, sta);
 		sfa28_sta_update_locked(sdev, sta, new_state,
@@ -1486,6 +1489,13 @@ static bool sfa28_ops_can_aggregate_in_amsdu(struct ieee80211_hw *hw,
 {
 	struct sfa28_mac_priv *priv = hw->priv;
 	struct sfa28_dev *sdev = priv->sdev;
+
+	/*
+	 * Never re-aggregate an already-built/retransmitted frame (e.g. a
+	 * PS-filtered A-MSDU whose IEEE80211_TX_CTRL_AMSDU flag was cleared).
+	 */
+	if (IEEE80211_SKB_CB(head)->flags & IEEE80211_TX_INTFL_RETRANSMISSION)
+		return false;
 
 	/*
 	 * Reserve margin for 802.11 QoS header, CCMP IV, and A-MSDU subframe

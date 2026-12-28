@@ -139,6 +139,10 @@ struct sfa28_sta {
 	bool use_4addr;
 	enum ieee80211_sta_state state;
 	bool ps_sleeping;
+	atomic_t ps_blocked;
+	atomic_t ps_requeue_cnt;
+	atomic_t ps_filtered_cnt;
+	atomic_t tx_in_flight;
 	bool ptk_hw_loaded;
 	u32 sta_gen;
 	const struct ieee80211_key_conf *ptk_conf;
@@ -148,6 +152,8 @@ struct sfa28_sta {
 };
 
 struct sfa28_txq {
+	struct sk_buff_head ps_filtered;
+	struct sk_buff_head ps_requeue;
 	int credits;
 	u16 credit_limit;
 	bool initialized;
@@ -280,6 +286,7 @@ struct sfa28_tx_ac_ring {
 	u32 cfm_cons;
 	u32 in_flight;
 	u8 stopped_q_mask;
+	atomic_t ps_filtered_cnt;
 
 	/* Per-AC host TX counters */
 	u64 submitted;
@@ -317,6 +324,8 @@ struct sfa28_tx_completion {
 	u32 stage_tries;
 	u16 airtime_us;
 	bool airtime_valid;
+	bool requeue_txq;
+	bool wake_txq_force;
 	u8 tid;
 	u8 rate_stages;
 	u8 rate_tries[4];
@@ -334,6 +343,8 @@ struct sfa28_tx_state {
 	dma_addr_t ext_pool_dma;
 	size_t ext_pool_size;
 	struct sfa28_tx_ac_ring ac[SFA28_TX_AC_COUNT];
+	spinlock_t ps_mask_lock;
+	u64 sta_ps_mask;
 	bool locks_inited;
 	bool running;
 	bool accepting;
@@ -670,6 +681,16 @@ int sfa28_tx_start(struct sfa28_dev *sdev);
 void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev);
 void sfa28_tx_resume_submit(struct sfa28_dev *sdev);
 void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
+static inline bool sfa28_sta_ps_paused(const struct sfa28_sta *ssta)
+{
+	return READ_ONCE(ssta->ps_sleeping) || atomic_read(&ssta->ps_blocked);
+}
+
+void sfa28_tx_ps_sleep_enter(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
+void sfa28_tx_ps_sleep_exit(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
+void sfa28_tx_ps_sta_cleanup(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
+void sfa28_tx_purge_sta_filtered(struct sfa28_dev *sdev,
+				 struct ieee80211_sta *sta);
 void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		     struct sk_buff *skb);
 void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,

@@ -246,6 +246,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				/* Old IVs, including firmware retries, must use the old PTK. */
 				WRITE_ONCE(ssta->ptk_conf, NULL);
 				ret = sfa28_tx_drain_key(sdev, svif->vif_idx, key);
+				sfa28_tx_purge_sta_filtered(sdev, sta);
 				if (ret)
 					goto retire_err;
 				/*

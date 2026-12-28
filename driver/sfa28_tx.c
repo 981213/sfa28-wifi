@@ -62,6 +62,8 @@ static inline void sfa28_txq_ensure_init_locked(struct sfa28_txq *stxq)
 		stxq->credit_limit = SFA28_TX_NON_BA_CREDITS;
 		stxq->credits = SFA28_TX_NON_BA_CREDITS;
 		stxq->ba_active = false;
+		skb_queue_head_init(&stxq->ps_filtered);
+		skb_queue_head_init(&stxq->ps_requeue);
 		stxq->initialized = true;
 	}
 }
@@ -287,6 +289,318 @@ static void sfa28_tx_unmap_slot(struct sfa28_dev *sdev,
 	slot->seg_page_mask = 0;
 }
 
+static bool sfa28_tx_sync_sta_ps_locked(struct sfa28_dev *sdev, u8 sta_idx,
+					bool sleeping)
+{
+	struct sfa28_tx_state *tx = &sdev->tx;
+	u64 bit;
+	bool changed;
+
+	if (sta_idx >= SFA28_MAX_PEERS)
+		return false;
+
+	bit = BIT_ULL(sta_idx);
+	if (sleeping) {
+		changed = !(tx->sta_ps_mask & bit);
+		tx->sta_ps_mask |= bit;
+	} else {
+		changed = !!(tx->sta_ps_mask & bit);
+		tx->sta_ps_mask &= ~bit;
+	}
+	if (changed && sdev->iram_enabled) {
+		u32 word = sta_idx >> 5;
+		u32 val = (u32)(tx->sta_ps_mask >> (word * 32U));
+
+		sfa28_iram_wr32(sdev,
+				offsetof(struct sfa28_iram_header, sta_ps_mask) +
+				word * sizeof(u32),
+				val);
+		wmb();
+	}
+	return changed;
+}
+
+static void sfa28_tx_readvertise_sta_filtered(struct sfa28_dev *sdev,
+					      struct ieee80211_sta *sta)
+{
+	u16 tid;
+
+	if (!sta || !sdev->tx.locks_inited)
+		return;
+
+	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
+		struct ieee80211_txq *txq = sta->txq[tid];
+		struct sfa28_tx_ac_ring *ring;
+		struct sfa28_txq *stxq;
+
+		if (!txq)
+			continue;
+		ring = &sdev->tx.ac[sfa28_linux_to_ceva_ac(txq->ac)];
+		stxq = (struct sfa28_txq *)txq->drv_priv;
+
+		spin_lock_bh(&ring->lock);
+		if (stxq->initialized && !skb_queue_empty(&stxq->ps_filtered))
+			ieee80211_sta_set_buffered(sta, tid, true);
+		spin_unlock_bh(&ring->lock);
+	}
+}
+
+static void sfa28_tx_wake_sta_filtered(struct sfa28_dev *sdev,
+				       struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta;
+	u16 tid;
+
+	if (!sta || !sdev->hw || !sdev->tx.locks_inited)
+		return;
+	ssta = (struct sfa28_sta *)sta->drv_priv;
+	if (!atomic_read(&ssta->ps_filtered_cnt))
+		return;
+
+	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
+		struct ieee80211_txq *txq = sta->txq[tid];
+		struct sfa28_tx_ac_ring *ring;
+		struct sfa28_txq *stxq;
+		bool has_filtered;
+
+		if (!txq)
+			continue;
+		ring = &sdev->tx.ac[sfa28_linux_to_ceva_ac(txq->ac)];
+		stxq = (struct sfa28_txq *)txq->drv_priv;
+
+		spin_lock_bh(&ring->lock);
+		has_filtered = stxq->initialized &&
+			       !skb_queue_empty(&stxq->ps_filtered);
+		spin_unlock_bh(&ring->lock);
+
+		if (has_filtered) {
+			ieee80211_schedule_txq(sdev->hw, txq);
+			sfa28_tx_wake_tx_queue(sdev, txq);
+		}
+	}
+}
+
+static bool sfa28_tx_splice_sta_requeue(struct sfa28_dev *sdev,
+					struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	bool spliced = false;
+	u16 tid;
+
+	if (!sdev->tx.locks_inited)
+		return false;
+
+	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
+		struct ieee80211_txq *txq = sta->txq[tid];
+		struct sfa28_tx_ac_ring *ring;
+		struct sfa28_txq *stxq;
+
+		if (!txq)
+			continue;
+		ring = &sdev->tx.ac[sfa28_linux_to_ceva_ac(txq->ac)];
+		stxq = (struct sfa28_txq *)txq->drv_priv;
+
+		spin_lock_bh(&ring->lock);
+		if (stxq->initialized && !skb_queue_empty(&stxq->ps_requeue)) {
+			u32 cnt = skb_queue_len(&stxq->ps_requeue);
+
+			/*
+			 * Prepend returning in-flight frames ahead of any
+			 * newer frames still parked in ps_filtered so CCMP PNs
+			 * stay strictly ascending across sleep/wake bounces.
+			 */
+			skb_queue_splice_init(&stxq->ps_requeue,
+					      &stxq->ps_filtered);
+			atomic_sub((int)cnt, &ssta->ps_requeue_cnt);
+			atomic_add((int)cnt, &ssta->ps_filtered_cnt);
+			atomic_add((int)cnt, &ring->ps_filtered_cnt);
+			ieee80211_sta_set_buffered(sta, tid, true);
+			spliced = true;
+		}
+		spin_unlock_bh(&ring->lock);
+	}
+	return spliced;
+}
+
+static void sfa28_tx_ps_drain_done(struct sfa28_dev *sdev,
+				   struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	bool had_requeue = false;
+	bool unblocked = false;
+
+	if (likely(!atomic_read(&ssta->ps_blocked) &&
+		   !atomic_read(&ssta->ps_requeue_cnt)))
+		return;
+
+	if (atomic_read(&ssta->ps_requeue_cnt) > 0)
+		had_requeue = sfa28_tx_splice_sta_requeue(sdev, sta);
+
+	if (atomic_read(&ssta->ps_blocked)) {
+		u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+		spin_lock_bh(&sdev->tx.ps_mask_lock);
+		if (atomic_read(&ssta->tx_in_flight) == 0 &&
+		    atomic_xchg(&ssta->ps_blocked, 0)) {
+			/*
+			 * If the peer woke up while drain was in progress,
+			 * clear firmware sta_ps_mask only now that all
+			 * pre-sleep frames have been accounted for.
+			 */
+			if (!READ_ONCE(ssta->ps_sleeping) &&
+			    sta_idx < SFA28_MAX_PEERS)
+				sfa28_tx_sync_sta_ps_locked(sdev, sta_idx,
+							    false);
+			ieee80211_sta_block_awake(sdev->hw, sta, false);
+			unblocked = true;
+		}
+		spin_unlock_bh(&sdev->tx.ps_mask_lock);
+	}
+
+	if ((unblocked || had_requeue) && !READ_ONCE(ssta->ps_sleeping))
+		sfa28_tx_wake_sta_filtered(sdev, sta);
+}
+
+void sfa28_tx_purge_sta_filtered(struct sfa28_dev *sdev,
+				 struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta;
+	struct sk_buff_head purged;
+	struct sk_buff *skb;
+	u16 tid;
+
+	if (!sta || !sdev->tx.locks_inited)
+		return;
+
+	ssta = (struct sfa28_sta *)sta->drv_priv;
+	__skb_queue_head_init(&purged);
+	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
+		struct ieee80211_txq *txq = sta->txq[tid];
+		struct sfa28_tx_ac_ring *ring;
+		struct sfa28_txq *stxq;
+
+		if (!txq)
+			continue;
+		ring = &sdev->tx.ac[sfa28_linux_to_ceva_ac(txq->ac)];
+		stxq = (struct sfa28_txq *)txq->drv_priv;
+
+		spin_lock_bh(&ring->lock);
+		if (stxq->initialized) {
+			if (!skb_queue_empty(&stxq->ps_requeue)) {
+				u32 cnt = skb_queue_len(&stxq->ps_requeue);
+
+				skb_queue_splice_tail_init(&stxq->ps_requeue,
+							   &purged);
+				atomic_sub((int)cnt, &ssta->ps_requeue_cnt);
+			}
+			if (!skb_queue_empty(&stxq->ps_filtered)) {
+				u32 cnt = skb_queue_len(&stxq->ps_filtered);
+
+				skb_queue_splice_tail_init(&stxq->ps_filtered,
+							   &purged);
+				atomic_sub((int)cnt, &ssta->ps_filtered_cnt);
+				atomic_sub((int)cnt, &ring->ps_filtered_cnt);
+				ieee80211_sta_set_buffered(sta, tid, false);
+			}
+		}
+		spin_unlock_bh(&ring->lock);
+	}
+
+	while ((skb = __skb_dequeue(&purged)))
+		ieee80211_free_txskb(sdev->hw, skb);
+}
+
+void sfa28_tx_ps_sleep_enter(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	u8 sta_idx = READ_ONCE(ssta->sta_idx);
+	bool kick_fw = false;
+
+	WRITE_ONCE(ssta->ps_sleeping, true);
+	smp_mb();
+	ieee80211_sta_ps_transition(sta, true);
+
+	/*
+	 * mac80211 zeroes driver_buffered_tids on wakeup; re-advertise any
+	 * still-queued ps_filtered TIDs if the peer sleeps before drain finishes.
+	 */
+	if (atomic_read(&ssta->ps_filtered_cnt) > 0)
+		sfa28_tx_readvertise_sta_filtered(sdev, sta);
+
+	if (sdev->tx.locks_inited) {
+		spin_lock_bh(&sdev->tx.ps_mask_lock);
+		kick_fw = sfa28_tx_sync_sta_ps_locked(sdev, sta_idx, true);
+		if (atomic_read(&ssta->tx_in_flight) > 0 &&
+		    !atomic_xchg(&ssta->ps_blocked, 1)) {
+			/*
+			 * Re-check after ps_blocked=1 full barrier: either we
+			 * see tx_in_flight==0 here, or the final decrement sees
+			 * ps_blocked==1 and unblocks under ps_mask_lock.
+			 */
+			if (atomic_read(&ssta->tx_in_flight) > 0)
+				ieee80211_sta_block_awake(sdev->hw, sta, true);
+			else
+				atomic_set(&ssta->ps_blocked, 0);
+		}
+		spin_unlock_bh(&sdev->tx.ps_mask_lock);
+	}
+
+	/* Wake firmware TxWork immediately on sleep entry to withdraw queued BAW entries. */
+	if (kick_fw && READ_ONCE(sdev->tx.running) &&
+	    !READ_ONCE(sdev->crashed) && !READ_ONCE(sdev->closing))
+		sfa28_ipc_trigger_tx(sdev);
+}
+
+void sfa28_tx_ps_sleep_exit(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	u8 sta_idx = READ_ONCE(ssta->sta_idx);
+	bool wake_now = true;
+
+	if (sdev->tx.locks_inited) {
+		spin_lock_bh(&sdev->tx.ps_mask_lock);
+		if (!atomic_read(&ssta->ps_blocked)) {
+			sfa28_tx_sync_sta_ps_locked(sdev, sta_idx, false);
+			WRITE_ONCE(ssta->ps_sleeping, false);
+		} else {
+			/*
+			 * Keep firmware sta_ps_mask asserted until pre-sleep
+			 * in-flight slots finish draining so newer IRAM frames
+			 * cannot overtake withdrawn BAW entries.
+			 */
+			WRITE_ONCE(ssta->ps_sleeping, false);
+			wake_now = false;
+		}
+		spin_unlock_bh(&sdev->tx.ps_mask_lock);
+	} else {
+		WRITE_ONCE(ssta->ps_sleeping, false);
+	}
+
+	ieee80211_sta_ps_transition(sta, false);
+	if (wake_now) {
+		smp_mb();
+		sfa28_tx_wake_sta_filtered(sdev, sta);
+	}
+}
+
+void sfa28_tx_ps_sta_cleanup(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
+{
+	struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+	u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+	sfa28_tx_purge_sta_filtered(sdev, sta);
+	if (sdev->tx.locks_inited) {
+		spin_lock_bh(&sdev->tx.ps_mask_lock);
+		WRITE_ONCE(ssta->ps_sleeping, false);
+		sfa28_tx_sync_sta_ps_locked(sdev, sta_idx, false);
+		if (atomic_xchg(&ssta->ps_blocked, 0))
+			ieee80211_sta_block_awake(sdev->hw, sta, false);
+		spin_unlock_bh(&sdev->tx.ps_mask_lock);
+	} else {
+		WRITE_ONCE(ssta->ps_sleeping, false);
+	}
+}
+
 static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
@@ -315,6 +629,7 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 						if (IEEE80211_SKB_CB(skb)->flags &
 						    IEEE80211_TX_STATUS_EOSP)
 							ieee80211_sta_eosp(pubsta);
+						atomic_dec(&ssta->tx_in_flight);
 						if (slot->txq_credited &&
 						    slot->tid < IEEE80211_NUM_TIDS &&
 						    pubsta->txq[slot->tid]) {
@@ -339,7 +654,39 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 		sfa28_tx_wake_stopped_qs_locked(sdev, ring);
 		spin_unlock_bh(&ring->lock);
 	}
+	for (i = 0; i < SFA28_MAX_PEERS; i++) {
+		struct ieee80211_sta *pubsta = rcu_dereference(sdev->peers[i]);
+
+		if (!pubsta)
+			continue;
+		sfa28_tx_purge_sta_filtered(sdev, pubsta);
+		if (tx->locks_inited) {
+			struct sfa28_sta *ssta =
+				(struct sfa28_sta *)pubsta->drv_priv;
+
+			spin_lock_bh(&tx->ps_mask_lock);
+			if (atomic_xchg(&ssta->ps_blocked, 0))
+				ieee80211_sta_block_awake(sdev->hw, pubsta,
+							  false);
+			spin_unlock_bh(&tx->ps_mask_lock);
+		}
+	}
 	rcu_read_unlock();
+
+	if (tx->locks_inited) {
+		spin_lock_bh(&tx->ps_mask_lock);
+		tx->sta_ps_mask = 0;
+		if (sdev->iram_enabled) {
+			sfa28_iram_wr32(sdev,
+					offsetof(struct sfa28_iram_header, sta_ps_mask),
+					0);
+			sfa28_iram_wr32(sdev,
+					offsetof(struct sfa28_iram_header, sta_ps_mask) +
+					sizeof(u32),
+					0);
+		}
+		spin_unlock_bh(&tx->ps_mask_lock);
+	}
 
 	if (sdev->iram_enabled) {
 		for (ac = 0; ac < SFA28_TX_AC_COUNT; ac++) {
@@ -577,6 +924,7 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 
 		slot->sta_idx = sta_idx;
 		slot->sta_gen = READ_ONCE(ssta->sta_gen);
+		/* tx_in_flight was already incremented in sfa28_tx_enqueue_one(). */
 		if (txq && txq->sta && txq->tid < IEEE80211_NUM_TIDS) {
 			struct sfa28_txq *stxq = (struct sfa28_txq *)txq->drv_priv;
 
@@ -665,7 +1013,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 				 struct ieee80211_sta *sta,
 				 struct sk_buff *skb,
 				 struct ieee80211_txq *txq,
-				 u32 ceva_ac)
+				 u32 ceva_ac, bool from_filtered)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
@@ -678,6 +1026,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	u32 nr_segs = 0;
 	u32 hdrlen, total_segs, sub_idx, off;
 	bool no_ack, no_cck, nested_frags = false, linearized = false;
+	bool flight_counted = false;
 	u16 tx_flags, stop_linux_ac;
 	u8 sta_idx = SFA28_STA_IDX_NONE;
 	u8 vif_idx = SFA28_VIF_IDX_NONE, key_id = 0, tid = 0;
@@ -773,7 +1122,6 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		tx_flags |= SFA28_TX_FLAG_AMPDU;
 
 	if (!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
-	    !(info->flags & IEEE80211_TX_INTFL_RETRANSMISSION) &&
 	    !(info->control.flags & IEEE80211_TX_CTRL_NO_SEQNO) &&
 	    skb->len >= 24U && !ieee80211_is_ctl(fc)) {
 		if ((info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ) ||
@@ -844,6 +1192,57 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 			goto stale;
 	}
 
+	if (sta && sta_idx < SFA28_MAX_PEERS) {
+		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+
+		atomic_inc(&ssta->tx_in_flight);
+		flight_counted = true;
+		/*
+		 * Dekker pair with WRITE_ONCE(ps_sleeping, true) + smp_mb() +
+		 * atomic_read(tx_in_flight) in sfa28_tx_ps_sleep_enter().
+		 */
+		smp_mb__after_atomic();
+		if (txq && txq->sta && txq->tid < IEEE80211_NUM_TIDS &&
+		    !(tx_flags & SFA28_TX_FLAG_PS_RESP) &&
+		    unlikely(sfa28_sta_ps_paused(ssta)) &&
+		    atomic_cmpxchg(&ssta->tx_in_flight, 1, 0) == 1) {
+			/*
+			 * Peer entered PS while we were mapping this frame and
+			 * no older frames are in firmware: park it directly in
+			 * stxq->ps_filtered without touching IRAM or reordering
+			 * PNs.
+			 */
+			struct sfa28_txq *stxq =
+				(struct sfa28_txq *)txq->drv_priv;
+			bool was_empty;
+
+			sfa28_txq_ensure_init_locked(stxq);
+			was_empty = skb_queue_empty(&stxq->ps_filtered);
+			if (from_filtered)
+				__skb_queue_head(&stxq->ps_filtered, skb);
+			else
+				__skb_queue_tail(&stxq->ps_filtered, skb);
+			atomic_inc(&ssta->ps_filtered_cnt);
+			atomic_inc(&ring->ps_filtered_cnt);
+			if (was_empty)
+				ieee80211_sta_set_buffered(sta, txq->tid, true);
+			spin_unlock_bh(&ring->lock);
+			sfa28_tx_unmap_sg(sdev, seg_dmas, seg_lens,
+					  seg_page_mask, nr_segs);
+			sfa28_tx_ps_drain_done(sdev, sta);
+			/*
+			 * Pair with ps_sleeping=false + smp_mb() in sleep_exit:
+			 * if the peer woke up before ps_filtered_cnt became
+			 * visible, schedule drain now so the frame is not stranded.
+			 */
+			smp_mb();
+			if (!READ_ONCE(ssta->ps_sleeping) &&
+			    !atomic_read(&ssta->ps_blocked))
+				sfa28_tx_wake_sta_filtered(sdev, sta);
+			return false;
+		}
+	}
+
 	sub_idx = ring->sub_prod;
 	off = tx_sub_slot_off(ceva_ac, sub_idx);
 	stop_linux_ac = (tx_flags & (SFA28_TX_FLAG_CAB | SFA28_TX_FLAG_PS_RESP)) ?
@@ -856,6 +1255,9 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		if (!txq)
 			sfa28_tx_stop_linux_q_locked(sdev, ring, stop_linux_ac);
 		spin_unlock_bh(&ring->lock);
+		if (flight_counted &&
+		    atomic_dec_and_test(&((struct sfa28_sta *)sta->drv_priv)->tx_in_flight))
+			sfa28_tx_ps_drain_done(sdev, sta);
 		atomic_inc(&tx->host_tx_drops_full);
 		goto err_unmap_segs;
 	}
@@ -863,6 +1265,9 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	slot_id = sfa28_tx_alloc_slot_locked(ring);
 	if (unlikely(slot_id < 0)) {
 		spin_unlock_bh(&ring->lock);
+		if (flight_counted &&
+		    atomic_dec_and_test(&((struct sfa28_sta *)sta->drv_priv)->tx_in_flight))
+			sfa28_tx_ps_drain_done(sdev, sta);
 		atomic_inc(&tx->host_tx_drops_full);
 		goto err_unmap_segs;
 	}
@@ -910,7 +1315,7 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 	}
 
 	rcu_read_lock();
-	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac))
+	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac, false))
 		sfa28_ipc_trigger_tx(sdev);
 	rcu_read_unlock();
 }
@@ -951,6 +1356,7 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 		u8 tid = prio_tids[i];
 		struct ieee80211_txq *txq;
 		struct sfa28_tx_ac_ring *ring;
+		struct sfa28_txq *stxq;
 		u32 ceva_ac;
 
 		if (!(tids & BIT(tid)))
@@ -963,13 +1369,36 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 
 		ceva_ac = sfa28_linux_to_ceva_ac(txq->ac);
 		ring = &sdev->tx.ac[ceva_ac];
+		stxq = (struct sfa28_txq *)txq->drv_priv;
 
 		/*
 		 * Serialize against sfa28_txq_schedule_from() on this AC and
 		 * bound the burst by AC3 ring capacity (max_sp=0 can ask for
-		 * 128 frames) so the EOSP tail frame is not overrun.
+		 * 128 frames) so the EOSP tail frame is not overrun. Drain
+		 * driver-owned ps_filtered frames before fq_codel to preserve
+		 * strictly ascending CCMP PNs.
 		 */
 		spin_lock(&ring->sched_lock);
+		spin_lock(&ring->lock);
+		if (stxq->initialized && !skb_queue_empty(&stxq->ps_filtered)) {
+			struct sfa28_sta *ssta =
+				(struct sfa28_sta *)sta->drv_priv;
+
+			while (nframes > 0 && ac3_avail > 0) {
+				skb = __skb_dequeue(&stxq->ps_filtered);
+				if (!skb)
+					break;
+				atomic_dec(&ssta->ps_filtered_cnt);
+				atomic_dec(&ring->ps_filtered_cnt);
+				__skb_queue_tail(&frames, skb);
+				ac3_avail--;
+				nframes--;
+			}
+			if (skb_queue_empty(&stxq->ps_filtered))
+				ieee80211_sta_set_buffered(sta, tid, false);
+		}
+		spin_unlock(&ring->lock);
+
 		while (nframes > 0 && ac3_avail > 0) {
 			skb = ieee80211_tx_dequeue(sdev->hw, txq);
 			if (!skb)
@@ -987,11 +1416,28 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 	if (!has_more) {
 		for (i = 0; i < ARRAY_SIZE(prio_tids); i++) {
 			u8 tid = prio_tids[i];
+			struct ieee80211_txq *txq;
+			struct sfa28_tx_ac_ring *ring;
+			struct sfa28_txq *stxq;
 			unsigned long frame_cnt = 0;
+			bool has_filtered;
 
-			if (!(tids & BIT(tid)) || !sta->txq[tid])
+			if (!(tids & BIT(tid)))
 				continue;
-			ieee80211_txq_get_depth(sta->txq[tid], &frame_cnt, NULL);
+			txq = sta->txq[tid];
+			if (!txq)
+				continue;
+			ring = &sdev->tx.ac[sfa28_linux_to_ceva_ac(txq->ac)];
+			stxq = (struct sfa28_txq *)txq->drv_priv;
+			spin_lock(&ring->lock);
+			has_filtered = stxq->initialized &&
+				       !skb_queue_empty(&stxq->ps_filtered);
+			spin_unlock(&ring->lock);
+			if (has_filtered) {
+				has_more = true;
+				break;
+			}
+			ieee80211_txq_get_depth(txq, &frame_cnt, NULL);
 			if (frame_cnt > 0) {
 				has_more = true;
 				break;
@@ -1065,7 +1511,7 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 		 * sends SFA28_TX_FLAG_PS_RESP frames as strict-FIFO non-BA
 		 * singletons outside TxBaw, so host TXQ credits are untouched.
 		 */
-		if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, 3U))
+		if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, 3U, false))
 			pushed = true;
 	}
 	rcu_read_unlock();
@@ -1095,6 +1541,92 @@ static inline u32 sfa28_prof_burst_bucket(int count)
 	return 6;
 }
 
+/*
+ * Drain driver-owned ps_filtered queues on `ceva_ac` directly without going
+ * through ieee80211_next_txq(). Filtered completions retain their original AQL
+ * charges until finally transmitted, so an AQL-saturated burst would otherwise
+ * be skipped forever by mac80211's airtime check inside ieee80211_next_txq().
+ */
+static void sfa28_txq_drain_filtered_ac(struct sfa28_dev *sdev,
+					struct sfa28_tx_ac_ring *ring,
+					u32 ceva_ac, int *pushed_total)
+{
+	u32 sta_idx;
+
+	for (sta_idx = 0;
+	     sta_idx < SFA28_MAX_PEERS &&
+	     *pushed_total < SFA28_TXQ_SCHED_BURST_MAX &&
+	     atomic_read(&ring->ps_filtered_cnt) > 0;
+	     sta_idx++) {
+		struct ieee80211_sta *sta = rcu_dereference(sdev->peers[sta_idx]);
+		struct sfa28_sta *ssta;
+		u16 tid;
+
+		if (!sta)
+			continue;
+		ssta = (struct sfa28_sta *)sta->drv_priv;
+		if (sfa28_sta_ps_paused(ssta) ||
+		    !atomic_read(&ssta->ps_filtered_cnt))
+			continue;
+
+		for (tid = 0;
+		     tid < IEEE80211_NUM_TIDS &&
+		     *pushed_total < SFA28_TXQ_SCHED_BURST_MAX &&
+		     atomic_read(&ssta->ps_filtered_cnt) > 0;
+		     tid++) {
+			struct ieee80211_txq *txq = sta->txq[tid];
+			struct sfa28_txq *stxq;
+			int avail_credits, ring_free, burst;
+
+			if (!txq || sfa28_linux_to_ceva_ac(txq->ac) != ceva_ac)
+				continue;
+			stxq = (struct sfa28_txq *)txq->drv_priv;
+
+			spin_lock(&ring->lock);
+			if (!stxq->initialized ||
+			    skb_queue_empty(&stxq->ps_filtered)) {
+				spin_unlock(&ring->lock);
+				continue;
+			}
+			ring_free = (int)SFA28_TX_RING_SIZE - (int)ring->in_flight;
+			avail_credits = stxq->credits;
+			spin_unlock(&ring->lock);
+
+			if (avail_credits <= 0 || ring_free <= 0)
+				continue;
+
+			burst = min3(avail_credits, ring_free,
+				     SFA28_TXQ_SCHED_BURST_MAX - *pushed_total);
+			while (burst > 0) {
+				struct sk_buff *skb = NULL;
+
+				if (unlikely(sfa28_sta_ps_paused(ssta)))
+					break;
+				spin_lock(&ring->lock);
+				if (stxq->initialized &&
+				    !skb_queue_empty(&stxq->ps_filtered)) {
+					skb = __skb_dequeue(&stxq->ps_filtered);
+					atomic_dec(&ssta->ps_filtered_cnt);
+					atomic_dec(&ring->ps_filtered_cnt);
+					if (skb_queue_empty(&stxq->ps_filtered))
+						ieee80211_sta_set_buffered(sta,
+									   tid,
+									   false);
+				}
+				spin_unlock(&ring->lock);
+				if (!skb)
+					break;
+				if (sfa28_tx_enqueue_one(sdev, sta, skb, txq,
+							 ceva_ac, true))
+					(*pushed_total)++;
+				else if (unlikely(sfa28_sta_ps_paused(ssta)))
+					break;
+				burst--;
+			}
+		}
+	}
+}
+
 static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 				    bool from_wake)
 {
@@ -1120,6 +1652,10 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 		ring->prof_sched_wake++;
 	else
 		ring->prof_sched_poll++;
+
+	if (unlikely(atomic_read(&ring->ps_filtered_cnt) > 0))
+		sfa28_txq_drain_filtered_ac(sdev, ring, ceva_ac, &pushed_total);
+
 	ieee80211_txq_schedule_start(hw, linux_ac);
 
 	while (pushed_total < SFA28_TXQ_SCHED_BURST_MAX &&
@@ -1129,12 +1665,13 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 		bool has_sta_credits = (txq->sta != NULL &&
 					txq->tid < IEEE80211_NUM_TIDS);
 		bool keep_scheduled = true;
+		bool has_filtered = false;
 
 		if (txq->sta) {
 			struct sfa28_sta *ssta =
 				(struct sfa28_sta *)txq->sta->drv_priv;
 
-			if (unlikely(READ_ONCE(ssta->ps_sleeping)))
+			if (unlikely(sfa28_sta_ps_paused(ssta)))
 				continue;
 		}
 
@@ -1147,6 +1684,8 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 			avail_credits = min_t(int, ring_free,
 					      SFA28_TX_NON_BA_CREDITS);
 		}
+		has_filtered = stxq->initialized &&
+			       !skb_queue_empty(&stxq->ps_filtered);
 		spin_unlock(&ring->lock);
 
 		if (has_sta_credits && avail_credits <= 0) {
@@ -1161,40 +1700,74 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 
 		if (ring_free <= 0) {
 			ring->prof_ring_full++;
-			ieee80211_return_txq(hw, txq, false);
+			ieee80211_return_txq(hw, txq, has_filtered);
 			break;
 		}
 
 		burst = min3(avail_credits, ring_free,
 			     SFA28_TXQ_SCHED_BURST_MAX - pushed_total);
-		while (burst > 0 && ieee80211_txq_airtime_check(hw, txq)) {
-			struct sk_buff *skb;
+		while (burst > 0) {
+			struct sk_buff *skb = NULL;
+			bool from_filtered = false;
 
 			if (txq->sta &&
-			    unlikely(READ_ONCE(((struct sfa28_sta *)txq->sta->drv_priv)->ps_sleeping))) {
+			    unlikely(sfa28_sta_ps_paused((struct sfa28_sta *)txq->sta->drv_priv))) {
 				keep_scheduled = false;
 				break;
 			}
-			skb = ieee80211_tx_dequeue(hw, txq);
-			if (!skb)
-				break;
+
+			spin_lock(&ring->lock);
+			if (stxq->initialized &&
+			    !skb_queue_empty(&stxq->ps_filtered)) {
+				skb = __skb_dequeue(&stxq->ps_filtered);
+				from_filtered = true;
+				atomic_dec(&ring->ps_filtered_cnt);
+				if (txq->sta) {
+					struct sfa28_sta *ssta =
+						(struct sfa28_sta *)txq->sta->drv_priv;
+
+					atomic_dec(&ssta->ps_filtered_cnt);
+				}
+				if (skb_queue_empty(&stxq->ps_filtered) &&
+				    txq->sta && txq->tid < IEEE80211_NUM_TIDS)
+					ieee80211_sta_set_buffered(txq->sta,
+								   txq->tid,
+								   false);
+			}
+			spin_unlock(&ring->lock);
+
+			if (!skb) {
+				if (!ieee80211_txq_airtime_check(hw, txq))
+					break;
+				skb = ieee80211_tx_dequeue(hw, txq);
+				if (!skb)
+					break;
+			}
 			if (sfa28_tx_enqueue_one(sdev, txq->sta, skb, txq,
-						 ceva_ac))
+						 ceva_ac, from_filtered)) {
 				pushed_total++;
+			} else if (txq->sta &&
+				   unlikely(sfa28_sta_ps_paused((struct sfa28_sta *)txq->sta->drv_priv))) {
+				keep_scheduled = false;
+				break;
+			}
 			burst--;
 		}
 
-		if (keep_scheduled && has_sta_credits) {
+		if (keep_scheduled) {
 			spin_lock(&ring->lock);
-			keep_scheduled = (stxq->credits > 0);
+			if (has_sta_credits)
+				keep_scheduled = (stxq->credits > 0);
+			has_filtered = stxq->initialized &&
+				       !skb_queue_empty(&stxq->ps_filtered);
 			spin_unlock(&ring->lock);
 		}
 		if (keep_scheduled && txq->sta &&
-		    unlikely(READ_ONCE(((struct sfa28_sta *)txq->sta->drv_priv)->ps_sleeping)))
+		    unlikely(sfa28_sta_ps_paused((struct sfa28_sta *)txq->sta->drv_priv)))
 			keep_scheduled = false;
 
 		if (keep_scheduled)
-			ieee80211_return_txq(hw, txq, false);
+			ieee80211_return_txq(hw, txq, has_filtered);
 	}
 
 	ring->prof_burst_hist[sfa28_prof_burst_bucket(pushed_total)]++;
@@ -1294,6 +1867,7 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 	struct sfa28_txq *stxq;
 	u32 ceva_ac;
 	bool wake = false;
+	bool has_filtered = false;
 
 	if (!txq)
 		return;
@@ -1313,15 +1887,16 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 			wake = true;
 	}
 	stxq->ba_active = ba_active;
+	has_filtered = !skb_queue_empty(&stxq->ps_filtered);
 	spin_unlock_bh(&ring->lock);
 
 	if (wake) {
 		struct sfa28_sta *ssta = txq->sta ?
 			(struct sfa28_sta *)txq->sta->drv_priv : NULL;
 
-		if (!ssta || !READ_ONCE(ssta->ps_sleeping)) {
+		if (!ssta || !sfa28_sta_ps_paused(ssta)) {
 			local_bh_disable();
-			ieee80211_return_txq(sdev->hw, txq, false);
+			ieee80211_return_txq(sdev->hw, txq, has_filtered);
 			sfa28_txq_schedule(sdev, ceva_ac);
 			local_bh_enable();
 		}
@@ -1332,6 +1907,7 @@ void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 {
 	u16 tid;
 
+	sfa28_tx_purge_sta_filtered(sdev, sta);
 	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
 		struct ieee80211_txq *txq = sta->txq[tid];
 		struct sfa28_tx_ac_ring *ring;
@@ -1342,6 +1918,10 @@ void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 		ring = &sdev->tx.ac[sfa28_linux_to_ceva_ac(txq->ac)];
 		stxq = (struct sfa28_txq *)txq->drv_priv;
 		spin_lock_bh(&ring->lock);
+		if (!stxq->initialized) {
+			skb_queue_head_init(&stxq->ps_filtered);
+			skb_queue_head_init(&stxq->ps_requeue);
+		}
 		stxq->credit_limit = SFA28_TX_NON_BA_CREDITS;
 		stxq->credits = SFA28_TX_NON_BA_CREDITS;
 		stxq->ba_active = false;
@@ -1402,12 +1982,13 @@ sfa28_tx_lookup_peer_rcu(struct sfa28_dev *sdev, u8 sta_idx, u32 sta_gen)
 
 static struct ieee80211_txq *
 sfa28_tx_restore_credits_locked(struct ieee80211_sta *pubsta,
-				u32 credits_released, u8 tid)
+				u32 credits_released, u8 tid, bool *force_out)
 {
 	struct ieee80211_txq *txq;
 	struct sfa28_txq *stxq;
 	bool was_starved;
 
+	*force_out = false;
 	if (!pubsta || credits_released == 0 || tid >= IEEE80211_NUM_TIDS)
 		return NULL;
 
@@ -1419,7 +2000,11 @@ sfa28_tx_restore_credits_locked(struct ieee80211_sta *pubsta,
 	sfa28_txq_ensure_init_locked(stxq);
 	was_starved = (stxq->credits <= 0);
 	stxq->credits += (int)credits_released;
-	return (was_starved && stxq->credits > 0) ? txq : NULL;
+	if (was_starved && stxq->credits > 0) {
+		*force_out = !skb_queue_empty(&stxq->ps_filtered);
+		return txq;
+	}
+	return NULL;
 }
 
 static void sfa28_tx_prepare_status(struct sfa28_dev *sdev,
@@ -1442,6 +2027,18 @@ static void sfa28_tx_prepare_status(struct sfa28_dev *sdev,
 			      min_t(u8, 4U, IEEE80211_TX_MAX_RATES));
 
 	ieee80211_tx_info_clear_status(info);
+	if (res == SFA28_TX_RES_PS_FILTERED) {
+		/*
+		 * Firmware withdrew this frame on peer sleep and rolled back
+		 * its BAW SN. Clear AMPDU so mac80211 re-buffers it into
+		 * sta->tx_filtered instead of dropping it, and leave rates
+		 * invalid so minstrel_ht does not penalize the MCS.
+		 */
+		info->flags &= ~IEEE80211_TX_CTL_AMPDU;
+		info->flags |= IEEE80211_TX_STAT_TX_FILTERED;
+		info->status.rates[0].idx = -1;
+		return;
+	}
 	if (acked)
 		info->flags |= IEEE80211_TX_STAT_ACK;
 	else if (res == SFA28_TX_RES_NO_ACK_OK)
@@ -1653,6 +2250,8 @@ static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit, int bu
 		done->airtime_us = FIELD_GET(SFA28_TX_CFM_AIRTIME_MASK, done->ampdu_stat);
 		done->sta = sfa28_tx_lookup_peer_rcu(sdev, slot->sta_idx, slot->sta_gen);
 		done->wake_txq = NULL;
+		done->wake_txq_force = false;
+		done->requeue_txq = false;
 		if (slot->txq_credited) {
 			u32 credits = FIELD_GET(SFA28_TX_CFM_CREDITS_MASK, meta);
 
@@ -1660,7 +2259,13 @@ static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit, int bu
 			 * while the ring lock excludes all credit consumption.
 			 */
 			done->wake_txq = sfa28_tx_restore_credits_locked(done->sta, credits,
-									 done->tid);
+									 done->tid,
+									 &done->wake_txq_force);
+			if (FIELD_GET(SFA28_TX_DONE_RESULT_MASK, st) ==
+			    SFA28_TX_RES_PS_FILTERED &&
+			    done->sta && done->tid < IEEE80211_NUM_TIDS &&
+			    done->sta->txq[done->tid])
+				done->requeue_txq = true;
 		}
 		ring->completed++;
 		ring->airtime_hw_us += done->airtime_us;
@@ -1668,7 +2273,7 @@ static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit, int bu
 			ring->acked++;
 		else if (FIELD_GET(SFA28_TX_DONE_RESULT_MASK, st) == SFA28_TX_RES_NO_ACK_OK)
 			ring->no_ack_ok++;
-		else
+		else if (FIELD_GET(SFA28_TX_DONE_RESULT_MASK, st) != SFA28_TX_RES_PS_FILTERED)
 			ring->failed++;
 		count++;
 	}
@@ -1685,6 +2290,22 @@ static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit, int bu
 	}
 
 	spin_lock(&ring->lock);
+	for (i = 0; i < count; i++) {
+		struct sfa28_tx_completion *done = &batch[i];
+
+		if (!done->requeue_txq)
+			continue;
+		{
+			struct ieee80211_txq *txq = done->sta->txq[done->tid];
+			struct sfa28_txq *stxq = (struct sfa28_txq *)txq->drv_priv;
+			struct sfa28_sta *ssta =
+				(struct sfa28_sta *)done->sta->drv_priv;
+
+			sfa28_txq_ensure_init_locked(stxq);
+			__skb_queue_tail(&stxq->ps_requeue, done->skb);
+			atomic_inc(&ssta->ps_requeue_cnt);
+		}
+	}
 	for (i = 0; i < ARRAY_SIZE(released); i++)
 		ring->free_mask[i] |= released[i];
 	ring->in_flight -= count;
@@ -1699,10 +2320,19 @@ static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit, int bu
 			struct sfa28_sta *ssta = done->sta ?
 				(struct sfa28_sta *)done->sta->drv_priv : NULL;
 
-			if (!ssta || !READ_ONCE(ssta->ps_sleeping))
-				ieee80211_return_txq(sdev->hw, done->wake_txq, false);
+			if (!ssta || !sfa28_sta_ps_paused(ssta))
+				ieee80211_return_txq(sdev->hw, done->wake_txq,
+						     done->wake_txq_force);
 		}
-		sfa28_tx_report_status(sdev, ring, done, &free_list, budget);
+		if (!done->requeue_txq)
+			sfa28_tx_report_status(sdev, ring, done, &free_list, budget);
+		if (done->sta) {
+			struct sfa28_sta *ssta =
+				(struct sfa28_sta *)done->sta->drv_priv;
+
+			if (atomic_dec_and_test(&ssta->tx_in_flight))
+				sfa28_tx_ps_drain_done(sdev, done->sta);
+		}
 	}
 	list_for_each_entry_safe(skb, next, &free_list, list) {
 		skb_list_del_init(skb);
@@ -1840,9 +2470,11 @@ int sfa28_tx_init(struct sfa28_dev *sdev)
 		spin_unlock_bh(&ring->lock);
 	}
 	if (!tx->locks_inited) {
+		spin_lock_init(&tx->ps_mask_lock);
 		tasklet_setup(&tx->wake_tasklet, sfa28_tx_wake_tasklet);
 		tx->locks_inited = true;
 	}
+	tx->sta_ps_mask = 0;
 
 	return 0;
 }
