@@ -584,7 +584,8 @@ int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
 int sfa28_phy_set_beacon(struct sfa28_dev *sdev, u8 vif_idx,
 			 const struct sk_buff *skb,
 			 u16 tim_offset, u16 tim_len, u16 beacon_int,
-			 u8 dtim_period, u32 rate_ctrl);
+			 u8 dtim_period, u32 rate_ctrl, u8 csa_count,
+			 const u16 *csa_offsets, u8 flags);
 int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out);
 int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 vif_idx, u8 sta_idx,
 		      u8 key_id, u8 cipher, u8 flags, const u8 *key_data,
@@ -693,6 +694,7 @@ u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev);
 
 /* sfa28_mac80211.c */
 bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
+void sfa28_mac80211_csa_done(struct sfa28_dev *sdev, u8 vif_mask);
 int sfa28_mac80211_register(struct sfa28_dev *sdev);
 void sfa28_mac80211_unregister(struct sfa28_dev *sdev);
 void sfa28_mac80211_free(struct sfa28_dev *sdev);

@@ -443,9 +443,11 @@ int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
 int sfa28_phy_set_beacon(struct sfa28_dev *sdev, u8 vif_idx,
 			 const struct sk_buff *skb,
 			 u16 tim_offset, u16 tim_len, u16 beacon_int,
-			 u8 dtim_period, u32 rate_ctrl)
+			 u8 dtim_period, u32 rate_ctrl, u8 csa_count,
+			 const u16 *csa_offsets, u8 flags)
 {
 	struct sfa28_set_beacon_req req;
+	int i;
 
 	memset(&req, 0, sizeof(req));
 	req.vif_idx = vif_idx;
@@ -461,10 +463,16 @@ int sfa28_phy_set_beacon(struct sfa28_dev *sdev, u8 vif_idx,
 	req.enable = 1;
 	req.dtim_period = dtim_period ? dtim_period : 1;
 	req.power_idx = 0;
+	req.flags = flags;
 	req.tim_offset = cpu_to_le16(tim_offset);
 	req.tim_len = cpu_to_le16(tim_len);
 	req.beacon_int = cpu_to_le16(beacon_int ? beacon_int : 100);
+	req.csa_count = csa_count;
 	req.rate_ctrl = cpu_to_le32(rate_ctrl);
+	if (csa_offsets) {
+		for (i = 0; i < SFA28_BCN_MAX_CSA_COUNTERS; i++)
+			req.csa_offsets[i] = cpu_to_le16(csa_offsets[i]);
+	}
 
 	return sfa28_rpc_dma_in(sdev, SFA28_CMD_SET_BEACON, &req, sizeof(req),
 				skb->data, skb->len, NULL, 0);

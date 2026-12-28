@@ -175,6 +175,20 @@ static void sfa28_drain_evt_ring(struct sfa28_dev *sdev)
 		dev_dbg(sdev->dev, "evt id=%u seq=%u len=%u\n",
 			le16_to_cpu(ev.evt_id), le32_to_cpu(ev.seq),
 			le16_to_cpu(ev.inline_len));
+
+		switch (le16_to_cpu(ev.evt_id)) {
+		case SFA28_EVT_CSA_DONE:
+			if (le16_to_cpu(ev.inline_len) >=
+			    sizeof(struct sfa28_csa_done_evt)) {
+				const struct sfa28_csa_done_evt *csa =
+					(const struct sfa28_csa_done_evt *)ev.payload;
+
+				sfa28_mac80211_csa_done(sdev, csa->vif_mask);
+			}
+			break;
+		default:
+			break;
+		}
 	}
 }
 
