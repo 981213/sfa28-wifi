@@ -202,6 +202,15 @@ static int sfa28_band_clks_enable(struct sfa28_dev *sdev)
 	if (ret)
 		goto err_dsp_clk;
 
+	dev_info(sdev->dev,
+		 "%s: clocks dsp=%luMHz wlan=%luMHz bus=%luMHz axis=%luMHz sys=%luMHz\n",
+		 sdev->cfg->name,
+		 clk_get_rate(sdev->dsp_clk) / 1000000UL,
+		 clk_get_rate(sdev->wlan_clk) / 1000000UL,
+		 clk_get_rate(sdev->bus_clk) / 1000000UL,
+		 clk_get_rate(sdev->axis_clk) / 1000000UL,
+		 clk_get_rate(sdev->system_clk) / 1000000UL);
+
 	return 0;
 
 err_dsp_clk:
