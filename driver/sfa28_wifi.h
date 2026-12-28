@@ -672,6 +672,11 @@ void sfa28_tx_resume_submit(struct sfa28_dev *sdev);
 void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		     struct sk_buff *skb);
+void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
+				      struct ieee80211_sta *sta,
+				      u16 tids, int nframes,
+				      enum ieee80211_frame_release_type reason,
+				      bool more_data);
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq);
 void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
 void sfa28_tx_reset_prof(struct sfa28_dev *sdev);

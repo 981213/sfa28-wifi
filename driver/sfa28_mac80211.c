@@ -874,7 +874,7 @@ static int sfa28_sta_add_locked(struct sfa28_dev *sdev,
 	/* mac80211 replays sta_state on restart without replaying the
 	 * four-address and decap callbacks. New STA private data is zeroed.
 	 */
-	ssta->ps_sleeping = false;
+	WRITE_ONCE(ssta->ps_sleeping, false);
 	ssta->ptk_hw_loaded = false;
 	WRITE_ONCE(ssta->ptk_conf, NULL);
 
@@ -978,6 +978,7 @@ bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta)
 	WRITE_ONCE(ssta->sta_idx, SFA28_STA_IDX_NONE);
 	WRITE_ONCE(ssta->vif_idx, SFA28_VIF_IDX_NONE);
 	WRITE_ONCE(ssta->assoc, false);
+	WRITE_ONCE(ssta->ps_sleeping, false);
 	ssta->decap_offload = false;
 	WRITE_ONCE(ssta->use_4addr, false);
 	ssta->ptk_hw_loaded = false;
@@ -1026,6 +1027,7 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 	} else if (old_state >= IEEE80211_STA_ASSOC &&
 		   new_state < IEEE80211_STA_ASSOC) {
 		WRITE_ONCE(ssta->assoc, false);
+		WRITE_ONCE(ssta->ps_sleeping, false);
 		WRITE_ONCE(ssta->use_4addr, false);
 		sfa28_sec_flush_deferred_ptk_locked(sdev, sta);
 		sfa28_sta_update_locked(sdev, sta, new_state,
@@ -1056,6 +1058,18 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 
 	mutex_unlock(&sdev->mac_lock);
 	return 0;
+}
+
+static void sfa28_ops_release_buffered_frames(struct ieee80211_hw *hw,
+					      struct ieee80211_sta *sta,
+					      u16 tids, int nframes,
+					      enum ieee80211_frame_release_type reason,
+					      bool more_data)
+{
+	struct sfa28_mac_priv *priv = hw->priv;
+
+	sfa28_tx_release_buffered_frames(priv->sdev, sta, tids, nframes,
+					 reason, more_data);
 }
 
 static int sfa28_ops_set_tim(struct ieee80211_hw *hw,
@@ -1513,6 +1527,7 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 	.configure_filter = sfa28_ops_configure_filter,
 	.set_key = sfa28_sec_set_key,
 	.set_tim = sfa28_ops_set_tim,
+	.release_buffered_frames = sfa28_ops_release_buffered_frames,
 	.sta_state = sfa28_ops_sta_state,
 	.sta_pre_rcu_remove = sfa28_ops_sta_pre_rcu_remove,
 	.sta_set_4addr = sfa28_ops_sta_set_4addr,

@@ -303,20 +303,25 @@ static void sfa28_tx_clear_all_rings(struct sfa28_dev *sdev)
 
 			if (!skb)
 				continue;
-			if (slot->txq_credited &&
-			    slot->sta_idx < SFA28_MAX_PEERS &&
-			    slot->tid < IEEE80211_NUM_TIDS) {
+			if (slot->sta_idx < SFA28_MAX_PEERS) {
 				struct ieee80211_sta *pubsta =
 					rcu_dereference(sdev->peers[slot->sta_idx]);
-				if (pubsta && pubsta->txq[slot->tid]) {
+				if (pubsta) {
 					struct sfa28_sta *ssta =
 						(struct sfa28_sta *)pubsta->drv_priv;
 
 					if (READ_ONCE(ssta->sta_gen) ==
 					    slot->sta_gen) {
-						struct sfa28_txq *stxq =
-							(struct sfa28_txq *)pubsta->txq[slot->tid]->drv_priv;
-						stxq->credits = stxq->credit_limit;
+						if (IEEE80211_SKB_CB(skb)->flags &
+						    IEEE80211_TX_STATUS_EOSP)
+							ieee80211_sta_eosp(pubsta);
+						if (slot->txq_credited &&
+						    slot->tid < IEEE80211_NUM_TIDS &&
+						    pubsta->txq[slot->tid]) {
+							struct sfa28_txq *stxq =
+								(struct sfa28_txq *)pubsta->txq[slot->tid]->drv_priv;
+							stxq->credits = stxq->credit_limit;
+						}
 					}
 				}
 			}
@@ -762,17 +767,19 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		tx_flags |= SFA28_TX_FLAG_STBC;
 	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM)
 		tx_flags |= SFA28_TX_FLAG_CAB;
-	else if (info->flags & IEEE80211_TX_CTL_AMPDU)
+	else if ((info->flags & IEEE80211_TX_CTL_AMPDU) &&
+		 !(info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE))
 		tx_flags |= SFA28_TX_FLAG_AMPDU;
 
 	if (!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
 	    !(info->flags & IEEE80211_TX_INTFL_RETRANSMISSION) &&
 	    !(info->control.flags & IEEE80211_TX_CTRL_NO_SEQNO) &&
-	    skb->len >= 24U && !ieee80211_is_ctl(fc) &&
-	    !ieee80211_is_qos_nullfunc(fc)) {
-		if (info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ) {
+	    skb->len >= 24U && !ieee80211_is_ctl(fc)) {
+		if ((info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ) ||
+		    ieee80211_is_qos_nullfunc(fc)) {
 			tx_flags |= SFA28_TX_FLAG_ASSIGN_SEQ;
-			if (info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT)
+			if ((info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT) ||
+			    ieee80211_is_qos_nullfunc(fc))
 				tx_flags |= SFA28_TX_FLAG_FIRST_FRAG;
 		} else if (ieee80211_is_data_qos(fc) &&
 			   !is_multicast_ether_addr(hdr->addr1) &&
@@ -874,6 +881,8 @@ stale:
 err_unmap_segs:
 	sfa28_tx_unmap_sg(sdev, seg_dmas, seg_lens, seg_page_mask, nr_segs);
 drop_free:
+	if (sta && (info->flags & IEEE80211_TX_STATUS_EOSP))
+		ieee80211_sta_eosp(sta);
 	ieee80211_free_txskb(sdev->hw, skb);
 	return false;
 }
@@ -902,6 +911,170 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac))
 		sfa28_ipc_trigger_tx(sdev);
 	rcu_read_unlock();
+}
+
+void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
+				      struct ieee80211_sta *sta,
+				      u16 tids, int nframes,
+				      enum ieee80211_frame_release_type reason,
+				      bool more_data)
+{
+	/* Strict WMM priority order: VO -> VI -> BE -> BK. */
+	static const u8 prio_tids[] = { 7, 6, 5, 4, 3, 0, 2, 1 };
+	struct sk_buff_head frames;
+	struct sk_buff *skb;
+	int queued_ac[SFA28_TX_AC_COUNT] = {};
+	bool has_more = more_data;
+	bool need_eosp_null = false;
+	bool pushed = false;
+	int eosp_tid = -1;
+	int i;
+
+	if (reason == IEEE80211_FRAME_RELEASE_PSPOLL && nframes > 1)
+		nframes = 1;
+
+	__skb_queue_head_init(&frames);
+
+	local_bh_disable();
+	rcu_read_lock();
+	for (i = 0; i < ARRAY_SIZE(prio_tids); i++) {
+		u8 tid = prio_tids[i];
+		struct ieee80211_txq *txq;
+		struct sfa28_tx_ac_ring *ring;
+		u32 ceva_ac;
+		int avail;
+
+		if (!(tids & BIT(tid)))
+			continue;
+		if (eosp_tid < 0)
+			eosp_tid = tid;
+		txq = sta->txq[tid];
+		if (!txq)
+			continue;
+
+		ceva_ac = sfa28_linux_to_ceva_ac(txq->ac);
+		ring = &sdev->tx.ac[ceva_ac];
+
+		/*
+		 * Serialize against sfa28_txq_schedule_from() on this AC and
+		 * bound the burst by current ring capacity (max_sp=0 can ask
+		 * for 128 frames) so the EOSP tail frame is not overrun.
+		 */
+		spin_lock(&ring->sched_lock);
+		spin_lock(&ring->lock);
+		avail = (int)SFA28_TX_RING_SIZE - (int)ring->in_flight -
+			queued_ac[ceva_ac];
+		spin_unlock(&ring->lock);
+
+		while (nframes > 0 && avail > 0) {
+			skb = ieee80211_tx_dequeue(sdev->hw, txq);
+			if (!skb)
+				break;
+			__skb_queue_tail(&frames, skb);
+			queued_ac[ceva_ac]++;
+			avail--;
+			nframes--;
+		}
+		spin_unlock(&ring->sched_lock);
+
+		if (nframes <= 0)
+			break;
+	}
+
+	if (!has_more) {
+		for (i = 0; i < ARRAY_SIZE(prio_tids); i++) {
+			u8 tid = prio_tids[i];
+			unsigned long frame_cnt = 0;
+
+			if (!(tids & BIT(tid)) || !sta->txq[tid])
+				continue;
+			ieee80211_txq_get_depth(sta->txq[tid], &frame_cnt, NULL);
+			if (frame_cnt > 0) {
+				has_more = true;
+				break;
+			}
+		}
+	}
+
+	if (skb_queue_empty(&frames)) {
+		rcu_read_unlock();
+		local_bh_enable();
+		if (reason == IEEE80211_FRAME_RELEASE_UAPSD)
+			ieee80211_send_eosp_nullfunc(sta, eosp_tid >= 0 ? eosp_tid : 7);
+		else
+			ieee80211_sta_eosp(sta);
+		return;
+	}
+
+	while ((skb = __skb_dequeue(&frames))) {
+		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+		bool is_last = skb_queue_empty(&frames);
+		u8 tid = skb->priority & IEEE80211_QOS_CTL_TID_MASK;
+		struct ieee80211_txq *txq =
+			(tid < IEEE80211_NUM_TIDS) ? sta->txq[tid] : NULL;
+		u16 linux_ac = txq ? txq->ac :
+			       min_t(u16, skb_get_queue_mapping(skb),
+				     SFA28_TX_AC_COUNT - 1);
+		u32 ceva_ac = sfa28_linux_to_ceva_ac(linux_ac);
+		struct ieee80211_hdr *hdr;
+		__le16 fc;
+
+		info->flags |= IEEE80211_TX_CTL_NO_PS_BUFFER;
+		info->flags &= ~IEEE80211_TX_CTL_AMPDU;
+		info->control.flags |= IEEE80211_TX_CTRL_PS_RESPONSE;
+
+		if (skb_headlen(skb) >= sizeof(__le16)) {
+			hdr = (struct ieee80211_hdr *)skb->data;
+			fc = hdr->frame_control;
+			if (!is_last || has_more)
+				hdr->frame_control |=
+					cpu_to_le16(IEEE80211_FCTL_MOREDATA);
+			else
+				hdr->frame_control &=
+					cpu_to_le16(~IEEE80211_FCTL_MOREDATA);
+
+			if ((ieee80211_is_data_qos(fc) ||
+			     ieee80211_is_qos_nullfunc(fc)) &&
+			    skb_headlen(skb) >= ieee80211_hdrlen(fc)) {
+				u8 *qc = ieee80211_get_qos_ctl(hdr);
+
+				if (is_last &&
+				    reason == IEEE80211_FRAME_RELEASE_UAPSD) {
+					*qc |= IEEE80211_QOS_CTL_EOSP;
+					info->flags |= IEEE80211_TX_STATUS_EOSP |
+						       IEEE80211_TX_CTL_REQ_TX_STATUS;
+				} else {
+					*qc &= ~IEEE80211_QOS_CTL_EOSP;
+					if (is_last)
+						info->flags |= IEEE80211_TX_STATUS_EOSP |
+							       IEEE80211_TX_CTL_REQ_TX_STATUS;
+				}
+			} else if (is_last) {
+				if (reason == IEEE80211_FRAME_RELEASE_UAPSD) {
+					hdr->frame_control |=
+						cpu_to_le16(IEEE80211_FCTL_MOREDATA);
+					need_eosp_null = true;
+				} else {
+					info->flags |= IEEE80211_TX_STATUS_EOSP |
+						       IEEE80211_TX_CTL_REQ_TX_STATUS;
+				}
+			}
+		} else if (is_last) {
+			info->flags |= IEEE80211_TX_STATUS_EOSP |
+				       IEEE80211_TX_CTL_REQ_TX_STATUS;
+		}
+
+		if (sfa28_tx_enqueue_one(sdev, sta, skb, txq, ceva_ac))
+			pushed = true;
+	}
+	rcu_read_unlock();
+
+	if (pushed)
+		sfa28_ipc_trigger_tx(sdev);
+	local_bh_enable();
+
+	if (need_eosp_null)
+		ieee80211_send_eosp_nullfunc(sta, eosp_tid >= 0 ? eosp_tid : 7);
 }
 
 static inline u32 sfa28_prof_burst_bucket(int count)
@@ -956,6 +1129,14 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 					txq->tid < IEEE80211_NUM_TIDS);
 		bool keep_scheduled = true;
 
+		if (txq->sta) {
+			struct sfa28_sta *ssta =
+				(struct sfa28_sta *)txq->sta->drv_priv;
+
+			if (unlikely(READ_ONCE(ssta->ps_sleeping)))
+				continue;
+		}
+
 		spin_lock(&ring->lock);
 		ring_free = (int)SFA28_TX_RING_SIZE - (int)ring->in_flight;
 		if (has_sta_credits) {
@@ -986,8 +1167,14 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 		burst = min3(avail_credits, ring_free,
 			     SFA28_TXQ_SCHED_BURST_MAX - pushed_total);
 		while (burst > 0 && ieee80211_txq_airtime_check(hw, txq)) {
-			struct sk_buff *skb = ieee80211_tx_dequeue(hw, txq);
+			struct sk_buff *skb;
 
+			if (txq->sta &&
+			    unlikely(READ_ONCE(((struct sfa28_sta *)txq->sta->drv_priv)->ps_sleeping))) {
+				keep_scheduled = false;
+				break;
+			}
+			skb = ieee80211_tx_dequeue(hw, txq);
 			if (!skb)
 				break;
 			if (sfa28_tx_enqueue_one(sdev, txq->sta, skb, txq,
@@ -996,11 +1183,14 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 			burst--;
 		}
 
-		if (has_sta_credits) {
+		if (keep_scheduled && has_sta_credits) {
 			spin_lock(&ring->lock);
 			keep_scheduled = (stxq->credits > 0);
 			spin_unlock(&ring->lock);
 		}
+		if (keep_scheduled && txq->sta &&
+		    unlikely(READ_ONCE(((struct sfa28_sta *)txq->sta->drv_priv)->ps_sleeping)))
+			keep_scheduled = false;
 
 		if (keep_scheduled)
 			ieee80211_return_txq(hw, txq, false);
@@ -1125,10 +1315,15 @@ void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 	spin_unlock_bh(&ring->lock);
 
 	if (wake) {
-		local_bh_disable();
-		ieee80211_return_txq(sdev->hw, txq, false);
-		sfa28_txq_schedule(sdev, ceva_ac);
-		local_bh_enable();
+		struct sfa28_sta *ssta = txq->sta ?
+			(struct sfa28_sta *)txq->sta->drv_priv : NULL;
+
+		if (!ssta || !READ_ONCE(ssta->ps_sleeping)) {
+			local_bh_disable();
+			ieee80211_return_txq(sdev->hw, txq, false);
+			sfa28_txq_schedule(sdev, ceva_ac);
+			local_bh_enable();
+		}
 	}
 }
 
@@ -1346,6 +1541,7 @@ static bool sfa28_tx_simple_ack(struct sfa28_tx_completion *done,
 	       !(done->status & retries) && done->airtime_valid &&
 	       !(done->ampdu_stat & SFA28_TX_CFM_AMPDU_VALID) &&
 	       (info->flags & IEEE80211_TX_CTL_AMPDU) && !(info->flags & special) &&
+	       !(info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE) &&
 	       !info->status_data_idr && !info->status_data;
 }
 
@@ -1379,6 +1575,15 @@ static void sfa28_tx_report_status(struct sfa28_dev *sdev,
 		sfa28_tx_prepare_status(sdev, ring, done);
 		status.info = info;
 	}
+
+	/*
+	 * With REPORTS_TX_ACK_STATUS, mac80211 short-circuits unacked frames
+	 * for a sleeping STA in ieee80211_tx_status_ext() before reaching
+	 * __ieee80211_tx_status(), so clear WLAN_STA_SP explicitly on failure.
+	 */
+	if (done->sta && (info->flags & IEEE80211_TX_STATUS_EOSP) &&
+	    !(done->status & SFA28_TX_DONE_ACKED))
+		ieee80211_sta_eosp(done->sta);
 
 	/* Unacked frames can be requeued for a sleeping peer. */
 	if (!monitor && (done->status & SFA28_TX_DONE_ACKED) &&
@@ -1489,8 +1694,13 @@ static int sfa28_tx_reap_batch(struct sfa28_dev *sdev, u32 ac, int limit, int bu
 	for (i = 0; i < count; i++) {
 		struct sfa28_tx_completion *done = &batch[i];
 
-		if (done->wake_txq)
-			ieee80211_return_txq(sdev->hw, done->wake_txq, false);
+		if (done->wake_txq) {
+			struct sfa28_sta *ssta = done->sta ?
+				(struct sfa28_sta *)done->sta->drv_priv : NULL;
+
+			if (!ssta || !READ_ONCE(ssta->ps_sleeping))
+				ieee80211_return_txq(sdev->hw, done->wake_txq, false);
+		}
 		sfa28_tx_report_status(sdev, ring, done, &free_list, budget);
 	}
 	list_for_each_entry_safe(skb, next, &free_list, list) {

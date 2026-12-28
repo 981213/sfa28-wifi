@@ -417,8 +417,10 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 		rx->host_rx_decap_4addr++;
 	sfa28_rx_account_airtime(sdev, pubsta, ssta, skb, tid & 0x07U,
 				 is_amsdu_sub, is_amsdu_last, batch);
-	if (unlikely(ssta->ps_sleeping) && sfa28_rx_ap_peer(sdev, ssta, NULL)) {
-		ssta->ps_sleeping = false;
+	if (unlikely(READ_ONCE(ssta->ps_sleeping)) &&
+	    READ_ONCE(ssta->assoc) &&
+	    sfa28_rx_ap_peer(sdev, ssta, NULL)) {
+		WRITE_ONCE(ssta->ps_sleeping, false);
 		ieee80211_sta_ps_transition(pubsta, false);
 	}
 
@@ -588,28 +590,37 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 			sfa28_rx_account_airtime(sdev, pubsta, ssta, skb,
 						 rx_tid, false, false, batch);
 
-			if (sfa28_rx_ap_peer(sdev, ssta, NULL)) {
+			if (READ_ONCE(ssta->assoc) &&
+			    !(rx_flags & (SFA28_RX_FLAG_FCS_ERR |
+					  SFA28_RX_FLAG_PHY_ERR)) &&
+			    sfa28_rx_ap_peer(sdev, ssta, NULL)) {
 				if (unlikely(ieee80211_is_pspoll(fc))) {
-					if (ssta->ps_sleeping)
-						ieee80211_sta_pspoll(pubsta);
+					if (!READ_ONCE(ssta->ps_sleeping)) {
+						WRITE_ONCE(ssta->ps_sleeping, true);
+						ieee80211_sta_ps_transition(
+							pubsta, true);
+					}
+					ieee80211_sta_pspoll(pubsta);
 					dev_kfree_skb_any(skb);
 					return;
 				}
 				if (!ieee80211_has_morefrags(fc) &&
 				    !is_multicast_ether_addr(hdr->addr1) &&
 				    (ieee80211_is_data(fc) ||
-				     ieee80211_is_mgmt(fc))) {
+				     (ieee80211_is_mgmt(fc) &&
+				      !ieee80211_is_probe_req(fc)))) {
 					bool pm = ieee80211_has_pm(fc);
+					bool was_sleeping =
+						READ_ONCE(ssta->ps_sleeping);
 
-					if (unlikely(pm != ssta->ps_sleeping)) {
-						ssta->ps_sleeping = pm;
+					if (unlikely(pm != was_sleeping)) {
+						WRITE_ONCE(ssta->ps_sleeping, pm);
 						ieee80211_sta_ps_transition(
 							pubsta, pm);
-					}
-					if (unlikely(ssta->ps_sleeping && pm &&
-						     (ieee80211_is_data_qos(fc) ||
-						      ieee80211_is_qos_nullfunc(fc)) &&
-						     skb_headlen(skb) >= ieee80211_hdrlen(fc))) {
+					} else if (unlikely(was_sleeping && pm &&
+							    (ieee80211_is_data_qos(fc) ||
+							     ieee80211_is_qos_nullfunc(fc)) &&
+							    skb_headlen(skb) >= ieee80211_hdrlen(fc))) {
 						ieee80211_sta_uapsd_trigger(
 							pubsta,
 							ieee80211_get_tid(
@@ -900,10 +911,51 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	}
 
 	/*
-	 * Share a single NAPI context on Core 1 for TX completions
-	 * (ieee80211_tx_status_skb) and RX delivery (ieee80211_rx_list) so
-	 * mac80211's BH serialization requirement holds across SMP VPEs.
+	 * Share a single NAPI context on Core 1 for RX delivery and TX
+	 * completions so mac80211's BH serialization holds across SMP VPEs.
+	 * Process RX (including AP_LINK_PS sleep/wake transitions) before TX
+	 * status so TX_FILTERED frames always observe the updated PS state.
 	 */
+	if (READ_ONCE(rx->running)) {
+		/* Keep each station alive from lookup through the last airtime flush. */
+		rcu_read_lock();
+		while (rx_done < budget) {
+			int n = sfa28_rx_reap(sdev, budget - rx_done);
+			u32 remaining = rx->refill_idx - rx->reap_idx;
+
+			if (sfa28_rx_refill_ring(sdev))
+				refill_pending = true;
+			if (!n)
+				break;
+
+			/* Publish every refill, but only interrupt firmware early under load. */
+			rx_done += n;
+			if (refill_pending && (remaining <= rx->ring_depth / 2 ||
+					       rx_done == budget)) {
+				sfa28_ipc_trigger_rx_refill(sdev);
+				refill_pending = false;
+			}
+			sfa28_rx_process_batch(sdev, n, &rx_list, &batch);
+		}
+		if (refill_pending)
+			sfa28_ipc_trigger_rx_refill(sdev);
+		sfa28_rx_flush_airtime(&batch);
+		rcu_read_unlock();
+
+		sfa28_rx_ba_flush_expired(sdev, &rx_list);
+		sfa28_rx_deliver_list(napi, &rx_list);
+
+		/*
+		 * If allocation failure left the ring completely empty, schedule a
+		 * delayed retry via NAPI so RX cannot permanently stall under OOM.
+		 */
+		if (unlikely(rx->reap_idx == rx->refill_idx) &&
+		    READ_ONCE(rx->running) && !READ_ONCE(sdev->closing) &&
+		    !READ_ONCE(sdev->crashed))
+			schedule_delayed_work(&rx->refill_work,
+					      msecs_to_jiffies(20));
+	}
+
 	if (READ_ONCE(sdev->tx.running))
 		tx_done = sfa28_tx_poll(sdev, budget);
 
@@ -921,43 +973,6 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 		}
 		return tx_done;
 	}
-
-	/* Keep each station alive from lookup through the last airtime flush. */
-	rcu_read_lock();
-	while (rx_done < budget) {
-		int n = sfa28_rx_reap(sdev, budget - rx_done);
-		u32 remaining = rx->refill_idx - rx->reap_idx;
-
-		if (sfa28_rx_refill_ring(sdev))
-			refill_pending = true;
-		if (!n)
-			break;
-
-		/* Publish every refill, but only interrupt firmware early under load. */
-		rx_done += n;
-		if (refill_pending && (remaining <= rx->ring_depth / 2 ||
-				       rx_done == budget)) {
-			sfa28_ipc_trigger_rx_refill(sdev);
-			refill_pending = false;
-		}
-		sfa28_rx_process_batch(sdev, n, &rx_list, &batch);
-	}
-	if (refill_pending)
-		sfa28_ipc_trigger_rx_refill(sdev);
-	sfa28_rx_flush_airtime(&batch);
-	rcu_read_unlock();
-
-	sfa28_rx_ba_flush_expired(sdev, &rx_list);
-	sfa28_rx_deliver_list(napi, &rx_list);
-
-	/*
-	 * If allocation failure left the ring completely empty, schedule a
-	 * delayed retry via NAPI so RX cannot permanently stall under OOM.
-	 */
-	if (unlikely(rx->reap_idx == rx->refill_idx) &&
-	    READ_ONCE(rx->running) && !READ_ONCE(sdev->closing) &&
-	    !READ_ONCE(sdev->crashed))
-		schedule_delayed_work(&rx->refill_work, msecs_to_jiffies(20));
 
 	work_done = max(tx_done, rx_done);
 	rx->prof_napi_polls++;
