@@ -20,8 +20,9 @@
  * `0x0007_0C00` expands TX metadata to two cache lines.
  * `0x0007_0D00` selects the VIF for SET_BEACON.
  * `0x0007_0E00` expands the RX ring to 512 slots and moves both TX ring arrays.
+ * `0x0007_0F00` adds AP beacon CSA/ECSA countdown metadata and `EVT_CSA_DONE`.
  */
-#define SFA28_ABI_VERSION 462336
+#define SFA28_ABI_VERSION 462592
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -113,6 +114,20 @@
  * Maximum AP Beacon template payload bytes (excluding 4-byte hardware FCS) for `SET_BEACON`.
  */
 #define SFA28_BCN_MAX_LEN 1536
+
+/**
+ * Maximum number of beacon countdown counter offsets (CSA + ECSA, matching
+ * Linux `IEEE80211_MAX_CNTDWN_COUNTERS_NUM`).
+ */
+#define SFA28_BCN_MAX_CSA_COUNTERS 2
+
+/**
+ * Flags for [`SetBeaconReq::flags`].
+ *
+ * When set on a TIM-only refresh, firmware keeps any active or completed CSA countdown
+ * state for that VIF instead of reloading `csa_count` from the template.
+ */
+#define SFA28_BCN_FLAG_PRESERVE_CSA (1 << 0)
 
 /**
  * [`TxSubDesc::ctrl`] ownership, host slot ID, and byte-length bitfields.
@@ -554,6 +569,8 @@
 #define SFA28_EVT_NONE 0
 
 #define SFA28_EVT_BOOT_READY 1
+
+#define SFA28_EVT_CSA_DONE 2
 
 /**
  * Fault test modes (`FaultTestReq::mode`).
@@ -1349,10 +1366,12 @@ struct sfa28_set_edca_resp {
 };
 
 /**
- * Inline payload for [`opcode::SET_BEACON`] requests (`16 B`).
+ * Inline payload for [`opcode::SET_BEACON`] requests (`20 B`).
  *
  * When `enable != 0`, `CmdDesc::flags` must carry `SFA28_CMD_FLAG_HAS_DMA_IN` and
  * `CmdDesc::dma_addr`/`dma_len` point to the 802.11 Beacon MPDU template (`<= 1536 B`).
+ * When `csa_count != 0`, firmware decrements the counter at each non-zero byte offset in
+ * `csa_offsets` on every TBTT and emits [`evt::CSA_DONE`] after transmitting count `1`.
  */
 struct sfa28_set_beacon_req {
   uint8_t enable;
@@ -1363,8 +1382,9 @@ struct sfa28_set_beacon_req {
   uint16_t tim_len;
   uint16_t beacon_int;
   uint8_t vif_idx;
-  uint8_t reserved;
+  uint8_t csa_count;
   uint32_t rate_ctrl;
+  uint16_t csa_offsets[SFA28_BCN_MAX_CSA_COUNTERS];
 };
 
 /**
@@ -1373,6 +1393,14 @@ struct sfa28_set_beacon_req {
 struct sfa28_set_beacon_resp {
   uint32_t active;
   uint32_t bcn_len;
+};
+
+/**
+ * Inline payload for [`evt::CSA_DONE`] asynchronous events (`4 B`).
+ */
+struct sfa28_csa_done_evt {
+  uint8_t vif_mask;
+  uint8_t reserved[3];
 };
 
 /**
@@ -1735,10 +1763,13 @@ static_assert(sizeof(struct sfa28_set_bss_info_req) == 24);
 static_assert(sizeof(struct sfa28_set_bss_info_resp) == 12);
 static_assert(sizeof(struct sfa28_set_edca_req) == 8);
 static_assert(sizeof(struct sfa28_set_edca_resp) == 4);
-static_assert(sizeof(struct sfa28_set_beacon_req) == 16);
+static_assert(sizeof(struct sfa28_set_beacon_req) == 20);
 static_assert(offsetof(struct sfa28_set_beacon_req, vif_idx) == 10);
+static_assert(offsetof(struct sfa28_set_beacon_req, csa_count) == 11);
 static_assert(offsetof(struct sfa28_set_beacon_req, rate_ctrl) == 12);
+static_assert(offsetof(struct sfa28_set_beacon_req, csa_offsets) == 16);
 static_assert(sizeof(struct sfa28_set_beacon_resp) == 8);
+static_assert(sizeof(struct sfa28_csa_done_evt) == 4);
 static_assert(sizeof(struct sfa28_tsf_op_req) == 12);
 static_assert(sizeof(struct sfa28_tsf_op_resp) == 8);
 static_assert(sizeof(struct sfa28_get_bcn_stats_resp) == 24);
