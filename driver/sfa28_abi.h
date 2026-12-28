@@ -22,8 +22,9 @@
  * `0x0007_0E00` expands the RX ring to 512 slots and moves both TX ring arrays.
  * `0x0007_0F00` adds AP beacon CSA/ECSA countdown metadata and `EVT_CSA_DONE`.
  * `0x0007_1000` adds `TX_FLAG_PS_RESP`, `TX_RES_PS_FILTERED`, and `IramHeader::sta_ps_mask`.
+ * `0x0007_1100` adds `PhyMacInitReq::rf_base_gain`.
  */
-#define SFA28_ABI_VERSION 462848
+#define SFA28_ABI_VERSION 463104
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -632,6 +633,14 @@
 #define SFA28_RF_FEAT_DUAL_CAL (1 << 2)
 
 /**
+ * Encoding of [`PhyMacInitReq::rf_base_gain`]: bit 7 indicates an explicit
+ * Catena `{LB,HB}_BASE_GAIN` (`0..=31`); `0` falls back to band/EXPA defaults.
+ */
+#define SFA28_RF_BASE_GAIN_VALID (1 << 7)
+
+#define SFA28_RF_BASE_GAIN_MASK 31
+
+/**
  * RX filter control flags (`PhyMacInitReq::rx_filter_flags` / `SetRxConfigReq::rx_filter_flags`).
  */
 #define SFA28_RX_FILTER_MONITOR (1 << 0)
@@ -1166,7 +1175,10 @@ struct sfa28_phy_mac_init_req {
   uint16_t init_center1_freq;
   uint8_t init_bw;
   uint8_t mac_addr[6];
-  uint8_t reserved0;
+  /**
+   * Active Catena `{LB,HB}_BASE_GAIN` (`SFA28_RF_BASE_GAIN_VALID | (0..=31)`), or `0` for default.
+   */
+  uint8_t rf_base_gain;
   uint32_t rx_filter_flags;
   uint32_t reserved1;
 };
@@ -1762,6 +1774,7 @@ static_assert(sizeof(struct sfa28_cache_test_resp) == 16);
 static_assert(sizeof(struct sfa28_load_phy_ram_req) == 4);
 static_assert(sizeof(struct sfa28_load_phy_ram_resp) == 8);
 static_assert(sizeof(struct sfa28_phy_mac_init_req) == 24);
+static_assert(offsetof(struct sfa28_phy_mac_init_req, rf_base_gain) == 15);
 static_assert(sizeof(struct sfa28_phy_mac_init_resp) == 32);
 static_assert(sizeof(struct sfa28_set_channel_req) == 12);
 static_assert(sizeof(struct sfa28_set_channel_resp) == 24);
