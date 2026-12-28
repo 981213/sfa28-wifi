@@ -305,10 +305,11 @@ static int sfa28_dbg_rx_stats_show(struct seq_file *s, void *unused)
 		   sdev->cfg->name, sdev->phy_ready, READ_ONCE(sdev->rx.running),
 		   sdev->cur_prim20, sdev->cur_center1, sdev->cur_bw,
 		   sdev->rf_features);
-	seq_printf(s, "iram_rx prod=%u cons=%u reap=%u headroom=%u buf_size=%u active=%u\n",
+	seq_printf(s, "iram_rx prod=%u cons=%u reap=%u headroom=%u buf_size=%u active=%u depth=%u\n",
 		   le32_to_cpu(hdr.rx_prod), le32_to_cpu(hdr.rx_cons),
 		   le32_to_cpu(hdr.rx_reap), le32_to_cpu(hdr.rx_headroom),
-		   le32_to_cpu(hdr.rx_buf_size), le32_to_cpu(hdr.rx_active));
+		   le32_to_cpu(hdr.rx_buf_size), le32_to_cpu(hdr.rx_active),
+		   sdev->rx.ring_depth);
 	seq_printf(s, "host_rx pkts=%llu bytes=%llu decrypted=%llu sta_matched=%llu decap_8023=%llu multi_frag=%llu airtime_us=%llu alloc_drops=%u trunc_drops=%u bad_id=%u\n",
 		   sdev->rx.host_rx_packets, sdev->rx.host_rx_bytes,
 		   sdev->rx.host_rx_decrypted, sdev->rx.host_rx_sta_matched,

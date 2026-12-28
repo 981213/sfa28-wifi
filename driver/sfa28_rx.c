@@ -81,7 +81,7 @@ static u32 sfa28_rx_refill_ring(struct sfa28_dev *sdev)
 	struct sfa28_rx_ring *rx = &sdev->rx;
 	u32 posted = 0;
 
-	while ((u32)(rx->refill_idx - rx->reap_idx) < SFA28_RX_RING_SIZE) {
+	while ((u32)(rx->refill_idx - rx->reap_idx) < rx->ring_depth) {
 		if (sfa28_rx_post_one(sdev) != 0)
 			break;
 		posted++;
@@ -935,7 +935,7 @@ static int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 
 		/* Publish every refill, but only interrupt firmware early under load. */
 		rx_done += n;
-		if (refill_pending && (remaining <= SFA28_RX_RING_SIZE / 2 ||
+		if (refill_pending && (remaining <= rx->ring_depth / 2 ||
 				       rx_done == budget)) {
 			sfa28_ipc_trigger_rx_refill(sdev);
 			refill_pending = false;
@@ -1013,7 +1013,6 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 	struct page_pool_params pp_params = {
-		.pool_size = SFA28_RX_RING_SIZE,
 		.nid = NUMA_NO_NODE,
 		.dev = sdev->dev,
 		.dma_dir = DMA_FROM_DEVICE,
@@ -1043,6 +1042,10 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 	netif_napi_add_weight(rx->napi_dev, &rx->napi, sfa28_rx_napi_poll,
 			      SFA28_RX_NAPI_BUDGET);
 
+	/* LB slides a smaller buffer window across the full IRAM ring. */
+	static_assert(SFA28_RX_RING_SIZE >= 256);
+	rx->ring_depth = sdev->cfg->band == SFA28_BAND_HB ? SFA28_RX_RING_SIZE : 256;
+	pp_params.pool_size = rx->ring_depth;
 	pp_params.napi = &rx->napi;
 	rx->pool = page_pool_create(&pp_params);
 	if (IS_ERR(rx->pool)) {

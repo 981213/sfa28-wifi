@@ -19,8 +19,9 @@
  *
  * `0x0007_0C00` expands TX metadata to two cache lines.
  * `0x0007_0D00` selects the VIF for SET_BEACON.
+ * `0x0007_0E00` expands the RX ring to 512 slots and moves both TX ring arrays.
  */
-#define SFA28_ABI_VERSION 462080
+#define SFA28_ABI_VERSION 462336
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -62,9 +63,9 @@
 
 #define SFA28_IRAM_OFF_RX_RING 1792
 
-#define SFA28_IRAM_OFF_TX_SUB_RINGS 3840
+#define SFA28_IRAM_OFF_TX_SUB_RINGS 5888
 
-#define SFA28_IRAM_OFF_TX_CFM_RINGS 7936
+#define SFA28_IRAM_OFF_TX_CFM_RINGS 9984
 
 /**
  * Ring capacities (must be powers of two).
@@ -75,7 +76,7 @@
 
 #define SFA28_EVT_RING_SIZE 16
 
-#define SFA28_RX_RING_SIZE 256
+#define SFA28_RX_RING_SIZE 512
 
 #define SFA28_TX_AC_COUNT 4
 
@@ -1657,7 +1658,7 @@ struct sfa28_chan_tx_power_table {
 };
 
 /**
- * Complete unified IRAM layout mapped at `0x0000..0x3F00` (`16128 B`) of each band's 32 KiB window.
+ * Complete unified IRAM layout mapped at `0x0000..0x4700` (`18176 B`) of each band's 32 KiB window.
  */
 struct sfa28_iram_layout {
   struct sfa28_iram_header hdr;
@@ -1759,13 +1760,13 @@ static_assert(sizeof(struct sfa28_prof_stats) == 320);
 static_assert(offsetof(struct sfa28_prof_stats, isr_calls) == 128);
 static_assert(offsetof(struct sfa28_prof_stats, isr_total_cycles) == 192);
 static_assert(offsetof(struct sfa28_prof_stats, tx_cycles_ingest) == 256);
-static_assert(sizeof(struct sfa28_iram_layout) == 16128);
+static_assert(sizeof(struct sfa28_iram_layout) == 18176);
 static_assert(offsetof(struct sfa28_iram_layout, cmd_ring) == 256);
 static_assert(offsetof(struct sfa28_iram_layout, resp_ring) == 768);
 static_assert(offsetof(struct sfa28_iram_layout, evt_ring) == 1280);
 static_assert(offsetof(struct sfa28_iram_layout, rx_ring) == 1792);
-static_assert(offsetof(struct sfa28_iram_layout, tx_sub_rings) == 3840);
-static_assert(offsetof(struct sfa28_iram_layout, tx_cfm_rings) == 7936);
+static_assert(offsetof(struct sfa28_iram_layout, tx_sub_rings) == 5888);
+static_assert(offsetof(struct sfa28_iram_layout, tx_cfm_rings) == 9984);
 static_assert(sizeof(struct sfa28_crash_dump) == 704);
 
 #endif  /* _SFA28_ABI_H */
