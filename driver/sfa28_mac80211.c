@@ -1607,7 +1607,8 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) |
 				     BIT(NL80211_IFTYPE_AP) |
 				     BIT(NL80211_IFTYPE_MONITOR);
-	hw->wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;
+	hw->wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH |
+			    WIPHY_FLAG_AP_UAPSD;
 
 	/*
 	 * SoftMAC capabilities: hardware AES-CCMP-128 Key RAM offload + MFP/PMF

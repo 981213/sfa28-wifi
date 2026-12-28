@@ -767,8 +767,9 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		tx_flags |= SFA28_TX_FLAG_STBC;
 	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM)
 		tx_flags |= SFA28_TX_FLAG_CAB;
-	else if ((info->flags & IEEE80211_TX_CTL_AMPDU) &&
-		 !(info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE))
+	else if (info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE)
+		tx_flags |= SFA28_TX_FLAG_PS_RESP;
+	else if (info->flags & IEEE80211_TX_CTL_AMPDU)
 		tx_flags |= SFA28_TX_FLAG_AMPDU;
 
 	if (!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
@@ -845,7 +846,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 
 	sub_idx = ring->sub_prod;
 	off = tx_sub_slot_off(ceva_ac, sub_idx);
-	stop_linux_ac = (tx_flags & SFA28_TX_FLAG_CAB) ?
+	stop_linux_ac = (tx_flags & (SFA28_TX_FLAG_CAB | SFA28_TX_FLAG_PS_RESP)) ?
 			min_t(u16, skb_get_queue_mapping(skb),
 			      SFA28_TX_AC_COUNT - 1) :
 			sfa28_ceva_to_linux_ac(ceva_ac);
@@ -893,11 +894,12 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	u32 ceva_ac;
 
-	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) {
+	if ((info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) ||
+	    (info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE)) {
 		/*
-		 * Route DTIM multicast/broadcast frames through AC3 IRAM ring;
-		 * firmware moves SFA28_TX_FLAG_CAB frames into its bounded CAB
-		 * FIFO at ingest and chains them onto TxQueue::Bcn after DTIM.
+		 * Route DTIM CAB and PS-Poll/U-APSD responses through AC3 (VO)
+		 * so CAB enters firmware's CAB FIFO and cross-AC PS responses
+		 * preserve strict FIFO ordering through the EOSP tail frame.
 		 */
 		ceva_ac = 3U;
 	} else {
@@ -921,13 +923,14 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 {
 	/* Strict WMM priority order: VO -> VI -> BE -> BK. */
 	static const u8 prio_tids[] = { 7, 6, 5, 4, 3, 0, 2, 1 };
+	struct sfa28_tx_ac_ring *ac3_ring = &sdev->tx.ac[3];
 	struct sk_buff_head frames;
 	struct sk_buff *skb;
-	int queued_ac[SFA28_TX_AC_COUNT] = {};
 	bool has_more = more_data;
 	bool need_eosp_null = false;
 	bool pushed = false;
 	int eosp_tid = -1;
+	int ac3_avail;
 	int i;
 
 	if (reason == IEEE80211_FRAME_RELEASE_PSPOLL && nframes > 1)
@@ -937,12 +940,18 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 
 	local_bh_disable();
 	rcu_read_lock();
+	spin_lock(&ac3_ring->lock);
+	/* Reserve 4 slots of headroom on AC3 for concurrent VO / EOSP Null frames. */
+	ac3_avail = (int)SFA28_TX_RING_SIZE - (int)ac3_ring->in_flight - 4;
+	spin_unlock(&ac3_ring->lock);
+	if (ac3_avail < 0)
+		ac3_avail = 0;
+
 	for (i = 0; i < ARRAY_SIZE(prio_tids); i++) {
 		u8 tid = prio_tids[i];
 		struct ieee80211_txq *txq;
 		struct sfa28_tx_ac_ring *ring;
 		u32 ceva_ac;
-		int avail;
 
 		if (!(tids & BIT(tid)))
 			continue;
@@ -957,27 +966,21 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 
 		/*
 		 * Serialize against sfa28_txq_schedule_from() on this AC and
-		 * bound the burst by current ring capacity (max_sp=0 can ask
-		 * for 128 frames) so the EOSP tail frame is not overrun.
+		 * bound the burst by AC3 ring capacity (max_sp=0 can ask for
+		 * 128 frames) so the EOSP tail frame is not overrun.
 		 */
 		spin_lock(&ring->sched_lock);
-		spin_lock(&ring->lock);
-		avail = (int)SFA28_TX_RING_SIZE - (int)ring->in_flight -
-			queued_ac[ceva_ac];
-		spin_unlock(&ring->lock);
-
-		while (nframes > 0 && avail > 0) {
+		while (nframes > 0 && ac3_avail > 0) {
 			skb = ieee80211_tx_dequeue(sdev->hw, txq);
 			if (!skb)
 				break;
 			__skb_queue_tail(&frames, skb);
-			queued_ac[ceva_ac]++;
-			avail--;
+			ac3_avail--;
 			nframes--;
 		}
 		spin_unlock(&ring->sched_lock);
 
-		if (nframes <= 0)
+		if (nframes <= 0 || ac3_avail <= 0)
 			break;
 	}
 
@@ -1009,13 +1012,6 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 	while ((skb = __skb_dequeue(&frames))) {
 		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 		bool is_last = skb_queue_empty(&frames);
-		u8 tid = skb->priority & IEEE80211_QOS_CTL_TID_MASK;
-		struct ieee80211_txq *txq =
-			(tid < IEEE80211_NUM_TIDS) ? sta->txq[tid] : NULL;
-		u16 linux_ac = txq ? txq->ac :
-			       min_t(u16, skb_get_queue_mapping(skb),
-				     SFA28_TX_AC_COUNT - 1);
-		u32 ceva_ac = sfa28_linux_to_ceva_ac(linux_ac);
 		struct ieee80211_hdr *hdr;
 		__le16 fc;
 
@@ -1064,7 +1060,12 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 				       IEEE80211_TX_CTL_REQ_TX_STATUS;
 		}
 
-		if (sfa28_tx_enqueue_one(sdev, sta, skb, txq, ceva_ac))
+		/*
+		 * Route all PS responses onto AC3 (VO) with txq=NULL: firmware
+		 * sends SFA28_TX_FLAG_PS_RESP frames as strict-FIFO non-BA
+		 * singletons outside TxBaw, so host TXQ credits are untouched.
+		 */
+		if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, 3U))
 			pushed = true;
 	}
 	rcu_read_unlock();

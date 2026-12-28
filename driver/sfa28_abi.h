@@ -21,8 +21,9 @@
  * `0x0007_0D00` selects the VIF for SET_BEACON.
  * `0x0007_0E00` expands the RX ring to 512 slots and moves both TX ring arrays.
  * `0x0007_0F00` adds AP beacon CSA/ECSA countdown metadata and `EVT_CSA_DONE`.
+ * `0x0007_1000` adds `TX_FLAG_PS_RESP`, `TX_RES_PS_FILTERED`, and `IramHeader::sta_ps_mask`.
  */
-#define SFA28_ABI_VERSION 462592
+#define SFA28_ABI_VERSION 462848
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -236,6 +237,11 @@
 #define SFA28_TX_RES_DMA_ERR 6
 
 /**
+ * Frame rejected by firmware PS filter because the target peer is sleeping.
+ */
+#define SFA28_TX_RES_PS_FILTERED 7
+
+/**
  * Per-frame TX request flags (`TxMetaHeader::tx_flags`, 16-bit).
  */
 #define SFA28_TX_FLAG_NO_ACK (1 << 0)
@@ -264,6 +270,12 @@
  * Hold frame in firmware CAB FIFO and chain onto `TxQueue::Bcn` after next DTIM beacon.
  */
 #define SFA28_TX_FLAG_CAB (1 << 11)
+
+/**
+ * PS-Poll / U-APSD response frame: bypass firmware PS filter and BAW A-MPDU aggregation,
+ * transmitting in strict FIFO order on the submitted AC (AC3/VO) while keeping QoS SNs coherent.
+ */
+#define SFA28_TX_FLAG_PS_RESP (1 << 12)
 
 /**
  * Packed bitfield layout of [`TxMetaHeader::vif_key_tid`].
@@ -916,7 +928,11 @@ struct sfa28_iram_header {
   uint32_t crash_reason;
   uint32_t reserved3[4];
   uint32_t tx_active;
-  uint32_t tx_reserved[15];
+  /**
+   * Host-authoritative sleeping-peer bitmask (`bit sta_idx` = peer in AP power-save).
+   */
+  uint32_t sta_ps_mask[2];
+  uint32_t tx_reserved[13];
 };
 
 /**
