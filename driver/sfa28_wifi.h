@@ -592,6 +592,10 @@ __poll_t sfa28_log_poll(struct sfa28_log_stream *stream, struct file *file,
 u32 sfa28_log_avail(struct sfa28_dev *sdev);
 
 /* sfa28_rpc.c */
+void sfa28_rpc_init(struct sfa28_dev *sdev);
+void sfa28_rpc_abort(struct sfa28_dev *sdev, int err);
+void sfa28_rpc_reset(struct sfa28_dev *sdev);
+int sfa28_rpc_drain_responses(struct sfa28_dev *sdev);
 int sfa28_rpc_exec(struct sfa28_dev *sdev, u16 opcode,
 		   const void *req, size_t req_len,
 		   void *out, size_t out_len);

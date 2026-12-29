@@ -70,6 +70,107 @@ void sfa28_dma_release_quarantine(struct sfa28_dev *sdev)
 	}
 }
 
+void sfa28_rpc_init(struct sfa28_dev *sdev)
+{
+	int i;
+
+	spin_lock_init(&sdev->cmd_lock);
+	spin_lock_init(&sdev->rpc_lock);
+	atomic_set(&sdev->next_seq, 0);
+	for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
+		sdev->waiters[i].state = SFA28_WAITER_FREE;
+		init_completion(&sdev->waiters[i].done);
+	}
+}
+
+static void sfa28_rpc_abort_locked(struct sfa28_dev *sdev, int err)
+{
+	int i;
+
+	lockdep_assert_held(&sdev->rpc_lock);
+	for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
+		struct sfa28_rpc_waiter *w = &sdev->waiters[i];
+
+		/* Only abort waiters not yet completed by a real firmware RESP. */
+		if (w->state == SFA28_WAITER_PENDING) {
+			w->err = err;
+			w->state = SFA28_WAITER_DONE;
+			complete(&w->done);
+		}
+	}
+}
+
+void sfa28_rpc_abort(struct sfa28_dev *sdev, int err)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&sdev->rpc_lock, flags);
+	sfa28_rpc_abort_locked(sdev, err);
+	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+}
+
+void sfa28_rpc_reset(struct sfa28_dev *sdev)
+{
+	unsigned long flags;
+
+	/* Retire waiters and advance their boot generation atomically. */
+	spin_lock_irqsave(&sdev->rpc_lock, flags);
+	sfa28_rpc_abort_locked(sdev, -EIO);
+	WRITE_ONCE(sdev->boot_count, READ_ONCE(sdev->boot_count) + 1U);
+	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+}
+
+int sfa28_rpc_drain_responses(struct sfa28_dev *sdev)
+{
+	u32 head = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_head));
+	u32 tail = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_tail));
+	u32 count = head - tail;
+	u32 n;
+
+	rmb();
+
+	if (count > SFA28_RESP_RING_SIZE) {
+		dev_err_ratelimited(sdev->dev,
+				    "corrupt RESP ring counters (head=%u tail=%u)\n",
+				    head, tail);
+		return -EPROTO;
+	}
+
+	for (n = 0; n < count; n++) {
+		u32 slot = tail & (SFA28_RESP_RING_SIZE - 1);
+		u32 off = SFA28_IRAM_OFF_RESP_RING +
+			  slot * sizeof(struct sfa28_resp_desc);
+		struct sfa28_resp_desc resp;
+		unsigned long flags;
+		u32 seq;
+		int i;
+
+		memcpy_fromio(&resp, sdev->iram_base + off, sizeof(resp));
+		rmb();
+		tail++;
+		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, resp_tail),
+			  tail);
+		wmb();
+
+		seq = le32_to_cpu(resp.seq);
+		spin_lock_irqsave(&sdev->rpc_lock, flags);
+		for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
+			struct sfa28_rpc_waiter *w = &sdev->waiters[i];
+
+			if (w->state == SFA28_WAITER_PENDING && w->seq == seq) {
+				w->resp = resp;
+				w->err = 0;
+				w->state = SFA28_WAITER_DONE;
+				complete(&w->done);
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+	}
+
+	return 0;
+}
+
 int sfa28_rpc_call_dma(struct sfa28_dev *sdev, u16 opcode, u16 cmd_flags,
 		       u32 dma_addr, u32 dma_len,
 		       const void *req_payload, u16 req_len,

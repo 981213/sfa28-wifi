@@ -67,76 +67,12 @@ static inline bool sfa28_log_terminal(struct sfa28_log_stream *stream)
 	       READ_ONCE(sdev->crashed);
 }
 
-static void sfa28_abort_pending_rpcs(struct sfa28_dev *sdev, int err)
+static void sfa28_ipc_ring_error(struct sfa28_dev *sdev)
 {
-	unsigned long flags;
-	int i;
-
-	spin_lock_irqsave(&sdev->rpc_lock, flags);
-	for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
-		struct sfa28_rpc_waiter *w = &sdev->waiters[i];
-
-		/* Only abort waiters not yet completed by a real firmware RESP. */
-		if (w->state == SFA28_WAITER_PENDING) {
-			w->err = err;
-			w->state = SFA28_WAITER_DONE;
-			complete(&w->done);
-		}
-	}
-	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
-}
-
-static void sfa28_drain_resp_ring(struct sfa28_dev *sdev)
-{
-	u32 head = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_head));
-	u32 tail = sfa28_iram_rd32(sdev, offsetof(struct sfa28_iram_header, resp_tail));
-	u32 count = head - tail;
-	u32 n;
-
-	rmb();
-
-	if (count > SFA28_RESP_RING_SIZE) {
-		dev_err_ratelimited(sdev->dev,
-				    "corrupt RESP ring counters (head=%u tail=%u)\n",
-				    head, tail);
-		WRITE_ONCE(sdev->crashed, true);
-		sfa28_abort_pending_rpcs(sdev, -EPROTO);
-		sfa28_log_wake(sdev, true);
-		sfa28_schedule_recovery(sdev);
-		return;
-	}
-
-	for (n = 0; n < count; n++) {
-		u32 slot = tail & (SFA28_RESP_RING_SIZE - 1);
-		u32 off = SFA28_IRAM_OFF_RESP_RING +
-			  slot * sizeof(struct sfa28_resp_desc);
-		struct sfa28_resp_desc resp;
-		unsigned long flags;
-		u32 seq;
-		int i;
-
-		memcpy_fromio(&resp, sdev->iram_base + off, sizeof(resp));
-		rmb();
-		tail++;
-		sfa28_iram_wr32(sdev, offsetof(struct sfa28_iram_header, resp_tail),
-			  tail);
-		wmb();
-
-		seq = le32_to_cpu(resp.seq);
-		spin_lock_irqsave(&sdev->rpc_lock, flags);
-		for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
-			struct sfa28_rpc_waiter *w = &sdev->waiters[i];
-
-			if (w->state == SFA28_WAITER_PENDING && w->seq == seq) {
-				w->resp = resp;
-				w->err = 0;
-				w->state = SFA28_WAITER_DONE;
-				complete(&w->done);
-				break;
-			}
-		}
-		spin_unlock_irqrestore(&sdev->rpc_lock, flags);
-	}
+	WRITE_ONCE(sdev->crashed, true);
+	sfa28_rpc_abort(sdev, -EPROTO);
+	sfa28_log_wake(sdev, true);
+	sfa28_schedule_recovery(sdev);
 }
 
 static void sfa28_drain_evt_ring(struct sfa28_dev *sdev)
@@ -152,10 +88,7 @@ static void sfa28_drain_evt_ring(struct sfa28_dev *sdev)
 		dev_err_ratelimited(sdev->dev,
 				    "corrupt EVT ring counters (head=%u tail=%u)\n",
 				    head, tail);
-		WRITE_ONCE(sdev->crashed, true);
-		sfa28_abort_pending_rpcs(sdev, -EPROTO);
-		sfa28_log_wake(sdev, true);
-		sfa28_schedule_recovery(sdev);
+		sfa28_ipc_ring_error(sdev);
 		return;
 	}
 
@@ -275,7 +208,7 @@ static void sfa28_crash_work_fn(struct work_struct *work)
 
 	WRITE_ONCE(sdev->crashed, true);
 	complete(&sdev->ready_comp);
-	sfa28_abort_pending_rpcs(sdev, -EIO);
+	sfa28_rpc_abort(sdev, -EIO);
 	sfa28_log_wake(sdev, true);
 
 	mutex_lock(&sdev->crash_lock);
@@ -318,8 +251,8 @@ static irqreturn_t sfa28_ipc_irq_handler(int irq, void *dev_id)
 	if (status & SFA28_E2A_BIT_READY)
 		complete(&sdev->ready_comp);
 
-	if (status & SFA28_E2A_BIT_RESP)
-		sfa28_drain_resp_ring(sdev);
+	if ((status & SFA28_E2A_BIT_RESP) && sfa28_rpc_drain_responses(sdev))
+		sfa28_ipc_ring_error(sdev);
 
 	if (status & SFA28_E2A_BIT_EVT)
 		sfa28_drain_evt_ring(sdev);
@@ -423,16 +356,10 @@ void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev)
 int sfa28_ipc_init(struct sfa28_dev *sdev)
 {
 	u32 sig;
-	int i, ret;
+	int ret;
 
 	init_completion(&sdev->ready_comp);
-	spin_lock_init(&sdev->cmd_lock);
-	spin_lock_init(&sdev->rpc_lock);
-	atomic_set(&sdev->next_seq, 0);
-	for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
-		sdev->waiters[i].state = SFA28_WAITER_FREE;
-		init_completion(&sdev->waiters[i].done);
-	}
+	sfa28_rpc_init(sdev);
 	sdev->log_stream = kzalloc(sizeof(*sdev->log_stream), GFP_KERNEL);
 	if (!sdev->log_stream)
 		return -ENOMEM;
@@ -565,7 +492,6 @@ void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev)
 	struct sfa28_log_stream *stream = sdev->log_stream;
 	unsigned long flags;
 	u32 prev_boots;
-	int i;
 
 	/*
 	 * Serialize log_buf/IRAM reset with defmt readers, crash dump capture,
@@ -577,18 +503,7 @@ void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev)
 		mutex_lock(&stream->lock);
 	mutex_lock(&sdev->crash_lock);
 
-	spin_lock_irqsave(&sdev->rpc_lock, flags);
-	for (i = 0; i < SFA28_RPC_MAX_WAITERS; i++) {
-		struct sfa28_rpc_waiter *w = &sdev->waiters[i];
-
-		if (w->state == SFA28_WAITER_PENDING) {
-			w->err = -EIO;
-			w->state = SFA28_WAITER_DONE;
-			complete(&w->done);
-		}
-	}
-	WRITE_ONCE(sdev->boot_count, READ_ONCE(sdev->boot_count) + 1U);
-	spin_unlock_irqrestore(&sdev->rpc_lock, flags);
+	sfa28_rpc_reset(sdev);
 
 	reinit_completion(&sdev->ready_comp);
 
@@ -672,7 +587,7 @@ void sfa28_ipc_fini(struct sfa28_dev *sdev)
 	}
 
 	cancel_work_sync(&sdev->crash_work);
-	sfa28_abort_pending_rpcs(sdev, -ESHUTDOWN);
+	sfa28_rpc_abort(sdev, -ESHUTDOWN);
 	sfa28_ipc_detach_log_stream(sdev);
 
 	if (sdev->crash_buf) {
