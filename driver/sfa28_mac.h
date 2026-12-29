@@ -41,6 +41,9 @@ int sfa28_ops_set_tim(struct ieee80211_hw *hw,
 void sfa28_beacon_init(struct sfa28_dev *sdev);
 
 /* sfa28_sta.c */
+void sfa28_sta_init(struct sfa28_dev *sdev);
+void sfa28_sta_reset_peers_locked(struct sfa28_dev *sdev);
+void sfa28_sta_clear_vif_locked(struct sfa28_dev *sdev, u8 vif_idx);
 void sfa28_ops_sta_pre_rcu_remove(struct ieee80211_hw *hw,
 				  struct ieee80211_vif *vif,
 				  struct ieee80211_sta *sta);

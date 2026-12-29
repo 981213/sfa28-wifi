@@ -672,7 +672,6 @@ ssize_t sfa28_cal_write(struct sfa28_dev *sdev, const char __user *ubuf,
 			size_t count);
 
 /* sfa28_sec.c */
-void sfa28_sec_init(struct sfa28_dev *sdev);
 void sfa28_sec_clear_vif_locked(struct sfa28_dev *sdev, struct ieee80211_vif *vif);
 void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev);
 void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
@@ -681,7 +680,6 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 		      struct ieee80211_key_conf *key);
 void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s);
-void sfa28_sec_dump_peers(struct sfa28_dev *sdev, struct seq_file *s);
 
 /* sfa28_rx.c */
 int sfa28_rx_init(struct sfa28_dev *sdev);
@@ -763,7 +761,7 @@ void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop);
 u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev);
 
 /* sfa28_mac80211.c */
-bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
+void sfa28_sta_dump_peers(struct sfa28_dev *sdev, struct seq_file *s);
 void sfa28_mac80211_csa_done(struct sfa28_dev *sdev, u8 vif_mask);
 void sfa28_mac_reset_state_locked(struct sfa28_dev *sdev);
 int sfa28_mac80211_register(struct sfa28_dev *sdev);

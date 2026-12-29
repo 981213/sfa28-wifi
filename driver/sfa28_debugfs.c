@@ -521,7 +521,7 @@ static int sfa28_dbg_peers_show(struct seq_file *s, void *unused)
 {
 	struct sfa28_dev *sdev = s->private;
 
-	sfa28_sec_dump_peers(sdev, s);
+	sfa28_sta_dump_peers(sdev, s);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(sfa28_dbg_peers);

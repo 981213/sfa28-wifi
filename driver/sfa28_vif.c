@@ -131,6 +131,7 @@ static int sfa28_set_role_locked(struct sfa28_dev *sdev, struct ieee80211_vif *v
 		sfa28_disable_beacon_locked(sdev, svif);
 		rcu_assign_pointer(sdev->vifs[idx], NULL);
 		sfa28_sec_clear_vif_locked(sdev, vif);
+		sfa28_sta_clear_vif_locked(sdev, svif->vif_idx);
 	}
 
 	if (ready) {

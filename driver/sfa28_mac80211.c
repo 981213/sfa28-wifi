@@ -610,7 +610,7 @@ int sfa28_mac80211_register(struct sfa28_dev *sdev)
 	int ret, i;
 
 	sfa28_beacon_init(sdev);
-	sfa28_sec_init(sdev);
+	sfa28_sta_init(sdev);
 
 	hw = ieee80211_alloc_hw(sizeof(*priv), &sfa28_mac80211_ops);
 	if (!hw)

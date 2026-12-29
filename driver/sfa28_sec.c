@@ -2,8 +2,7 @@
 /*
  * Copyright (C) 2026 Chuanhong Guo <gch981213@gmail.com>
  *
- * Thin mac80211 set_key offload and firmware-authoritative peer/key debugfs
- * formatting for Siflower SF19A28.
+ * mac80211 key offload and firmware key diagnostics.
  *
  * All MAC Core v10 Key Storage RAM slot allocation (`0..15` VIF GTKs, `16..78`
  * peer slots = `16 + sta_idx`, `79` permanently-NULL sentinel) is owned by
@@ -18,15 +17,7 @@
 #include <linux/slab.h>
 #include <net/mac80211.h>
 
-#include "sfa28_wifi.h"
-
-void sfa28_sec_init(struct sfa28_dev *sdev)
-{
-	u32 i;
-
-	for (i = 0; i < SFA28_MAX_PEERS; i++)
-		RCU_INIT_POINTER(sdev->peers[i], NULL);
-}
+#include "sfa28_mac.h"
 
 void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 {
@@ -45,22 +36,7 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 		for (k = 0; k < ARRAY_SIZE(svif->gtk_conf); k++)
 			WRITE_ONCE(svif->gtk_conf[k], NULL);
 	}
-	for (i = 0; i < SFA28_MAX_PEERS; i++) {
-		struct ieee80211_sta *sta;
-		int k;
-
-		sta = rcu_dereference_protected(sdev->peers[i],
-						lockdep_is_held(&sdev->mac_lock));
-		if (sta) {
-			struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
-
-			WRITE_ONCE(ssta->ptk_conf, NULL);
-			ssta->ptk_hw_loaded = false;
-			for (k = 0; k < ARRAY_SIZE(ssta->mgtk_conf); k++)
-				WRITE_ONCE(ssta->mgtk_conf[k], NULL);
-		}
-		rcu_assign_pointer(sdev->peers[i], NULL);
-	}
+	sfa28_sta_reset_peers_locked(sdev);
 
 	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
 	    !READ_ONCE(sdev->crashed)) {
@@ -113,21 +89,6 @@ void sfa28_sec_clear_vif_locked(struct sfa28_dev *sdev, struct ieee80211_vif *vi
 		ret = sfa28_delete_gtk_locked(sdev, svif, svif->gtk_conf[i]);
 		if (ret)
 			sfa28_tx_retire_failed(sdev, ret);
-	}
-	for (i = 0; i < SFA28_MAX_PEERS; i++) {
-		struct ieee80211_sta *sta;
-		struct sfa28_sta *ssta;
-
-		sta = rcu_dereference_protected(sdev->peers[i],
-						lockdep_is_held(&sdev->mac_lock));
-		if (!sta)
-			continue;
-		ssta = (struct sfa28_sta *)sta->drv_priv;
-		if (ssta->vif_idx != svif->vif_idx)
-			continue;
-		if (ssta->assoc && sdev->assoc_sta_count)
-			sdev->assoc_sta_count--;
-		sfa28_sta_remove_locked(sdev, sta);
 	}
 }
 
@@ -459,82 +420,4 @@ void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s)
 			   p->ptk_cipher, p->ptk_spp, p->mac_addr);
 	}
 	kfree(info);
-}
-
-void sfa28_sec_dump_peers(struct sfa28_dev *sdev, struct seq_file *s)
-{
-	struct sfa28_get_peer_summary_resp sum;
-	struct sfa28_get_peer_info_resp p;
-	u64 mask;
-	u32 i;
-	int ret;
-
-	mutex_lock(&sdev->mac_lock);
-	if (!sdev->phy_ready || !READ_ONCE(sdev->dsp_running) ||
-	    READ_ONCE(sdev->crashed)) {
-		mutex_unlock(&sdev->mac_lock);
-		seq_printf(s, "band=%s active_peers=0 max_peers=%u host_rx_sta_matched=%llu\n",
-			   sdev->cfg->name, SFA28_MAX_PEERS,
-			   sdev->rx.host_rx_sta_matched);
-		return;
-	}
-
-	ret = sfa28_fw_get_peer_summary(sdev, &sum);
-	if (ret) {
-		mutex_unlock(&sdev->mac_lock);
-		seq_printf(s, "band=%s err=%d\n", sdev->cfg->name, ret);
-		return;
-	}
-
-	seq_printf(s, "band=%s active_peers=%u max_peers=%u host_rx_sta_matched=%llu\n",
-		   sdev->cfg->name, sum.active_peers, sum.max_peers,
-		   sdev->rx.host_rx_sta_matched);
-
-	mask = ((u64)le32_to_cpu(sum.active_mask_hi) << 32) |
-	       le32_to_cpu(sum.active_mask_lo);
-	for (i = 0; i < SFA28_MAX_PEERS; i++) {
-		struct ieee80211_sta *sta;
-		struct sfa28_sta *ssta;
-		const char *ptk_name;
-		u32 tid;
-		bool first_tid = true;
-
-		if (!(mask & BIT_ULL(i)))
-			continue;
-		if (sfa28_fw_get_peer_info(sdev, (u8)i, &p) != 0)
-			continue;
-
-		ptk_name = (p.ptk_cipher == SFA28_KEY_CIPHER_CCMP_128) ?
-			   "CCMP" : "NONE";
-		seq_printf(s,
-			   "sta_idx=%u hw_slot=%u vif=%u mac=%pM aid=%u flags=0x%04x ptk=%s(id=%u,spp=%u) ampdu_max=%u spacing=%u bw=%u nss=%u tx=%u rx=%u qos_sn=",
-			   p.sta_idx, p.hw_key_idx, p.vif_idx, p.mac_addr,
-			   le16_to_cpu(p.aid), le16_to_cpu(p.flags),
-			   ptk_name, p.ptk_key_id, p.ptk_spp,
-			   le32_to_cpu(p.max_ampdu_len), p.min_mpdu_spacing,
-			   p.max_bw, p.rx_nss,
-			   le32_to_cpu(p.tx_frames), le32_to_cpu(p.rx_frames));
-		if (p.tx_qos_seq_init == 0) {
-			seq_puts(s, "none");
-		} else {
-			for (tid = 0; tid < SFA28_NUM_QOS_TIDS; tid++) {
-				if (!(p.tx_qos_seq_init & BIT(tid)))
-					continue;
-				seq_printf(s, "%s%u:%u",
-					   first_tid ? "" : ",", tid,
-					   le16_to_cpu(p.tx_qos_seq[tid]));
-				first_tid = false;
-			}
-		}
-		sta = rcu_dereference_protected(sdev->peers[i],
-						lockdep_is_held(&sdev->mac_lock));
-		if (sta) {
-			ssta = (struct sfa28_sta *)sta->drv_priv;
-			seq_printf(s, " sta_gen=%u ba_rx_start=%u ba_tx_operational=%u ptk_rekeys=%u",
-				   ssta->sta_gen, ssta->ba_rx_start,
-				   ssta->ba_tx_operational, ssta->ptk_rekeys);
-		}
-		seq_putc(s, '\n');
-	}
-	mutex_unlock(&sdev->mac_lock);
 }
