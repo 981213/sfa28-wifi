@@ -23,8 +23,9 @@
  * `0x0007_0F00` adds AP beacon CSA/ECSA countdown metadata and `EVT_CSA_DONE`.
  * `0x0007_1000` adds `TX_FLAG_PS_RESP`, `TX_RES_PS_FILTERED`, and `IramHeader::sta_ps_mask`.
  * `0x0007_1100` adds `PhyMacInitReq::rf_base_gain`.
+ * `0x0007_1200` adds `SFA28_VIF_ROLE_MESH` and `SFA28_TSF_OP_OFFSET`.
  */
-#define SFA28_ABI_VERSION 463104
+#define SFA28_ABI_VERSION 463360
 
 /**
  * 32-bit magic constant (`0x43525348`, big-endian ASCII `"CRSH"`) marking a completed crash dump
@@ -670,6 +671,8 @@
 
 #define SFA28_VIF_ROLE_AP 3
 
+#define SFA28_VIF_ROLE_MESH 4
+
 /**
  * `SetBssInfoReq::changed_mask` bitfield selectors.
  */
@@ -706,6 +709,8 @@
 #define SFA28_TSF_OP_SET 1
 
 #define SFA28_TSF_OP_RESET 2
+
+#define SFA28_TSF_OP_OFFSET 3
 
 /**
  * Catena RF silent-recalibration event IDs (`RfEventReq::event`).
