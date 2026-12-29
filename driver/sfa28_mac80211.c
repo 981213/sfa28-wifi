@@ -512,19 +512,17 @@ static int sfa28_set_role_locked(struct sfa28_dev *sdev, struct ieee80211_vif *v
 	bool ready = sdev->phy_ready && !READ_ONCE(sdev->crashed) &&
 		     !READ_ONCE(sdev->recovering);
 	u8 idx = svif->vif_idx;
-	u8 other_mask = active ? (sdev->vif_active_mask & ~BIT(idx)) :
-				 sdev->vif_active_mask;
 	int ret = 0;
 
 	if (!ready && role != SFA28_VIF_ROLE_NONE)
 		return -EIO;
 	if (role == svif->role)
 		return 0;
-	if (role == SFA28_VIF_ROLE_STA && sdev->sta_vif_count)
+	if (role == SFA28_VIF_ROLE_STA &&
+	    (sdev->sta_vif_count || sdev->mesh_vif_count))
 		return -EBUSY;
-	if (role == SFA28_VIF_ROLE_MESH && (sdev->mesh_vif_count || other_mask))
-		return -EBUSY;
-	if (data && sdev->mesh_vif_count && svif->role != SFA28_VIF_ROLE_MESH)
+	if (role == SFA28_VIF_ROLE_MESH &&
+	    (sdev->mesh_vif_count || sdev->sta_vif_count))
 		return -EBUSY;
 	if (data && !active) {
 		/* nl80211 accepts explicit addresses outside the advertised mask.
@@ -551,14 +549,30 @@ static int sfa28_set_role_locked(struct sfa28_dev *sdev, struct ieee80211_vif *v
 	}
 
 	if (ready) {
-		if (data)
-			ret = sfa28_phy_set_vif(sdev, idx, role, vif->addr, NULL);
-		else if (active)
+		if (data) {
+			if (!active) {
+				unsigned long used = sdev->vif_active_mask;
+				unsigned int cand;
+
+				ret = -ENOSPC;
+				for_each_clear_bit(cand, &used, SFA28_MAX_VIFS) {
+					idx = (u8)cand;
+					ret = sfa28_phy_set_vif(sdev, idx, role,
+								vif->addr, NULL);
+					if (ret != -EBUSY)
+						break;
+				}
+			} else {
+				ret = sfa28_phy_set_vif(sdev, idx, role,
+							vif->addr, NULL);
+			}
+		} else if (active) {
 			ret = sfa28_phy_set_vif(sdev, idx, SFA28_VIF_ROLE_NONE,
 						sdev->mac_addr, NULL);
-		else if (!sdev->vif_active_mask &&
-			 (role == SFA28_VIF_ROLE_MONITOR || sdev->mon_count == 1))
+		} else if (!sdev->vif_active_mask &&
+			   (role == SFA28_VIF_ROLE_MONITOR || sdev->mon_count == 1)) {
 			ret = sfa28_phy_set_vif(sdev, 0, role, vif->addr, NULL);
+		}
 	}
 	if (ret && role != SFA28_VIF_ROLE_NONE) {
 		if (active)
@@ -1702,10 +1716,10 @@ static const struct ieee80211_ops sfa28_mac80211_ops = {
 
 static const struct ieee80211_iface_limit sfa28_iface_limits[] = {
 	{ .max = SFA28_MAX_VIFS, .types = BIT(NL80211_IFTYPE_AP) },
-	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) |
+			     BIT(NL80211_IFTYPE_MESH_POINT) },
 };
 
-/* Standalone Mesh Point is permitted implicitly from wiphy->interface_modes. */
 static const struct ieee80211_iface_combination sfa28_iface_combination = {
 	.limits = sfa28_iface_limits,
 	.n_limits = ARRAY_SIZE(sfa28_iface_limits),
