@@ -646,6 +646,18 @@ void sfa28_ipc_detach_log_stream(struct sfa28_dev *sdev)
 	wake_up_interruptible_all(&stream->wq);
 }
 
+void sfa28_ipc_quiesce(struct sfa28_dev *sdev)
+{
+	if (sdev->hw_enabled) {
+		writel(0xFFFFFFFFU,
+		       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
+		writel(0xFFFFFFFFU, sdev->wlan_base + SFA28_IPC_EMB2APP_ACK);
+		wmb();
+	}
+	if (sdev->irq_requested)
+		synchronize_irq(sdev->ipc_irq);
+}
+
 void sfa28_ipc_fini(struct sfa28_dev *sdev)
 {
 	if (sdev->hw_enabled) {

@@ -5,8 +5,6 @@
  * Per-band crash recovery and mac80211 restart.
  */
 
-#include <linux/interrupt.h>
-#include <linux/io.h>
 #include <linux/module.h>
 
 #include "sfa28_wifi.h"
@@ -106,14 +104,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	sfa28_rx_fini_pre_reset(sdev);
 	sfa28_tx_fini_pre_reset(sdev);
 
-	if (sdev->hw_enabled) {
-		writel(0xFFFFFFFFU,
-		       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
-		writel(0xFFFFFFFFU, sdev->wlan_base + SFA28_IPC_EMB2APP_ACK);
-		wmb();
-	}
-	if (sdev->irq_requested)
-		synchronize_irq(sdev->ipc_irq);
+	sfa28_ipc_quiesce(sdev);
 
 	/*
 	 * Drain any pre-reset crash_work (on system_wq) now that IRQs are

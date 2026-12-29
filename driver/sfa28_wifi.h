@@ -572,6 +572,7 @@ int sfa28_ipc_init(struct sfa28_dev *sdev);
 void sfa28_ipc_capture_crash_and_clear_buf(struct sfa28_dev *sdev);
 void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev);
 void sfa28_ipc_detach_log_stream(struct sfa28_dev *sdev);
+void sfa28_ipc_quiesce(struct sfa28_dev *sdev);
 void sfa28_ipc_fini(struct sfa28_dev *sdev);
 int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms);
 void sfa28_ipc_rx_irq_enable(struct sfa28_dev *sdev);
