@@ -67,7 +67,7 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 		int ret = sfa28_tx_drain_security(sdev);
 
 		if (!ret)
-			ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_CLEAR_ALL, 0,
+			ret = sfa28_fw_set_key(sdev, SFA28_KEY_OP_CLEAR_ALL, 0,
 						SFA28_STA_IDX_NONE, 0,
 						SFA28_KEY_CIPHER_NULL, 0,
 						NULL, 0, NULL);
@@ -90,7 +90,7 @@ static int sfa28_delete_gtk_locked(struct sfa28_dev *sdev, struct sfa28_vif *svi
 	ret = sfa28_tx_drain_key(sdev, svif->vif_idx, key);
 	if (ret)
 		return ret;
-	ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, svif->vif_idx,
+	ret = sfa28_fw_set_key(sdev, SFA28_KEY_OP_DEL, svif->vif_idx,
 				SFA28_STA_IDX_NONE, key->keyidx,
 				SFA28_KEY_CIPHER_NULL, 0, NULL, 0, &hw_slot);
 	dev_dbg(sdev->dev,
@@ -146,7 +146,7 @@ void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
 
 	if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
 	    READ_ONCE(sdev->dsp_running) && !READ_ONCE(sdev->crashed)) {
-		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL, ssta->vif_idx,
+		ret = sfa28_fw_set_key(sdev, SFA28_KEY_OP_DEL, ssta->vif_idx,
 					sta_idx, ssta->ptk_keyidx,
 					SFA28_KEY_CIPHER_NULL,
 					SFA28_KEY_FLAG_PAIRWISE, NULL, 0,
@@ -243,7 +243,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			mutex_unlock(&sdev->mac_lock);
 			return -EBUSY;
 		}
-		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_ADD, vif_idx,
+		ret = sfa28_fw_set_key(sdev, SFA28_KEY_OP_ADD, vif_idx,
 					sta_idx, key->keyidx,
 					SFA28_KEY_CIPHER_CCMP_128, key_flags,
 					key->key, key->keylen, &hw_slot);
@@ -312,7 +312,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 						key->hw_key_idx, key->keyidx,
 						sta->addr);
 				} else {
-					ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL,
+					ret = sfa28_fw_set_key(sdev, SFA28_KEY_OP_DEL,
 								ssta->vif_idx, sta_idx,
 								key->keyidx,
 								SFA28_KEY_CIPHER_NULL,
@@ -332,7 +332,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
 			    READ_ONCE(sdev->dsp_running) &&
 			    !READ_ONCE(sdev->crashed))
-				ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL,
+				ret = sfa28_fw_set_key(sdev, SFA28_KEY_OP_DEL,
 							ssta->vif_idx, sta_idx,
 							key->keyidx,
 							SFA28_KEY_CIPHER_NULL,
@@ -384,7 +384,7 @@ void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s)
 		return;
 	}
 
-	ret = sfa28_phy_get_peer_summary(sdev, &sum);
+	ret = sfa28_fw_get_peer_summary(sdev, &sum);
 	if (ret) {
 		mutex_unlock(&sdev->mac_lock);
 		kfree(info);
@@ -423,7 +423,7 @@ void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s)
 		}
 		if (!(mask & BIT_ULL(i)))
 			continue;
-		if (sfa28_phy_get_peer_info(sdev, (u8)i, &info[ptk_count]) == 0 &&
+		if (sfa28_fw_get_peer_info(sdev, (u8)i, &info[ptk_count]) == 0 &&
 		    info[ptk_count].ptk_cipher != SFA28_KEY_CIPHER_NULL)
 			ptk_count++;
 	}
@@ -479,7 +479,7 @@ void sfa28_sec_dump_peers(struct sfa28_dev *sdev, struct seq_file *s)
 		return;
 	}
 
-	ret = sfa28_phy_get_peer_summary(sdev, &sum);
+	ret = sfa28_fw_get_peer_summary(sdev, &sum);
 	if (ret) {
 		mutex_unlock(&sdev->mac_lock);
 		seq_printf(s, "band=%s err=%d\n", sdev->cfg->name, ret);
@@ -501,7 +501,7 @@ void sfa28_sec_dump_peers(struct sfa28_dev *sdev, struct seq_file *s)
 
 		if (!(mask & BIT_ULL(i)))
 			continue;
-		if (sfa28_phy_get_peer_info(sdev, (u8)i, &p) != 0)
+		if (sfa28_fw_get_peer_info(sdev, (u8)i, &p) != 0)
 			continue;
 
 		ptk_name = (p.ptk_cipher == SFA28_KEY_CIPHER_CCMP_128) ?

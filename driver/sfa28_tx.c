@@ -2759,7 +2759,7 @@ int sfa28_tx_drain_key(struct sfa28_dev *sdev, u8 vif_idx,
 	/* Even ordinary multicast can be queued behind CAB until DTIM. */
 	if (!(key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
 	    sfa28_tx_pending(sdev, &filter)) {
-		ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_QUIESCE_GTK, vif_idx,
+		ret = sfa28_fw_set_key(sdev, SFA28_KEY_OP_QUIESCE_GTK, vif_idx,
 					SFA28_STA_IDX_NONE, key->keyidx,
 					SFA28_KEY_CIPHER_NULL, 0, NULL, 0, NULL);
 		if (ret)

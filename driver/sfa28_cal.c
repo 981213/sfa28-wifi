@@ -230,18 +230,18 @@ int sfa28_cal_push_channel_locked(struct sfa28_dev *sdev, u16 prim20_freq)
 		return 0;
 
 	if (sdev->cal.source == SFA28_CAL_SRC_NONE)
-		return sfa28_phy_set_chan_tx_power(sdev, false, 0, NULL);
+		return sfa28_fw_set_chan_tx_power(sdev, false, 0, NULL);
 
 	ch_idx = sfa28_cal_freq_to_chan_idx(sdev->cfg->band, prim20_freq);
 	if (ch_idx < 0 || ch_idx >= sdev->cal.n_chans) {
 		dev_warn(sdev->dev,
 			 "%s: no cal entry for freq %u MHz; falling back to defaults\n",
 			 sdev->cfg->name, prim20_freq);
-		return sfa28_phy_set_chan_tx_power(sdev, false, 0, NULL);
+		return sfa28_fw_set_chan_tx_power(sdev, false, 0, NULL);
 	}
 
 	sfa28_cal_build_chan_table(sdev, ch_idx, &tbl);
-	return sfa28_phy_set_chan_tx_power(sdev, true, sdev->cal.n_rates, &tbl);
+	return sfa28_fw_set_chan_tx_power(sdev, true, sdev->cal.n_rates, &tbl);
 }
 
 void sfa28_cal_dump(struct sfa28_dev *sdev, struct seq_file *s)

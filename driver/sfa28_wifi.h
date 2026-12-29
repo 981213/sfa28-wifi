@@ -576,6 +576,25 @@ void sfa28_ipc_tx_irq_disable(struct sfa28_dev *sdev);
 void sfa28_ipc_data_irq_enable(struct sfa28_dev *sdev, u32 mask);
 void sfa28_ipc_data_irq_disable(struct sfa28_dev *sdev, u32 mask);
 void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev);
+struct sfa28_log_stream *sfa28_log_stream_get(struct sfa28_dev *sdev);
+void sfa28_log_stream_put(struct sfa28_log_stream *stream);
+ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,
+		       size_t count, bool nonblock);
+__poll_t sfa28_log_poll(struct sfa28_log_stream *stream, struct file *file,
+			struct poll_table_struct *wait);
+u32 sfa28_log_avail(struct sfa28_dev *sdev);
+
+/* sfa28_rpc.c */
+int sfa28_rpc_exec(struct sfa28_dev *sdev, u16 opcode,
+		   const void *req, size_t req_len,
+		   void *out, size_t out_len);
+int sfa28_rpc_dma_in(struct sfa28_dev *sdev, u16 opcode,
+		     const void *req, size_t req_len,
+		     const void *data, size_t data_len,
+		     void *out, size_t out_len);
+int sfa28_rpc_aligned(struct sfa28_dev *sdev, u16 opcode,
+		      const void *req, size_t req_len,
+		      const void *in, void *out, size_t len);
 int sfa28_rpc_call(struct sfa28_dev *sdev, u16 opcode,
 		   const void *req_payload, u16 req_len,
 		   struct sfa28_resp_desc *resp_out, unsigned int timeout_ms);
@@ -588,61 +607,56 @@ void sfa28_dma_quarantine(struct sfa28_dev *sdev, void *buf,
 			  dma_addr_t dma, size_t size,
 			  enum dma_data_direction dir);
 void sfa28_dma_release_quarantine(struct sfa28_dev *sdev);
-struct sfa28_log_stream *sfa28_log_stream_get(struct sfa28_dev *sdev);
-void sfa28_log_stream_put(struct sfa28_log_stream *stream);
-ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,
-		       size_t count, bool nonblock);
-__poll_t sfa28_log_poll(struct sfa28_log_stream *stream, struct file *file,
-			struct poll_table_struct *wait);
-u32 sfa28_log_avail(struct sfa28_dev *sdev);
 
 /* sfa28_phy.c */
 int sfa28_phy_load_microcode(struct sfa28_dev *sdev);
 int sfa28_phy_init(struct sfa28_dev *sdev);
 int sfa28_phy_reinit(struct sfa28_dev *sdev);
 void sfa28_phy_fini(struct sfa28_dev *sdev);
-int sfa28_phy_set_rx_config(struct sfa28_dev *sdev, bool enable,
-			    u32 filter_flags);
-int sfa28_phy_set_tx_config(struct sfa28_dev *sdev, bool enable,
-			    u32 default_power_idx, u32 watchdog_timeout_us);
-int sfa28_phy_get_survey(struct sfa28_dev *sdev,
-			 struct sfa28_survey_sample *sample);
 int sfa28_phy_set_channel(struct sfa28_dev *sdev, u16 prim20, u16 center1,
 			  u16 center2, u8 bw,
 			  struct sfa28_survey_sample *previous);
-int sfa28_phy_set_vif(struct sfa28_dev *sdev, u8 vif_idx, u8 role,
-		      const u8 *mac_addr, const u8 *mac_mask);
-int sfa28_phy_set_bss_info(struct sfa28_dev *sdev,
-			   const struct sfa28_set_bss_info_req *req);
-int sfa28_phy_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
-		       u8 cw_min_exp, u8 cw_max_exp, u16 txop_limit_32us);
-int sfa28_phy_set_beacon(struct sfa28_dev *sdev, u8 vif_idx,
-			 const struct sk_buff *skb,
-			 u16 tim_offset, u16 tim_len, u16 beacon_int,
-			 u8 dtim_period, u32 rate_ctrl, u8 csa_count,
-			 const u16 *csa_offsets, u8 flags);
-int sfa28_phy_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out);
-int sfa28_phy_set_key(struct sfa28_dev *sdev, u8 op, u8 vif_idx, u8 sta_idx,
-		      u8 key_id, u8 cipher, u8 flags, const u8 *key_data,
-		      u8 key_len, u8 *hw_key_idx_out);
-int sfa28_phy_sta_add(struct sfa28_dev *sdev,
-		      const struct sfa28_sta_add_req *req,
-		      u8 *sta_idx_out, u8 *hw_key_idx_out);
-int sfa28_phy_sta_update(struct sfa28_dev *sdev,
-			 const struct sfa28_sta_update_req *req);
-int sfa28_phy_sta_del(struct sfa28_dev *sdev, u8 sta_idx, u8 vif_idx,
-		      u8 *deleted_out);
-int sfa28_phy_get_peer_summary(struct sfa28_dev *sdev,
-			       struct sfa28_get_peer_summary_resp *out);
-int sfa28_phy_get_peer_info(struct sfa28_dev *sdev, u8 sta_idx,
-			    struct sfa28_get_peer_info_resp *out);
-int sfa28_phy_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
-			u8 win_size, u16 ssn, u16 timeout_tu,
-			struct sfa28_ba_action_resp *out);
-int sfa28_phy_get_prof_stats(struct sfa28_dev *sdev, bool reset,
-			     struct sfa28_prof_stats *out);
-int sfa28_phy_set_chan_tx_power(struct sfa28_dev *sdev, bool enable, u8 count,
-				const struct sfa28_chan_tx_power_table *tbl);
+
+/* sfa28_fw_cmd.c */
+int sfa28_fw_set_rx_config(struct sfa28_dev *sdev, bool enable,
+			   u32 filter_flags);
+int sfa28_fw_set_tx_config(struct sfa28_dev *sdev, bool enable,
+			   u32 default_power_idx, u32 watchdog_timeout_us);
+int sfa28_fw_get_survey(struct sfa28_dev *sdev,
+			struct sfa28_survey_sample *sample);
+int sfa28_fw_set_vif(struct sfa28_dev *sdev, u8 vif_idx, u8 role,
+		     const u8 *mac_addr, const u8 *mac_mask);
+int sfa28_fw_set_bss_info(struct sfa28_dev *sdev,
+			  const struct sfa28_set_bss_info_req *req);
+int sfa28_fw_set_edca(struct sfa28_dev *sdev, u8 ceva_ac, u8 aifsn,
+		      u8 cw_min_exp, u8 cw_max_exp, u16 txop_limit_32us);
+int sfa28_fw_set_beacon(struct sfa28_dev *sdev, u8 vif_idx,
+			const struct sk_buff *skb,
+			u16 tim_offset, u16 tim_len, u16 beacon_int,
+			u8 dtim_period, u32 rate_ctrl, u8 csa_count,
+			const u16 *csa_offsets, u8 flags);
+int sfa28_fw_tsf_op(struct sfa28_dev *sdev, u32 op, u64 tsf_in, u64 *tsf_out);
+int sfa28_fw_set_key(struct sfa28_dev *sdev, u8 op, u8 vif_idx, u8 sta_idx,
+		     u8 key_id, u8 cipher, u8 flags, const u8 *key_data,
+		     u8 key_len, u8 *hw_key_idx_out);
+int sfa28_fw_sta_add(struct sfa28_dev *sdev,
+		     const struct sfa28_sta_add_req *req,
+		     u8 *sta_idx_out, u8 *hw_key_idx_out);
+int sfa28_fw_sta_update(struct sfa28_dev *sdev,
+			const struct sfa28_sta_update_req *req);
+int sfa28_fw_sta_del(struct sfa28_dev *sdev, u8 sta_idx, u8 vif_idx,
+		     u8 *deleted_out);
+int sfa28_fw_get_peer_summary(struct sfa28_dev *sdev,
+			      struct sfa28_get_peer_summary_resp *out);
+int sfa28_fw_get_peer_info(struct sfa28_dev *sdev, u8 sta_idx,
+			   struct sfa28_get_peer_info_resp *out);
+int sfa28_fw_ba_action(struct sfa28_dev *sdev, u8 action, u8 sta_idx, u8 tid,
+		       u8 win_size, u16 ssn, u16 timeout_tu,
+		       struct sfa28_ba_action_resp *out);
+int sfa28_fw_get_prof_stats(struct sfa28_dev *sdev, bool reset,
+			    struct sfa28_prof_stats *out);
+int sfa28_fw_set_chan_tx_power(struct sfa28_dev *sdev, bool enable, u8 count,
+			       const struct sfa28_chan_tx_power_table *tbl);
 
 /* sfa28_cal.c */
 void sfa28_cal_init(struct sfa28_dev *sdev);

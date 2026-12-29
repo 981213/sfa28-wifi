@@ -726,7 +726,7 @@ static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 		   rx->prof_napi_tx_hist[4], rx->prof_napi_tx_hist[5],
 		   rx->prof_napi_tx_hist[6]);
 
-	ret = sfa28_phy_get_prof_stats(sdev, false, &fw);
+	ret = sfa28_fw_get_prof_stats(sdev, false, &fw);
 	if (ret) {
 		seq_printf(s, "fw_prof_err=%d\n", ret);
 		return 0;
@@ -810,7 +810,7 @@ static ssize_t sfa28_dbg_prof_write(struct file *file,
 
 	sfa28_tx_reset_prof(sdev);
 	sfa28_rx_reset_prof(sdev);
-	ret = sfa28_phy_get_prof_stats(sdev, true, NULL);
+	ret = sfa28_fw_get_prof_stats(sdev, true, NULL);
 	if (ret)
 		return ret;
 	return count;
@@ -876,7 +876,7 @@ static ssize_t sfa28_dbg_tx_power_write(struct file *file,
 	}
 	WRITE_ONCE(sdev->tx_power_override, cfg);
 	if (READ_ONCE(sdev->tx.running) && !READ_ONCE(sdev->crashed))
-		ret = sfa28_phy_set_tx_config(sdev, true, cfg,
+		ret = sfa28_fw_set_tx_config(sdev, true, cfg,
 					      SFA28_TX_DEFAULT_WATCHDOG_US);
 	mutex_unlock(&sdev->mac_lock);
 	return ret ? ret : count;
@@ -944,7 +944,7 @@ static ssize_t sfa28_dbg_tx_chain_write(struct file *file,
 	      (chain << SFA28_TX_PWR_CFG_CHAIN_SHIFT);
 	WRITE_ONCE(sdev->tx_power_override, cfg);
 	if (READ_ONCE(sdev->tx.running) && !READ_ONCE(sdev->crashed))
-		ret = sfa28_phy_set_tx_config(sdev, true, cfg,
+		ret = sfa28_fw_set_tx_config(sdev, true, cfg,
 					      SFA28_TX_DEFAULT_WATCHDOG_US);
 	mutex_unlock(&sdev->mac_lock);
 	return ret ? ret : count;
