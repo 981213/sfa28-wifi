@@ -430,5 +430,5 @@ void sfa28_rx_ba_timer_fn(struct timer_list *t)
 
 	if (READ_ONCE(rx->running) && !READ_ONCE(sdev->closing) &&
 	    !READ_ONCE(sdev->crashed) && READ_ONCE(rx->ba_stored_total) > 0)
-		napi_schedule(&rx->napi);
+		sfa28_napi_schedule(sdev);
 }

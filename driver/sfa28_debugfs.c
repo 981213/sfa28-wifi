@@ -673,7 +673,7 @@ static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 		"dma_rx", "ipc_rx", "mac_gen", "rpc",
 	};
 	struct sfa28_dev *sdev = s->private;
-	struct sfa28_rx_ring *rx = &sdev->rx;
+	struct sfa28_napi *ctx = &sdev->napi;
 	struct sfa28_prof_stats fw;
 	u64 wake_calls = 0, poll_calls = 0, starved = 0, ring_full = 0;
 	u64 doorbells = 0, db_mpdus = 0, ext_segs = 0, linearized = 0;
@@ -711,20 +711,20 @@ static int sfa28_dbg_prof_show(struct seq_file *s, void *unused)
 		   burst_hist[4], burst_hist[5], burst_hist[6]);
 	seq_printf(s,
 		   "host_napi polls=%llu budget_hit=%llu resched_race=%llu\n",
-		   rx->prof_napi_polls, rx->prof_napi_budget_hit,
-		   rx->prof_napi_resched_race);
+		   ctx->polls, ctx->budget_hit,
+		   ctx->resched_race);
 	seq_printf(s,
 		   "host_napi_rx_hist [0,1,2-3,4-7,8-15,16-31,32-64]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
-		   rx->prof_napi_rx_hist[0], rx->prof_napi_rx_hist[1],
-		   rx->prof_napi_rx_hist[2], rx->prof_napi_rx_hist[3],
-		   rx->prof_napi_rx_hist[4], rx->prof_napi_rx_hist[5],
-		   rx->prof_napi_rx_hist[6]);
+		   ctx->rx_hist[0], ctx->rx_hist[1],
+		   ctx->rx_hist[2], ctx->rx_hist[3],
+		   ctx->rx_hist[4], ctx->rx_hist[5],
+		   ctx->rx_hist[6]);
 	seq_printf(s,
 		   "host_napi_tx_hist [0,1,2-3,4-7,8-15,16-31,32-64]=%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
-		   rx->prof_napi_tx_hist[0], rx->prof_napi_tx_hist[1],
-		   rx->prof_napi_tx_hist[2], rx->prof_napi_tx_hist[3],
-		   rx->prof_napi_tx_hist[4], rx->prof_napi_tx_hist[5],
-		   rx->prof_napi_tx_hist[6]);
+		   ctx->tx_hist[0], ctx->tx_hist[1],
+		   ctx->tx_hist[2], ctx->tx_hist[3],
+		   ctx->tx_hist[4], ctx->tx_hist[5],
+		   ctx->tx_hist[6]);
 
 	ret = sfa28_fw_get_prof_stats(sdev, false, &fw);
 	if (ret) {
@@ -809,7 +809,7 @@ static ssize_t sfa28_dbg_prof_write(struct file *file,
 	int ret;
 
 	sfa28_tx_reset_prof(sdev);
-	sfa28_rx_reset_prof(sdev);
+	sfa28_napi_reset_prof(sdev);
 	ret = sfa28_fw_get_prof_stats(sdev, true, NULL);
 	if (ret)
 		return ret;

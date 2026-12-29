@@ -197,20 +197,30 @@ struct sfa28_rx_slot {
 	dma_addr_t dma;
 };
 
-#define SFA28_RX_NAPI_BUDGET 64
+#define SFA28_NAPI_BUDGET 64
 
 struct sfa28_rx_completion {
 	struct sfa28_rx_slot buf;
 	u32 len_flags;
 };
 
+struct sfa28_napi {
+	struct net_device *dev;
+	struct napi_struct poll;
+
+	/* Single-context NAPI profiling counters (reset via debugfs prof_stats) */
+	u64 polls;
+	u64 rx_hist[7]; /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32-64 */
+	u64 tx_hist[7]; /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32-64 */
+	u64 budget_hit;
+	u64 resched_race;
+};
+
 struct sfa28_rx_ring {
-	struct net_device *napi_dev;
-	struct napi_struct napi;
 	struct page_pool *pool;
 	struct delayed_work refill_work;
 	struct sfa28_rx_slot slots[SFA28_RX_RING_SIZE];
-	struct sfa28_rx_completion reap_buf[SFA28_RX_NAPI_BUDGET];
+	struct sfa28_rx_completion reap_buf[SFA28_NAPI_BUDGET];
 	u32 ring_depth;
 	u32 payload_cap;
 	u32 cont_cap;
@@ -248,13 +258,6 @@ struct sfa28_rx_ring {
 	u32 host_rx_drops_alloc;
 	u32 host_rx_drops_trunc;
 	u32 host_rx_bad_id;
-
-	/* Single-context NAPI profiling counters (reset via debugfs prof_stats) */
-	u64 prof_napi_polls;
-	u64 prof_napi_rx_hist[7]; /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32-64 */
-	u64 prof_napi_tx_hist[7]; /* 0, 1, 2-3, 4-7, 8-15, 16-31, 32-64 */
-	u64 prof_napi_budget_hit;
-	u64 prof_napi_resched_race;
 };
 
 #define SFA28_TX_EXT_SEGS_MAX	(SFA28_TX_MAX_SEGS - SFA28_TX_INLINE_SEGS)
@@ -518,6 +521,7 @@ struct sfa28_dev {
 	struct sfa28_cal_state cal;
 	struct ieee80211_sta __rcu *peers[SFA28_MAX_PEERS];
 	u32 next_sta_gen;
+	struct sfa28_napi napi;
 	struct sfa28_rx_ring rx;
 	struct sfa28_tx_state tx;
 
@@ -701,7 +705,24 @@ void sfa28_rx_ba_stop(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 void sfa28_rx_ba_stop_sta(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 
 /* sfa28_napi.c */
-void sfa28_rx_reset_prof(struct sfa28_dev *sdev);
+static inline void sfa28_napi_schedule(struct sfa28_dev *sdev)
+{
+	napi_schedule(&sdev->napi.poll);
+}
+
+/* TX can be flushed outside the lifetime of the shared poll context. */
+static inline void sfa28_napi_schedule_tx(struct sfa28_dev *sdev)
+{
+	if (sdev->napi.dev)
+		sfa28_napi_schedule(sdev);
+}
+
+int sfa28_napi_init(struct sfa28_dev *sdev);
+void sfa28_napi_fini(struct sfa28_dev *sdev);
+void sfa28_napi_enable(struct sfa28_dev *sdev);
+void sfa28_napi_disable(struct sfa28_dev *sdev);
+void sfa28_napi_sync(struct sfa28_dev *sdev);
+void sfa28_napi_reset_prof(struct sfa28_dev *sdev);
 
 /* TX data path */
 int sfa28_tx_init(struct sfa28_dev *sdev);

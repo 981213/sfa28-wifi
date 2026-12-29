@@ -133,7 +133,7 @@ int sfa28_rx_reap(struct sfa28_dev *sdev, int budget)
 	struct sfa28_rx_ring *rx = &sdev->rx;
 	int n = 0;
 
-	budget = min(budget, SFA28_RX_NAPI_BUDGET);
+	budget = min(budget, SFA28_NAPI_BUDGET);
 	while (n < budget && rx->reap_idx != rx->refill_idx) {
 		u32 idx = rx->reap_idx;
 		struct sfa28_rx_slot *slot = &rx->slots[idx & (SFA28_RX_RING_SIZE - 1)];
@@ -170,7 +170,7 @@ static void sfa28_rx_refill_work(struct work_struct *work)
 
 	if (READ_ONCE(rx->running) && !READ_ONCE(sdev->closing) &&
 	    !READ_ONCE(sdev->crashed))
-		napi_schedule(&rx->napi);
+		sfa28_napi_schedule(sdev);
 }
 
 int sfa28_rx_init(struct sfa28_dev *sdev)
@@ -199,25 +199,20 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 	INIT_DELAYED_WORK(&rx->refill_work, sfa28_rx_refill_work);
 	rx->deferred_cleanup = false;
 
-	rx->napi_dev = alloc_netdev_dummy(0);
-	if (!rx->napi_dev)
-		return -ENOMEM;
-
-	netif_napi_add_weight(rx->napi_dev, &rx->napi, sfa28_rx_napi_poll,
-			      SFA28_RX_NAPI_BUDGET);
+	ret = sfa28_napi_init(sdev);
+	if (ret)
+		return ret;
 
 	/* LB slides a smaller buffer window across the full IRAM ring. */
 	static_assert(SFA28_RX_RING_SIZE >= 256);
 	rx->ring_depth = sdev->cfg->band == SFA28_BAND_HB ? SFA28_RX_RING_SIZE : 256;
 	pp_params.pool_size = rx->ring_depth;
-	pp_params.napi = &rx->napi;
+	pp_params.napi = &sdev->napi.poll;
 	rx->pool = page_pool_create(&pp_params);
 	if (IS_ERR(rx->pool)) {
 		ret = PTR_ERR(rx->pool);
 		rx->pool = NULL;
-		netif_napi_del(&rx->napi);
-		free_netdev(rx->napi_dev);
-		rx->napi_dev = NULL;
+		sfa28_napi_fini(sdev);
 		return ret;
 	}
 
@@ -228,19 +223,15 @@ static void sfa28_rx_destroy_resources(struct sfa28_dev *sdev)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 
-	if (!rx->napi_dev)
+	if (!rx->pool)
 		return;
 
 	timer_delete_sync(&rx->ba_timer);
 	sfa28_rx_ba_stop_all(sdev);
 	sfa28_rx_ring_clear_all(sdev);
-	if (rx->pool) {
-		page_pool_destroy(rx->pool);
-		rx->pool = NULL;
-	}
-	netif_napi_del(&rx->napi);
-	free_netdev(rx->napi_dev);
-	rx->napi_dev = NULL;
+	page_pool_destroy(rx->pool);
+	rx->pool = NULL;
+	sfa28_napi_fini(sdev);
 	rx->deferred_cleanup = false;
 }
 
@@ -248,7 +239,7 @@ void sfa28_rx_fini_pre_reset(struct sfa28_dev *sdev)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 
-	if (!rx->napi_dev)
+	if (!rx->pool)
 		return;
 
 	if (READ_ONCE(rx->running))
@@ -267,7 +258,7 @@ void sfa28_rx_fini_pre_reset(struct sfa28_dev *sdev)
 
 void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev)
 {
-	if (!sdev->rx.napi_dev)
+	if (!sdev->rx.pool)
 		return;
 	sfa28_rx_destroy_resources(sdev);
 }
@@ -294,7 +285,7 @@ int sfa28_rx_start(struct sfa28_dev *sdev)
 		return -ENOMEM;
 
 	WRITE_ONCE(rx->running, true);
-	napi_enable(&rx->napi);
+	sfa28_napi_enable(sdev);
 	sfa28_ipc_rx_irq_enable(sdev);
 	sfa28_ipc_trigger_rx_refill(sdev);
 	return 0;
@@ -311,7 +302,7 @@ void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced)
 	timer_delete_sync(&rx->ba_timer);
 	cancel_delayed_work_sync(&rx->refill_work);
 	sfa28_ipc_rx_irq_disable(sdev);
-	napi_disable(&rx->napi);
+	sfa28_napi_disable(sdev);
 	/* Flush any final refill retry that raced with running=false. */
 	cancel_delayed_work_sync(&rx->refill_work);
 
@@ -330,5 +321,5 @@ void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced)
 void sfa28_rx_irq_notify(struct sfa28_dev *sdev)
 {
 	if (READ_ONCE(sdev->rx.running))
-		napi_schedule(&sdev->rx.napi);
+		sfa28_napi_schedule(sdev);
 }

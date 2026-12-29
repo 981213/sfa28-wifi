@@ -32,15 +32,15 @@ static inline u32 sfa28_napi_bucket(int count)
 	return 6;
 }
 
-void sfa28_rx_reset_prof(struct sfa28_dev *sdev)
+void sfa28_napi_reset_prof(struct sfa28_dev *sdev)
 {
-	struct sfa28_rx_ring *rx = &sdev->rx;
+	struct sfa28_napi *ctx = &sdev->napi;
 
-	rx->prof_napi_polls = 0;
-	memset(rx->prof_napi_rx_hist, 0, sizeof(rx->prof_napi_rx_hist));
-	memset(rx->prof_napi_tx_hist, 0, sizeof(rx->prof_napi_tx_hist));
-	rx->prof_napi_budget_hit = 0;
-	rx->prof_napi_resched_race = 0;
+	ctx->polls = 0;
+	memset(ctx->rx_hist, 0, sizeof(ctx->rx_hist));
+	memset(ctx->tx_hist, 0, sizeof(ctx->tx_hist));
+	ctx->budget_hit = 0;
+	ctx->resched_race = 0;
 }
 
 static void sfa28_rx_deliver_list(struct napi_struct *napi, struct list_head *list)
@@ -63,10 +63,11 @@ static void sfa28_rx_deliver_list(struct napi_struct *napi, struct list_head *li
 	}
 }
 
-int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
+static int sfa28_napi_poll(struct napi_struct *napi, int budget)
 {
-	struct sfa28_rx_ring *rx = container_of(napi, struct sfa28_rx_ring, napi);
-	struct sfa28_dev *sdev = container_of(rx, struct sfa28_dev, rx);
+	struct sfa28_napi *ctx = container_of(napi, struct sfa28_napi, poll);
+	struct sfa28_dev *sdev = container_of(ctx, struct sfa28_dev, napi);
+	struct sfa28_rx_ring *rx = &sdev->rx;
 	struct sfa28_rx_airtime batch = {};
 	LIST_HEAD(rx_list);
 	int tx_done = 0;
@@ -147,11 +148,11 @@ int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	}
 
 	work_done = max(tx_done, rx_done);
-	rx->prof_napi_polls++;
-	rx->prof_napi_rx_hist[sfa28_napi_bucket(rx_done)]++;
-	rx->prof_napi_tx_hist[sfa28_napi_bucket(tx_done)]++;
+	ctx->polls++;
+	ctx->rx_hist[sfa28_napi_bucket(rx_done)]++;
+	ctx->tx_hist[sfa28_napi_bucket(tx_done)]++;
 	if (work_done >= budget)
-		rx->prof_napi_budget_hit++;
+		ctx->budget_hit++;
 
 	if (work_done < budget && napi_complete_done(napi, work_done)) {
 		if (!READ_ONCE(sdev->closing) && !READ_ONCE(sdev->crashed)) {
@@ -175,7 +176,7 @@ int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 				need_resched = true;
 
 			if (need_resched) {
-				rx->prof_napi_resched_race++;
+				ctx->resched_race++;
 				sfa28_ipc_data_irq_disable(sdev, irq_mask);
 				napi_schedule(napi);
 			}
@@ -183,4 +184,42 @@ int sfa28_rx_napi_poll(struct napi_struct *napi, int budget)
 	}
 
 	return work_done;
+}
+
+int sfa28_napi_init(struct sfa28_dev *sdev)
+{
+	struct sfa28_napi *ctx = &sdev->napi;
+
+	ctx->dev = alloc_netdev_dummy(0);
+	if (!ctx->dev)
+		return -ENOMEM;
+
+	netif_napi_add_weight(ctx->dev, &ctx->poll, sfa28_napi_poll,
+			      SFA28_NAPI_BUDGET);
+	return 0;
+}
+
+void sfa28_napi_fini(struct sfa28_dev *sdev)
+{
+	struct sfa28_napi *ctx = &sdev->napi;
+
+	netif_napi_del(&ctx->poll);
+	free_netdev(ctx->dev);
+	ctx->dev = NULL;
+}
+
+void sfa28_napi_enable(struct sfa28_dev *sdev)
+{
+	napi_enable(&sdev->napi.poll);
+}
+
+void sfa28_napi_disable(struct sfa28_dev *sdev)
+{
+	napi_disable(&sdev->napi.poll);
+}
+
+void sfa28_napi_sync(struct sfa28_dev *sdev)
+{
+	if (READ_ONCE(sdev->rx.running))
+		napi_synchronize(&sdev->napi.poll);
 }

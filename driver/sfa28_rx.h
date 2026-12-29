@@ -28,7 +28,6 @@ void sfa28_rx_flush_airtime(struct sfa28_rx_airtime *batch);
 void sfa28_rx_process_batch(struct sfa28_dev *sdev, int n,
 			    struct list_head *rx_list,
 			    struct sfa28_rx_airtime *batch);
-int sfa28_rx_napi_poll(struct napi_struct *napi, int budget);
 
 /* sfa28_rx_ba.c */
 void sfa28_rx_ba_stop_all(struct sfa28_dev *sdev);

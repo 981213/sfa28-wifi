@@ -383,8 +383,8 @@ void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced)
 
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev)
 {
-	if (READ_ONCE(sdev->tx.running) && sdev->rx.napi_dev)
-		napi_schedule(&sdev->rx.napi);
+	if (READ_ONCE(sdev->tx.running))
+		sfa28_napi_schedule_tx(sdev);
 }
 
 /* A host slot stays allocated through IRAM, DMA, CAB and all BA retries. */
@@ -558,8 +558,7 @@ void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop)
 		}
 		if (atomic_read(&sdev->tx.wake_ac_mask) && sdev->tx.locks_inited)
 			tasklet_schedule(&sdev->tx.wake_tasklet);
-		if (sdev->rx.napi_dev)
-			napi_schedule(&sdev->rx.napi);
+		sfa28_napi_schedule_tx(sdev);
 		usleep_range(200, 500);
 	}
 }

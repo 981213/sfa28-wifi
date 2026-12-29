@@ -309,8 +309,8 @@ retire_err:
 	mutex_unlock(&sdev->mac_lock);
 
 	/* Synchronize any active NAPI RX poll after pairwise key transition. */
-	if (pairwise && !ret && READ_ONCE(sdev->rx.running))
-		napi_synchronize(&sdev->rx.napi);
+	if (pairwise && !ret)
+		sfa28_napi_sync(sdev);
 
 	return ret;
 }
