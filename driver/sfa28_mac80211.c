@@ -1146,6 +1146,8 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 		WRITE_ONCE(ssta->assoc, false);
 		sfa28_tx_ps_sta_cleanup(sdev, sta);
 		WRITE_ONCE(ssta->use_4addr, false);
+		if (vif->type == NL80211_IFTYPE_MESH_POINT)
+			ssta->decap_offload = false;
 		sfa28_sec_flush_deferred_ptk_locked(sdev, sta);
 		sfa28_sta_update_locked(sdev, sta, new_state,
 					SFA28_STA_CHG_FLAGS | SFA28_STA_CHG_AID,
@@ -1160,6 +1162,17 @@ static int sfa28_ops_sta_state(struct ieee80211_hw *hw,
 		    new_state == IEEE80211_STA_AUTHORIZED) ||
 		   (old_state == IEEE80211_STA_AUTHORIZED &&
 		    new_state == IEEE80211_STA_ASSOC)) {
+		/*
+		 * mac80211 does not invoke .sta_set_decap_offload() for
+		 * MESH_POINT, yet ieee80211_check_fast_rx() populates
+		 * sta->fast_rx once a mesh peer is AUTHORIZED with either open
+		 * security or a HW-uploaded CCMP PTK. Enable firmware 802.3
+		 * mesh decap directly here so locally destined mesh frames
+		 * bypass CPU decapsulation via __ieee80211_rx_handle_8023().
+		 */
+		if (vif->type == NL80211_IFTYPE_MESH_POINT)
+			ssta->decap_offload =
+				(new_state == IEEE80211_STA_AUTHORIZED);
 		sfa28_sta_update_locked(sdev, sta, new_state,
 					SFA28_STA_CHG_FLAGS, false);
 	}

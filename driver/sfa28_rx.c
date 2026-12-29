@@ -372,6 +372,35 @@ static bool sfa28_rx_ap_peer(struct sfa28_dev *sdev, struct sfa28_sta *ssta,
 	       (!bssid || ether_addr_equal(svif->bssid, bssid));
 }
 
+static inline struct ieee80211_vif *
+sfa28_rx_mesh_vif(struct sfa28_dev *sdev, const struct sfa28_sta *ssta)
+{
+	u8 idx = READ_ONCE(ssta->vif_idx);
+	struct ieee80211_vif *vif;
+
+	if (idx >= SFA28_MAX_VIFS)
+		return NULL;
+	vif = rcu_dereference(sdev->vifs[idx]);
+	return (vif && sfa28_vif_priv(vif)->role == SFA28_VIF_ROLE_MESH) ?
+	       vif : NULL;
+}
+
+static inline bool sfa28_rx_mesh_raw_fast_eligible(struct ieee80211_vif *vif,
+						   const struct sk_buff *skb,
+						   const struct ieee80211_hdr *hdr)
+{
+	__le16 fc = hdr->frame_control;
+	u16 qc;
+
+	if (!ieee80211_has_a4(fc) || ieee80211_has_pm(fc) ||
+	    skb_headlen(skb) < 32)
+		return false;
+	if (ether_addr_equal(hdr->addr4, vif->addr))
+		return false;
+	qc = get_unaligned_le16(ieee80211_get_qos_ctl((struct ieee80211_hdr *)hdr));
+	return !!(qc & IEEE80211_QOS_CTL_MESH_CONTROL_PRESENT);
+}
+
 static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 				   const struct sfa28_rx_done_desc *desc,
 				   struct list_head *rx_list,
@@ -409,7 +438,9 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 	rx->host_rx_sta_matched++;
 	ssta = (struct sfa28_sta *)pubsta->drv_priv;
 	/* An in-flight completion can predate a change of address mode. */
-	if (unlikely(!!(sn_tid & SFA28_RX_QOS_4ADDR) != READ_ONCE(ssta->use_4addr))) {
+	if (unlikely(!!(sn_tid & SFA28_RX_QOS_4ADDR) !=
+		     (READ_ONCE(ssta->use_4addr) ||
+		      !!sfa28_rx_mesh_vif(sdev, ssta)))) {
 		dev_kfree_skb_any(skb);
 		return;
 	}
@@ -443,12 +474,13 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 			    (ssta->rx_last_sn_valid & bit) &&
 			    ssta->rx_last_sn[tid] == sn) {
 				ok = false;
+				if (is_amsdu_sub)
+					ssta->rx_amsdu_pn_ok &= ~bit;
 			} else if (has_pn) {
 				if (!same_amsdu) {
 					ok = sfa28_rx_ccmp_pn_accept_locked(
 						ssta, tid, pn);
 					if (is_amsdu_sub) {
-						ssta->rx_amsdu_active |= bit;
 						if (ok)
 							ssta->rx_amsdu_pn_ok |= bit;
 						else
@@ -462,7 +494,9 @@ static void sfa28_rx_deliver_decap(struct sfa28_dev *sdev, struct sk_buff *skb,
 				ssta->rx_last_sn[tid] = sn;
 				ssta->rx_last_sn_valid |= bit;
 			}
-			if (!is_amsdu_sub || is_amsdu_last)
+			if (is_amsdu_sub && !is_amsdu_last && ok)
+				ssta->rx_amsdu_active |= bit;
+			else if (!is_amsdu_sub || is_amsdu_last)
 				ssta->rx_amsdu_active &= ~bit;
 		}
 		spin_unlock(&rx->ba_lock);
@@ -652,7 +686,16 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 			    skb_headlen(skb) >= ieee80211_hdrlen(fc) &&
 			    !is_multicast_ether_addr(hdr->addr1)) {
 				u8 tid = ieee80211_get_tid((struct ieee80211_hdr *)hdr);
-				u16 sn = le16_to_cpu(hdr->seq_ctrl) >> 4;
+				u16 seq_ctrl = le16_to_cpu(hdr->seq_ctrl);
+				u16 sn = seq_ctrl >> 4;
+				bool is_frag = ieee80211_has_morefrags(fc) ||
+					       (seq_ctrl & 0x000FU) != 0;
+				struct ieee80211_vif *mesh_vif =
+					sfa28_rx_mesh_vif(sdev, ssta);
+				bool fast_dup_ok = !is_frag &&
+					(!mesh_vif ||
+					 sfa28_rx_mesh_raw_fast_eligible(
+						 mesh_vif, skb, hdr));
 				u64 pn = 0;
 				bool has_pn = sfa28_rx_raw_extract_ccmp_pn(
 					skb, ssta, &pn);
@@ -673,17 +716,40 @@ static void sfa28_rx_deliver_skb(struct sfa28_dev *sdev, struct sk_buff *skb,
 							RX_FLAG_PN_VALIDATED;
 					}
 					if (ssta->rx_ba[tid]) {
+						if (fast_dup_ok)
+							IEEE80211_SKB_RXCB(skb)->flag |=
+								RX_FLAG_DUP_VALIDATED;
 						sfa28_rx_ba_reorder_locked(
 							sdev, pubsta, ssta,
 							ssta->rx_ba[tid], skb,
 							tid, sn, false, false,
 							has_pn, pn, rx_list);
 						delivered = true;
-					} else if (has_pn &&
-						   !sfa28_rx_ccmp_pn_accept_locked(
-							   ssta, tid, pn)) {
-						dev_kfree_skb_any(skb);
-						delivered = true;
+					} else {
+						u8 bit = BIT(tid);
+						bool drop = false;
+
+						if (!is_frag &&
+						    ieee80211_has_retry(fc) &&
+						    (ssta->rx_last_sn_valid & bit) &&
+						    ssta->rx_last_sn[tid] == sn) {
+							drop = true;
+						} else if (has_pn &&
+							   !sfa28_rx_ccmp_pn_accept_locked(
+								   ssta, tid, pn)) {
+							drop = true;
+						}
+						if (drop) {
+							dev_kfree_skb_any(skb);
+							delivered = true;
+						} else if (!is_frag) {
+							ssta->rx_last_sn[tid] = sn;
+							ssta->rx_last_sn_valid |= bit;
+							ssta->rx_amsdu_active &= ~bit;
+							if (fast_dup_ok)
+								IEEE80211_SKB_RXCB(skb)->flag |=
+									RX_FLAG_DUP_VALIDATED;
+						}
 					}
 					spin_unlock(&rx->ba_lock);
 				}
