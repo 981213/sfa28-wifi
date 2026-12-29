@@ -113,7 +113,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	cancel_work_sync(&sdev->crash_work);
 
 	/* Ensure crash dump is captured before resetting DSP/IRAM/crash_buf. */
-	sfa28_ipc_capture_crash_and_clear_buf(sdev);
+	sfa28_crash_capture_and_clear(sdev);
 
 	/* Cold-reset this band only (shared IRAM stays live for sibling band). */
 	ret = sfa28_hw_reset_band(sdev);

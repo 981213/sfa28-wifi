@@ -569,7 +569,6 @@ int sfa28_elf_load_firmware(struct sfa28_dev *sdev);
 
 /* sfa28_ipc.c */
 int sfa28_ipc_init(struct sfa28_dev *sdev);
-void sfa28_ipc_capture_crash_and_clear_buf(struct sfa28_dev *sdev);
 void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev);
 void sfa28_ipc_quiesce(struct sfa28_dev *sdev);
 void sfa28_ipc_fini(struct sfa28_dev *sdev);
@@ -582,6 +581,10 @@ void sfa28_ipc_tx_irq_disable(struct sfa28_dev *sdev);
 void sfa28_ipc_data_irq_enable(struct sfa28_dev *sdev, u32 mask);
 void sfa28_ipc_data_irq_disable(struct sfa28_dev *sdev, u32 mask);
 void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev);
+
+/* sfa28_crash.c */
+void sfa28_crash_init(struct sfa28_dev *sdev);
+void sfa28_crash_capture_and_clear(struct sfa28_dev *sdev);
 
 /* sfa28_log.c */
 int sfa28_log_stream_init(struct sfa28_dev *sdev);

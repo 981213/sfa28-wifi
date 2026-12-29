@@ -17,7 +17,8 @@ CFLAGS_rf/sfa28_rf_debugfs.o := -I$(src)/rf
 
 sfa28_wifi-y := \
 	sfa28_main.o sfa28_elf.o sfa28_recovery.o \
-	sfa28_ipc.o sfa28_rpc.o sfa28_fw_cmd.o sfa28_log.o \
+	sfa28_ipc.o sfa28_rpc.o sfa28_fw_cmd.o \
+	sfa28_log.o sfa28_crash.o \
 	sfa28_cal.o sfa28_phy.o \
 	sfa28_mac80211.o sfa28_vif.o sfa28_beacon.o \
 	sfa28_sta.o sfa28_sec.o sfa28_ba.o \
