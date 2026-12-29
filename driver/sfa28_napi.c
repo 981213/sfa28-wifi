@@ -12,6 +12,7 @@
 #include <net/gro.h>
 #include <net/mac80211.h>
 
+#include "sfa28_datapath.h"
 #include "sfa28_rx.h"
 #include "sfa28_tx.h"
 

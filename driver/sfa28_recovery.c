@@ -101,8 +101,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	/* Quiesce host data plane and mask all IPC IRQs for this band. */
 	sfa28_tx_quiesce_submit(sdev);
 	sfa28_ipc_tx_irq_disable(sdev);
-	sfa28_rx_fini_pre_reset(sdev);
-	sfa28_tx_fini_pre_reset(sdev);
+	sfa28_datapath_fini_pre_reset(sdev);
 
 	sfa28_ipc_quiesce(sdev);
 
@@ -124,8 +123,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	}
 
 	/* M6251 & Host DMA are now quiesced: safe to release deferred DMA rings. */
-	sfa28_tx_fini_post_reset(sdev);
-	sfa28_rx_fini_post_reset(sdev);
+	sfa28_datapath_fini_post_reset(sdev);
 	sfa28_dma_release_quarantine(sdev);
 
 	sfa28_mac_reset_state_locked(sdev);
@@ -149,8 +147,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 		dev_err(sdev->dev,
 			"%s: firmware crashed during recovery initialization\n",
 			sdev->cfg->name);
-		sfa28_rx_fini_pre_reset(sdev);
-		sfa28_tx_fini_pre_reset(sdev);
+		sfa28_datapath_fini_pre_reset(sdev);
 		goto err_dsp_stop;
 	}
 
@@ -176,8 +173,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 
 err_dsp_stop:
 	sfa28_dsp_stop(sdev);
-	sfa28_rx_fini_post_reset(sdev);
-	sfa28_tx_fini_post_reset(sdev);
+	sfa28_datapath_abort_boot(sdev);
 	/* Keep any newly quarantined DMA buffers until a future wlan_reset or remove(). */
 err_unlock:
 	WRITE_ONCE(sdev->phy_ready, false);

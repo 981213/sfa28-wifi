@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <net/mac80211.h>
 
+#include "sfa28_datapath.h"
 #include "sfa28_tx.h"
 
 void sfa28_tx_unmap_slot(struct sfa28_dev *sdev,

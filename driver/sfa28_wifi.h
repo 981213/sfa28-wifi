@@ -689,12 +689,15 @@ ssize_t sfa28_cal_write(struct sfa28_dev *sdev, const char __user *ubuf,
 /* sfa28_sec.c */
 void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s);
 
+/* sfa28_datapath.c */
+int sfa28_datapath_init(struct sfa28_dev *sdev);
+int sfa28_datapath_start_locked(struct sfa28_dev *sdev);
+void sfa28_datapath_stop_locked(struct sfa28_dev *sdev);
+void sfa28_datapath_fini_pre_reset(struct sfa28_dev *sdev);
+void sfa28_datapath_fini_post_reset(struct sfa28_dev *sdev);
+void sfa28_datapath_abort_boot(struct sfa28_dev *sdev);
+
 /* sfa28_rx.c */
-int sfa28_rx_init(struct sfa28_dev *sdev);
-void sfa28_rx_fini_pre_reset(struct sfa28_dev *sdev);
-void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev);
-int sfa28_rx_start(struct sfa28_dev *sdev);
-void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_rx_irq_notify(struct sfa28_dev *sdev);
 
 /* sfa28_rx_ba.c */
@@ -717,21 +720,12 @@ static inline void sfa28_napi_schedule_tx(struct sfa28_dev *sdev)
 		sfa28_napi_schedule(sdev);
 }
 
-int sfa28_napi_init(struct sfa28_dev *sdev);
-void sfa28_napi_fini(struct sfa28_dev *sdev);
-void sfa28_napi_enable(struct sfa28_dev *sdev);
-void sfa28_napi_disable(struct sfa28_dev *sdev);
 void sfa28_napi_sync(struct sfa28_dev *sdev);
 void sfa28_napi_reset_prof(struct sfa28_dev *sdev);
 
 /* TX data path */
-int sfa28_tx_init(struct sfa28_dev *sdev);
-void sfa28_tx_fini_pre_reset(struct sfa28_dev *sdev);
-void sfa28_tx_fini_post_reset(struct sfa28_dev *sdev);
-int sfa28_tx_start(struct sfa28_dev *sdev);
 void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev);
 void sfa28_tx_resume_submit(struct sfa28_dev *sdev);
-void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_tx_ps_sleep_enter(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 void sfa28_tx_ps_sleep_exit(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 void sfa28_tx_ps_sta_cleanup(struct sfa28_dev *sdev, struct ieee80211_sta *sta);

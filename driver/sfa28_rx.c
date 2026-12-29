@@ -13,6 +13,7 @@
 #include <net/mac80211.h>
 #include <net/page_pool/helpers.h>
 
+#include "sfa28_datapath.h"
 #include "sfa28_rx.h"
 
 /*
@@ -176,16 +177,6 @@ static void sfa28_rx_refill_work(struct work_struct *work)
 int sfa28_rx_init(struct sfa28_dev *sdev)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
-	struct page_pool_params pp_params = {
-		.nid = NUMA_NO_NODE,
-		.dev = sdev->dev,
-		.dma_dir = DMA_FROM_DEVICE,
-		.offset = 0,
-		/* Sync both fragments when the last reference returns. */
-		.max_len = PAGE_SIZE,
-		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
-	};
-	int ret;
 
 	rx->payload_cap = round_down(SKB_WITH_OVERHEAD(SFA28_RX_BUF_SIZE) -
 				     SFA28_RX_HEADROOM, 64U);
@@ -199,9 +190,22 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 	INIT_DELAYED_WORK(&rx->refill_work, sfa28_rx_refill_work);
 	rx->deferred_cleanup = false;
 
-	ret = sfa28_napi_init(sdev);
-	if (ret)
-		return ret;
+	return 0;
+}
+
+int sfa28_rx_create_pool(struct sfa28_dev *sdev)
+{
+	struct sfa28_rx_ring *rx = &sdev->rx;
+	struct page_pool_params pp_params = {
+		.nid = NUMA_NO_NODE,
+		.dev = sdev->dev,
+		.dma_dir = DMA_FROM_DEVICE,
+		.offset = 0,
+		/* Sync both fragments when the last reference returns. */
+		.max_len = PAGE_SIZE,
+		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+	};
+	int ret;
 
 	/* LB slides a smaller buffer window across the full IRAM ring. */
 	static_assert(SFA28_RX_RING_SIZE >= 256);
@@ -212,14 +216,13 @@ int sfa28_rx_init(struct sfa28_dev *sdev)
 	if (IS_ERR(rx->pool)) {
 		ret = PTR_ERR(rx->pool);
 		rx->pool = NULL;
-		sfa28_napi_fini(sdev);
 		return ret;
 	}
 
 	return 0;
 }
 
-static void sfa28_rx_destroy_resources(struct sfa28_dev *sdev)
+void sfa28_rx_fini(struct sfa28_dev *sdev)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 
@@ -231,36 +234,7 @@ static void sfa28_rx_destroy_resources(struct sfa28_dev *sdev)
 	sfa28_rx_ring_clear_all(sdev);
 	page_pool_destroy(rx->pool);
 	rx->pool = NULL;
-	sfa28_napi_fini(sdev);
 	rx->deferred_cleanup = false;
-}
-
-void sfa28_rx_fini_pre_reset(struct sfa28_dev *sdev)
-{
-	struct sfa28_rx_ring *rx = &sdev->rx;
-
-	if (!rx->pool)
-		return;
-
-	if (READ_ONCE(rx->running))
-		sfa28_rx_stop(sdev, false);
-
-	/*
-	 * If firmware/Host DMA was not confirmed quiesced (crash or failed
-	 * disable RPC), retain all posted RX pages and page_pool until
-	 * sfa28_rx_fini_post_reset() runs after DSP + WLAN reset.
-	 */
-	if (rx->deferred_cleanup)
-		return;
-
-	sfa28_rx_destroy_resources(sdev);
-}
-
-void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev)
-{
-	if (!sdev->rx.pool)
-		return;
-	sfa28_rx_destroy_resources(sdev);
 }
 
 int sfa28_rx_start(struct sfa28_dev *sdev)
@@ -285,24 +259,23 @@ int sfa28_rx_start(struct sfa28_dev *sdev)
 		return -ENOMEM;
 
 	WRITE_ONCE(rx->running, true);
-	sfa28_napi_enable(sdev);
-	sfa28_ipc_rx_irq_enable(sdev);
-	sfa28_ipc_trigger_rx_refill(sdev);
 	return 0;
+}
+
+void sfa28_rx_quiesce(struct sfa28_dev *sdev)
+{
+	struct sfa28_rx_ring *rx = &sdev->rx;
+
+	WRITE_ONCE(rx->running, false);
+	timer_delete_sync(&rx->ba_timer);
+	cancel_delayed_work_sync(&rx->refill_work);
+	sfa28_ipc_rx_irq_disable(sdev);
 }
 
 void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced)
 {
 	struct sfa28_rx_ring *rx = &sdev->rx;
 
-	if (!READ_ONCE(rx->running))
-		return;
-
-	WRITE_ONCE(rx->running, false);
-	timer_delete_sync(&rx->ba_timer);
-	cancel_delayed_work_sync(&rx->refill_work);
-	sfa28_ipc_rx_irq_disable(sdev);
-	sfa28_napi_disable(sdev);
 	/* Flush any final refill retry that raced with running=false. */
 	cancel_delayed_work_sync(&rx->refill_work);
 

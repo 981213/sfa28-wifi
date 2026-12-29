@@ -150,77 +150,13 @@ static void sfa28_ops_wake_tx_queue(struct ieee80211_hw *hw,
 	sfa28_tx_wake_tx_queue(priv->sdev, txq);
 }
 
-static void sfa28_datapath_stop_locked(struct sfa28_dev *sdev,
-				       bool quiesce_fw_tx, bool quiesce_fw_rx,
-				       bool clear_sec)
-{
-	bool tx_was_running = READ_ONCE(sdev->tx.running);
-	bool rx_was_running = READ_ONCE(sdev->rx.running);
-	bool fw_live = READ_ONCE(sdev->dsp_running) && !READ_ONCE(sdev->crashed);
-	bool tx_quiesced = !quiesce_fw_tx;
-	bool rx_quiesced = !quiesce_fw_rx;
-
-	if (tx_was_running) {
-		sfa28_tx_quiesce_submit(sdev);
-		if (quiesce_fw_tx && fw_live)
-			tx_quiesced = (sfa28_fw_set_tx_config(sdev, false, 0, 0) == 0);
-	}
-	if (rx_was_running && quiesce_fw_rx && fw_live)
-		rx_quiesced = (sfa28_fw_set_rx_config(sdev, false,
-						       sdev->cur_filter_flags) == 0);
-
-	/* Disable shared NAPI via sfa28_rx_stop() BEFORE tearing down TX rings. */
-	if (tx_was_running)
-		sfa28_ipc_tx_irq_disable(sdev);
-	if (rx_was_running)
-		sfa28_rx_stop(sdev, rx_quiesced);
-	if (tx_was_running)
-		sfa28_tx_stop(sdev, tx_quiesced);
-	/* The TX stop path quarantines the band on unconfirmed DMA ownership. */
-	if (clear_sec)
-		sfa28_sec_clear_all_locked(sdev);
-}
-
 static int sfa28_ops_start(struct ieee80211_hw *hw)
 {
 	struct sfa28_dev *sdev = sfa28_hw_to_dev(hw);
 	int ret;
 
 	mutex_lock(&sdev->mac_lock);
-	if (!READ_ONCE(sdev->phy_ready) || READ_ONCE(sdev->crashed) ||
-	    READ_ONCE(sdev->recovering)) {
-		mutex_unlock(&sdev->mac_lock);
-		return -EIO;
-	}
-
-	/* Guard against double start (which would BUG_ON in napi_enable). */
-	if (READ_ONCE(sdev->rx.running) || READ_ONCE(sdev->tx.running))
-		sfa28_datapath_stop_locked(sdev, true, true, false);
-
-	ret = sfa28_tx_start(sdev);
-	if (ret) {
-		mutex_unlock(&sdev->mac_lock);
-		return ret;
-	}
-
-	ret = sfa28_rx_start(sdev);
-	if (ret) {
-		sfa28_tx_stop(sdev, true);
-		mutex_unlock(&sdev->mac_lock);
-		return ret;
-	}
-
-	ret = sfa28_fw_set_rx_config(sdev, true, sdev->cur_filter_flags);
-	if (ret) {
-		sfa28_datapath_stop_locked(sdev, false, true, false);
-		mutex_unlock(&sdev->mac_lock);
-		return ret;
-	}
-
-	ret = sfa28_fw_set_tx_config(sdev, true, READ_ONCE(sdev->tx_power_override),
-				      SFA28_TX_DEFAULT_WATCHDOG_US);
-	if (ret)
-		sfa28_datapath_stop_locked(sdev, true, true, false);
+	ret = sfa28_datapath_start_locked(sdev);
 	mutex_unlock(&sdev->mac_lock);
 	return ret;
 }
@@ -242,7 +178,8 @@ static void sfa28_ops_stop(struct ieee80211_hw *hw, bool suspend)
 	cancel_delayed_work_sync(&sdev->mesh_bcn_work);
 
 	mutex_lock(&sdev->mac_lock);
-	sfa28_datapath_stop_locked(sdev, true, true, true);
+	sfa28_datapath_stop_locked(sdev);
+	sfa28_sec_clear_all_locked(sdev);
 	mutex_unlock(&sdev->mac_lock);
 }
 
