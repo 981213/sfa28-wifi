@@ -23,5 +23,5 @@ sfa28_wifi-y := \
 	sfa28_sta.o sfa28_sec.o sfa28_ba.o \
 	sfa28_tx.o sfa28_tx_ps.o sfa28_tx_submit.o \
 	sfa28_tx_sched.o sfa28_tx_status.o \
-	sfa28_rx.o sfa28_rx_ba.o \
+	sfa28_napi.o sfa28_rx.o sfa28_rx_frame.o sfa28_rx_ba.o \
 	sfa28_debugfs.o
