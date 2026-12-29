@@ -338,7 +338,7 @@ static irqreturn_t sfa28_ipc_irq_handler(int irq, void *dev_id)
 	}
 
 	if (status & SFA28_E2A_BIT_TX_DONE) {
-		/* Mask TX completion doorbell until TX NAPI drains all ACs. */
+		/* Mask TX completion doorbell until shared NAPI drains all ACs. */
 		writel(SFA28_E2A_BIT_TX_DONE,
 		       sdev->wlan_base + SFA28_IPC_EMB2APP_UNMASK_CLEAR);
 		sfa28_tx_irq_notify(sdev);
