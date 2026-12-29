@@ -750,3 +750,25 @@ void sfa28_mac80211_free(struct sfa28_dev *sdev)
 		sdev->hw = NULL;
 	}
 }
+
+void sfa28_mac_reset_state_locked(struct sfa28_dev *sdev)
+{
+	lockdep_assert_held(&sdev->mac_lock);
+
+	/*
+	 * Reset driver SoftMAC mirrors because ieee80211_restart_hw() replays
+	 * start -> add_interface -> config -> sta_state -> set_key -> start_ap
+	 * without invoking ops->stop() or remove_interface() first.
+	 */
+	sfa28_sec_clear_all_locked(sdev);
+	for (int i = 0; i < SFA28_MAX_VIFS; i++)
+		rcu_assign_pointer(sdev->vifs[i], NULL);
+	sdev->vif_active_mask = 0;
+	sdev->ap_vif_count = 0;
+	sdev->sta_vif_count = 0;
+	sdev->mesh_vif_count = 0;
+	sdev->bcn_vif_mask = 0;
+	xchg(&sdev->tim_update_mask, 0);
+	sdev->mon_count = 0;
+	sdev->assoc_sta_count = 0;
+}

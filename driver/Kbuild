@@ -21,6 +21,7 @@ sfa28_wifi-y := \
 	sfa28_beacon.o \
 	sfa28_sta.o \
 	sfa28_ba.o \
+	sfa28_recovery.o \
 	sfa28_main.o \
 	sfa28_elf.o \
 	sfa28_ipc.o \
@@ -39,6 +40,7 @@ CFLAGS_sfa28_vif.o := -I$(src)
 CFLAGS_sfa28_beacon.o := -I$(src)
 CFLAGS_sfa28_sta.o := -I$(src)
 CFLAGS_sfa28_ba.o := -I$(src)
+CFLAGS_sfa28_recovery.o := -I$(src)
 CFLAGS_sfa28_main.o     := -I$(src)
 CFLAGS_sfa28_elf.o      := -I$(src)
 CFLAGS_sfa28_ipc.o      := -I$(src)

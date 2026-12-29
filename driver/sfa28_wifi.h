@@ -555,6 +555,12 @@ static inline void sfa28_iram_wr32(struct sfa28_dev *sdev, u32 off, u32 val)
 }
 
 /* sfa28_main.c */
+void sfa28_dsp_stop(struct sfa28_dev *sdev);
+int sfa28_hw_reset_band(struct sfa28_dev *sdev);
+int sfa28_fw_boot_and_init(struct sfa28_dev *sdev, bool is_recovery);
+
+/* sfa28_recovery.c */
+void sfa28_recovery_init(struct sfa28_dev *sdev);
 bool sfa28_auto_recovery_enabled(void);
 void sfa28_schedule_recovery(struct sfa28_dev *sdev);
 
@@ -759,6 +765,7 @@ u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev);
 /* sfa28_mac80211.c */
 bool sfa28_sta_remove_locked(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 void sfa28_mac80211_csa_done(struct sfa28_dev *sdev, u8 vif_mask);
+void sfa28_mac_reset_state_locked(struct sfa28_dev *sdev);
 int sfa28_mac80211_register(struct sfa28_dev *sdev);
 void sfa28_mac80211_unregister(struct sfa28_dev *sdev);
 void sfa28_mac80211_free(struct sfa28_dev *sdev);
