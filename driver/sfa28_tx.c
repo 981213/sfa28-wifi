@@ -1664,7 +1664,23 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 	linux_ac = sfa28_ceva_to_linux_ac(ceva_ac);
 
 	rcu_read_lock();
-	spin_lock_bh(&ring->sched_lock);
+	if (from_wake) {
+		if (!spin_trylock_bh(&ring->sched_lock)) {
+			/*
+			 * Another CPU (e.g. TX completion NAPI poll) is already
+			 * draining this AC ring. Ask it to re-check before
+			 * leaving instead of spinning across its DMA flushes.
+			 */
+			atomic_or(BIT(ceva_ac), &tx->wake_ac_mask);
+			smp_mb__after_atomic();
+			if (!spin_trylock_bh(&ring->sched_lock)) {
+				rcu_read_unlock();
+				return;
+			}
+		}
+	} else {
+		spin_lock_bh(&ring->sched_lock);
+	}
 	if (from_wake)
 		ring->prof_sched_wake++;
 	else
@@ -1733,25 +1749,28 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 				break;
 			}
 
-			spin_lock(&ring->lock);
-			if (stxq->initialized &&
-			    !skb_queue_empty(&stxq->ps_filtered)) {
-				skb = __skb_dequeue(&stxq->ps_filtered);
-				from_filtered = true;
-				atomic_dec(&ring->ps_filtered_cnt);
-				if (txq->sta) {
-					struct sfa28_sta *ssta =
-						(struct sfa28_sta *)txq->sta->drv_priv;
+			if (unlikely(atomic_read(&ring->ps_filtered_cnt) > 0)) {
+				spin_lock(&ring->lock);
+				if (stxq->initialized &&
+				    !skb_queue_empty(&stxq->ps_filtered)) {
+					skb = __skb_dequeue(&stxq->ps_filtered);
+					from_filtered = true;
+					atomic_dec(&ring->ps_filtered_cnt);
+					if (txq->sta) {
+						struct sfa28_sta *ssta =
+							(struct sfa28_sta *)txq->sta->drv_priv;
 
-					atomic_dec(&ssta->ps_filtered_cnt);
+						atomic_dec(&ssta->ps_filtered_cnt);
+					}
+					if (skb_queue_empty(&stxq->ps_filtered) &&
+					    txq->sta &&
+					    txq->tid < IEEE80211_NUM_TIDS)
+						ieee80211_sta_set_buffered(txq->sta,
+									   txq->tid,
+									   false);
 				}
-				if (skb_queue_empty(&stxq->ps_filtered) &&
-				    txq->sta && txq->tid < IEEE80211_NUM_TIDS)
-					ieee80211_sta_set_buffered(txq->sta,
-								   txq->tid,
-								   false);
+				spin_unlock(&ring->lock);
 			}
-			spin_unlock(&ring->lock);
 
 			if (!skb) {
 				if (!ieee80211_txq_airtime_check(hw, txq))
@@ -1796,10 +1815,13 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 		atomic_or(BIT(ceva_ac), &tx->wake_ac_mask);
 
 	spin_unlock_bh(&ring->sched_lock);
-	rcu_read_unlock();
-
 	if (pushed_total > 0)
 		sfa28_ipc_trigger_tx(sdev);
+	smp_mb();
+	if ((atomic_read(&tx->wake_ac_mask) & BIT(ceva_ac)) &&
+	    READ_ONCE(tx->accepting) && READ_ONCE(tx->running))
+		tasklet_schedule(&tx->wake_tasklet);
+	rcu_read_unlock();
 }
 
 void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac)
