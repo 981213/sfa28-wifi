@@ -583,7 +583,7 @@ static void sfa28_wifi_remove(struct platform_device *pdev)
 	 * Wake blocking defmt readers before removing the wiphy subtree.
 	 * Keep IPC running for mac80211 teardown.
 	 */
-	sfa28_ipc_detach_log_stream(sdev);
+	sfa28_log_stream_detach(sdev);
 	sfa28_debugfs_fini(sdev);
 	sfa28_mac80211_unregister(sdev);
 	/* Stop shared NAPI via rx_fini_pre_reset() before tearing down TX state. */

@@ -571,7 +571,6 @@ int sfa28_elf_load_firmware(struct sfa28_dev *sdev);
 int sfa28_ipc_init(struct sfa28_dev *sdev);
 void sfa28_ipc_capture_crash_and_clear_buf(struct sfa28_dev *sdev);
 void sfa28_ipc_reset_for_recovery(struct sfa28_dev *sdev);
-void sfa28_ipc_detach_log_stream(struct sfa28_dev *sdev);
 void sfa28_ipc_quiesce(struct sfa28_dev *sdev);
 void sfa28_ipc_fini(struct sfa28_dev *sdev);
 int sfa28_ipc_wait_ready(struct sfa28_dev *sdev, unsigned int timeout_ms);
@@ -583,13 +582,17 @@ void sfa28_ipc_tx_irq_disable(struct sfa28_dev *sdev);
 void sfa28_ipc_data_irq_enable(struct sfa28_dev *sdev, u32 mask);
 void sfa28_ipc_data_irq_disable(struct sfa28_dev *sdev, u32 mask);
 void sfa28_ipc_trigger_tx(struct sfa28_dev *sdev);
+
+/* sfa28_log.c */
+int sfa28_log_stream_init(struct sfa28_dev *sdev);
+void sfa28_log_stream_detach(struct sfa28_dev *sdev);
+void sfa28_log_wake(struct sfa28_dev *sdev, bool wake_all);
 struct sfa28_log_stream *sfa28_log_stream_get(struct sfa28_dev *sdev);
 void sfa28_log_stream_put(struct sfa28_log_stream *stream);
 ssize_t sfa28_log_read(struct sfa28_log_stream *stream, char __user *ubuf,
 		       size_t count, bool nonblock);
 __poll_t sfa28_log_poll(struct sfa28_log_stream *stream, struct file *file,
 			struct poll_table_struct *wait);
-u32 sfa28_log_avail(struct sfa28_dev *sdev);
 
 /* sfa28_rpc.c */
 void sfa28_rpc_init(struct sfa28_dev *sdev);
