@@ -467,6 +467,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	WRITE_ONCE(sdev->recovering, true);
 	WRITE_ONCE(sdev->phy_ready, false);
 	cancel_work_sync(&sdev->tim_work);
+	cancel_delayed_work_sync(&sdev->mesh_bcn_work);
 
 	mutex_lock(&sdev->mac_lock);
 
@@ -522,6 +523,7 @@ static void sfa28_recovery_work_fn(struct work_struct *work)
 	sdev->vif_active_mask = 0;
 	sdev->ap_vif_count = 0;
 	sdev->sta_vif_count = 0;
+	sdev->mesh_vif_count = 0;
 	sdev->bcn_vif_mask = 0;
 	xchg(&sdev->tim_update_mask, 0);
 	sdev->mon_count = 0;

@@ -114,6 +114,7 @@ struct sfa28_vif {
 	u8 role;
 	u8 bssid[ETH_ALEN];
 	bool beacon_enabled;
+	bool csa_active;
 	bool assoc;
 	bool use_short_preamble;
 	bool use_cts_prot;
@@ -150,6 +151,7 @@ struct sfa28_sta {
 	u32 ba_tx_operational;
 	u32 ptk_rekeys;
 	const struct ieee80211_key_conf *ptk_conf;
+	const struct ieee80211_key_conf *mgtk_conf[4];
 	u16 rx_last_sn[SFA28_NUM_QOS_TIDS];
 	u64 rx_ccmp_pn[SFA28_NUM_QOS_TIDS];
 	struct sfa28_rx_ba_session *rx_ba[SFA28_NUM_QOS_TIDS];
@@ -490,9 +492,11 @@ struct sfa28_dev {
 	u8 vif_active_mask;
 	u8 ap_vif_count;
 	u8 sta_vif_count;
+	u8 mesh_vif_count;
 	u8 bcn_vif_mask;
 	unsigned long tim_update_mask;
 	struct work_struct tim_work;
+	struct delayed_work mesh_bcn_work;
 	bool hw_registered;
 	bool rf_registered;
 	bool phy_ready;

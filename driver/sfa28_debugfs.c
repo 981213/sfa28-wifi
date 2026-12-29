@@ -638,12 +638,12 @@ static int sfa28_dbg_status_show(struct seq_file *s, void *unused)
 	memcpy_fromio(&hdr, sdev->iram_base, sizeof(hdr));
 	rmb();
 
-	seq_printf(s, "band=%s fw=%s dsp_running=%d crashed=%d recovering=%d recoveries=%u vif_mask=%#x aps=%u stas=%u assoc_stas=%u bcn_mask=%#x\n",
+	seq_printf(s, "band=%s fw=%s dsp_running=%d crashed=%d recovering=%d recoveries=%u vif_mask=%#x aps=%u stas=%u meshes=%u assoc_stas=%u bcn_mask=%#x\n",
 		   sdev->cfg->name, sdev->cfg->fw_name,
 		   READ_ONCE(sdev->dsp_running), READ_ONCE(sdev->crashed),
 		   READ_ONCE(sdev->recovering), READ_ONCE(sdev->recovery_count),
 		   sdev->vif_active_mask, sdev->ap_vif_count, sdev->sta_vif_count,
-		   sdev->assoc_sta_count, sdev->bcn_vif_mask);
+		   sdev->mesh_vif_count, sdev->assoc_sta_count, sdev->bcn_vif_mask);
 	if (sdev->build_id_len > 0)
 		seq_printf(s, "build_id=%*phN\n", (int)sdev->build_id_len,
 			   sdev->build_id);

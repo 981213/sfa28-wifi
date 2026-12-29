@@ -45,8 +45,22 @@ void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev)
 		for (k = 0; k < ARRAY_SIZE(svif->gtk_conf); k++)
 			WRITE_ONCE(svif->gtk_conf[k], NULL);
 	}
-	for (i = 0; i < SFA28_MAX_PEERS; i++)
+	for (i = 0; i < SFA28_MAX_PEERS; i++) {
+		struct ieee80211_sta *sta;
+		int k;
+
+		sta = rcu_dereference_protected(sdev->peers[i],
+						lockdep_is_held(&sdev->mac_lock));
+		if (sta) {
+			struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+
+			WRITE_ONCE(ssta->ptk_conf, NULL);
+			ssta->ptk_hw_loaded = false;
+			for (k = 0; k < ARRAY_SIZE(ssta->mgtk_conf); k++)
+				WRITE_ONCE(ssta->mgtk_conf[k], NULL);
+		}
 		rcu_assign_pointer(sdev->peers[i], NULL);
+	}
 
 	if (sdev->phy_ready && READ_ONCE(sdev->dsp_running) &&
 	    !READ_ONCE(sdev->crashed)) {
@@ -159,14 +173,35 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	int ret = 0;
 
 	/*
-	 * Offload AES-CCMP-128 only. Return -EOPNOTSUPP for BIP (AES-CMAC-128
-	 * for WPA3/802.11w broadcast management frames) and other suites so
-	 * mac80211 handles them transparently in software.
+	 * Offload AES-CCMP-128 in Key Storage RAM. Authorize mac80211 software
+	 * crypto (return 1) only for BIP suites (Protected=0 broadcast mgmt
+	 * frames), so IEEE80211_HW_SW_CRYPTO_CONTROL rejects unsupported or
+	 * exhausted Protected=1 keys cleanly instead of falling back to broken
+	 * SW crypto (MAC HW v10 drops Protected=1 frames matching cType=NULL).
 	 */
-	if (key->cipher != WLAN_CIPHER_SUITE_CCMP || key->keylen != 16)
+	switch (key->cipher) {
+	case WLAN_CIPHER_SUITE_AES_CMAC:
+	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
+	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
+	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
+		return (cmd == DISABLE_KEY) ? 0 : 1;
+	case WLAN_CIPHER_SUITE_CCMP:
+		if (key->keylen != 16)
+			return -EOPNOTSUPP;
+		break;
+	default:
 		return -EOPNOTSUPP;
+	}
 
 	if (key->keyidx < 0 || key->keyidx >= 4)
+		return -EOPNOTSUPP;
+
+	/*
+	 * Per-STA group keys (802.11s neighbor RX MGTKs) are offloaded into
+	 * firmware-allocated Key RAM default-key VLAN groups (`0..=3`),
+	 * keeping hardware auto-decryption enabled with zero RX filter changes.
+	 */
+	if (sta && !pairwise && vif->type != NL80211_IFTYPE_MESH_POINT)
 		return -EOPNOTSUPP;
 
 	mutex_lock(&sdev->mac_lock);
@@ -177,7 +212,7 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 
 	if (!sfa28_vif_active(sdev, vif) ||
-	    (pairwise && (!ssta || ssta->vif_idx != svif->vif_idx))) {
+	    (sta && (!ssta || ssta->vif_idx != svif->vif_idx))) {
 		mutex_unlock(&sdev->mac_lock);
 		return cmd == DISABLE_KEY ? 0 : -EINVAL;
 	}
@@ -186,20 +221,25 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		u8 key_flags = 0;
 		u8 sta_idx = SFA28_STA_IDX_NONE;
 		u8 vif_idx = svif->vif_idx;
+		bool per_sta_gtk = sta && !pairwise;
 
-		if (pairwise) {
+		if (sta) {
 			sta_idx = READ_ONCE(ssta->sta_idx);
 			if (sta_idx >= SFA28_MAX_PEERS) {
 				mutex_unlock(&sdev->mac_lock);
 				return -ENOENT;
 			}
+		}
+		if (pairwise) {
 			key_flags |= SFA28_KEY_FLAG_PAIRWISE;
 			if (key->flags & IEEE80211_KEY_FLAG_SPP_AMSDU)
 				key_flags |= SFA28_KEY_FLAG_SPP_AMSDU;
 		}
 
 		/* A same-slot replacement must go through DISABLE_KEY first. */
-		if (pairwise ? ssta->ptk_conf : svif->gtk_conf[key->keyidx]) {
+		if (pairwise ? ssta->ptk_conf :
+		    (per_sta_gtk ? ssta->mgtk_conf[key->keyidx] :
+				   svif->gtk_conf[key->keyidx])) {
 			mutex_unlock(&sdev->mac_lock);
 			return -EBUSY;
 		}
@@ -221,6 +261,8 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			WRITE_ONCE(ssta->ptk_conf, key);
 			ssta->ptk_hw_loaded = true;
 			ssta->ptk_keyidx = key->keyidx;
+		} else if (per_sta_gtk) {
+			WRITE_ONCE(ssta->mgtk_conf[key->keyidx], key);
 		} else {
 			WRITE_ONCE(svif->gtk_conf[key->keyidx], key);
 		}
@@ -283,7 +325,19 @@ int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 						key->keyidx, sta->addr, ret);
 				}
 			}
-		} else if (svif->gtk_conf[key->keyidx] == key) {
+		} else if (sta && ssta->mgtk_conf[key->keyidx] == key) {
+			u8 sta_idx = READ_ONCE(ssta->sta_idx);
+
+			WRITE_ONCE(ssta->mgtk_conf[key->keyidx], NULL);
+			if (sta_idx < SFA28_MAX_PEERS && sdev->phy_ready &&
+			    READ_ONCE(sdev->dsp_running) &&
+			    !READ_ONCE(sdev->crashed))
+				ret = sfa28_phy_set_key(sdev, SFA28_KEY_OP_DEL,
+							ssta->vif_idx, sta_idx,
+							key->keyidx,
+							SFA28_KEY_CIPHER_NULL,
+							0, NULL, 0, &hw_slot);
+		} else if (!sta && svif->gtk_conf[key->keyidx] == key) {
 			ret = sfa28_delete_gtk_locked(sdev, svif, key);
 		}
 retire_err:
@@ -304,6 +358,12 @@ void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s)
 {
 	struct sfa28_get_peer_summary_resp sum;
 	struct sfa28_get_peer_info_resp *info;
+	struct {
+		bool is_mgtk;
+		u8 vif_idx;
+		u8 sta_idx;
+		u8 addr[ETH_ALEN];
+	} slot_owner[SFA28_MAX_VIFS * 4] = {};
 	u32 ptk_count = 0, gtk_count = 0, i, v, k;
 	u64 mask;
 	int ret;
@@ -342,6 +402,25 @@ void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s)
 	mask = ((u64)le32_to_cpu(sum.active_mask_hi) << 32) |
 	       le32_to_cpu(sum.active_mask_lo);
 	for (i = 0; i < SFA28_MAX_PEERS; i++) {
+		struct ieee80211_sta *sta;
+
+		sta = rcu_dereference_protected(sdev->peers[i],
+						lockdep_is_held(&sdev->mac_lock));
+		if (sta) {
+			struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+
+			for (k = 0; k < 4; k++) {
+				const struct ieee80211_key_conf *kc = ssta->mgtk_conf[k];
+
+				if (kc && kc->hw_key_idx < ARRAY_SIZE(slot_owner)) {
+					slot_owner[kc->hw_key_idx].is_mgtk = true;
+					slot_owner[kc->hw_key_idx].vif_idx = ssta->vif_idx;
+					slot_owner[kc->hw_key_idx].sta_idx = (u8)i;
+					ether_addr_copy(slot_owner[kc->hw_key_idx].addr,
+							sta->addr);
+				}
+			}
+		}
 		if (!(mask & BIT_ULL(i)))
 			continue;
 		if (sfa28_phy_get_peer_info(sdev, (u8)i, &info[ptk_count]) == 0 &&
@@ -354,13 +433,21 @@ void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s)
 		   sdev->cfg->name, gtk_count + ptk_count, sum.null_slot);
 	for (v = 0; v < SFA28_MAX_VIFS; v++) {
 		for (k = 0; k < 4; k++) {
+			u32 slot = v * 4U + k;
 			u8 cipher = sum.vif_gtk_cipher[v][k];
 
 			if (cipher == SFA28_KEY_CIPHER_NULL)
 				continue;
-			seq_printf(s,
-				   "slot=%u type=GTK vif=%u keyidx=%u cipher=%u peer=ff:ff:ff:ff:ff:ff\n",
-				   v * 4U + k, v, k, cipher);
+			if (slot_owner[slot].is_mgtk)
+				seq_printf(s,
+					   "slot=%u type=MGTK vif=%u sta_idx=%u vlan=%u keyidx=%u cipher=%u peer=%pM\n",
+					   slot, slot_owner[slot].vif_idx,
+					   slot_owner[slot].sta_idx, v, k,
+					   cipher, slot_owner[slot].addr);
+			else
+				seq_printf(s,
+					   "slot=%u type=GTK vif=%u keyidx=%u cipher=%u peer=ff:ff:ff:ff:ff:ff\n",
+					   slot, v, k, cipher);
 		}
 	}
 	for (i = 0; i < ptk_count; i++) {
