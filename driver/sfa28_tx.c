@@ -730,10 +730,16 @@ static u32 sfa28_tx_count_skb_segs(const struct sk_buff *skb, bool *nested)
 	return n;
 }
 
+struct sfa28_tx_mapping {
+	dma_addr_t seg_dmas[SFA28_TX_MAX_SEGS];
+	u16 seg_lens[SFA28_TX_MAX_SEGS];
+	u32 seg_page_mask;
+	u32 nr_segs;
+};
+
 static int sfa28_tx_map_one_skb(struct sfa28_dev *sdev,
 				const struct sk_buff *skb,
-				dma_addr_t *seg_dmas, u16 *seg_lens,
-				u32 *seg_page_mask, u32 *nr_segs)
+				struct sfa28_tx_mapping *map)
 {
 	const struct skb_shared_info *shinfo = skb_shinfo(skb);
 	u32 headlen = skb_headlen(skb);
@@ -742,7 +748,7 @@ static int sfa28_tx_map_one_skb(struct sfa28_dev *sdev,
 	if (headlen > 0) {
 		dma_addr_t d;
 
-		if (unlikely(*nr_segs >= SFA28_TX_MAX_SEGS))
+		if (unlikely(map->nr_segs >= SFA28_TX_MAX_SEGS))
 			return -EINVAL;
 		d = dma_map_single(sdev->dev, skb->data, headlen,
 				   DMA_TO_DEVICE);
@@ -753,9 +759,9 @@ static int sfa28_tx_map_one_skb(struct sfa28_dev *sdev,
 						 DMA_TO_DEVICE);
 			return -ENOMEM;
 		}
-		seg_dmas[*nr_segs] = d;
-		seg_lens[*nr_segs] = (u16)headlen;
-		(*nr_segs)++;
+		map->seg_dmas[map->nr_segs] = d;
+		map->seg_lens[map->nr_segs] = (u16)headlen;
+		map->nr_segs++;
 	}
 
 	for (i = 0; i < shinfo->nr_frags; i++) {
@@ -765,7 +771,7 @@ static int sfa28_tx_map_one_skb(struct sfa28_dev *sdev,
 
 		if (flen == 0)
 			continue;
-		if (unlikely(*nr_segs >= SFA28_TX_MAX_SEGS))
+		if (unlikely(map->nr_segs >= SFA28_TX_MAX_SEGS))
 			return -EINVAL;
 		d = skb_frag_dma_map(sdev->dev, frag, 0, flen, DMA_TO_DEVICE);
 		if (dma_mapping_error(sdev->dev, d) ||
@@ -775,10 +781,10 @@ static int sfa28_tx_map_one_skb(struct sfa28_dev *sdev,
 					       DMA_TO_DEVICE);
 			return -ENOMEM;
 		}
-		seg_dmas[*nr_segs] = d;
-		seg_lens[*nr_segs] = (u16)flen;
-		*seg_page_mask |= BIT(*nr_segs);
-		(*nr_segs)++;
+		map->seg_dmas[map->nr_segs] = d;
+		map->seg_lens[map->nr_segs] = (u16)flen;
+		map->seg_page_mask |= BIT(map->nr_segs);
+		map->nr_segs++;
 	}
 	return 0;
 }
@@ -790,6 +796,21 @@ struct sfa28_tx_rate_plan {
 	u32 total_attempts;
 	bool has_ht_vht;
 	bool stbc_ok;
+};
+
+/* The caller owns the mapped segments until publication transfers them to a slot. */
+struct sfa28_tx_prepared {
+	struct sfa28_tx_mapping map;
+	struct sfa28_tx_rate_plan plan;
+	u16 tx_flags;
+	u16 stop_linux_ac;
+	u8 sta_idx;
+	u8 vif_idx;
+	u8 key_id;
+	u8 tid;
+	u8 hw_key_idx;
+	bool no_ack;
+	bool linearized;
 };
 
 static void sfa28_tx_prepare_rates(struct sfa28_dev *sdev,
@@ -845,35 +866,32 @@ static void sfa28_tx_prepare_rates(struct sfa28_dev *sdev,
 }
 
 static void sfa28_tx_unmap_sg(struct sfa28_dev *sdev,
-			      const dma_addr_t *seg_dmas,
-			      const u16 *seg_lens, u32 seg_page_mask,
-			      u32 nr_segs)
+			      const struct sfa28_tx_mapping *map)
 {
 	u32 i;
 
-	for (i = 0; i < nr_segs; i++) {
-		if (seg_page_mask & BIT(i))
-			dma_unmap_page(sdev->dev, seg_dmas[i], seg_lens[i],
+	for (i = 0; i < map->nr_segs; i++) {
+		if (map->seg_page_mask & BIT(i))
+			dma_unmap_page(sdev->dev, map->seg_dmas[i], map->seg_lens[i],
 				       DMA_TO_DEVICE);
 		else
-			dma_unmap_single(sdev->dev, seg_dmas[i], seg_lens[i],
+			dma_unmap_single(sdev->dev, map->seg_dmas[i], map->seg_lens[i],
 					 DMA_TO_DEVICE);
 	}
 }
 
 static int sfa28_tx_map_sg(struct sfa28_dev *sdev, struct sk_buff *skb,
-			   dma_addr_t *seg_dmas, u16 *seg_lens,
-			   u32 *seg_page_mask, u32 *nr_segs)
+			   struct sfa28_tx_mapping *map)
 {
 	const struct sk_buff *frag_skb;
 
-	if (sfa28_tx_map_one_skb(sdev, skb, seg_dmas, seg_lens, seg_page_mask,
-				 nr_segs))
+	map->nr_segs = 0;
+	map->seg_page_mask = 0;
+	if (sfa28_tx_map_one_skb(sdev, skb, map))
 		return -ENOMEM;
 
 	skb_walk_frags(skb, frag_skb) {
-		if (sfa28_tx_map_one_skb(sdev, frag_skb, seg_dmas, seg_lens,
-					 seg_page_mask, nr_segs))
+		if (sfa28_tx_map_one_skb(sdev, frag_skb, map))
 			return -ENOMEM;
 	}
 	return 0;
@@ -885,14 +903,9 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 					u32 slot_id, struct ieee80211_sta *sta,
 					struct sk_buff *skb,
 					struct ieee80211_txq *txq,
-					const struct sfa28_tx_rate_plan *plan,
-					const dma_addr_t *seg_dmas,
-					const u16 *seg_lens, u32 seg_page_mask,
-					u32 nr_segs, u16 tx_flags, bool no_ack,
-					bool linearized, u16 stop_linux_ac,
-					u8 sta_idx, u8 vif_idx, u8 key_id,
-					u8 tid, u8 hw_key_idx)
+					const struct sfa28_tx_prepared *frame)
 {
+	const struct sfa28_tx_mapping *map = &frame->map;
 	struct sfa28_tx_slot *slot = &ring->slots[slot_id];
 	struct sfa28_tx_meta_desc *desc = slot->meta_va;
 	struct sfa28_tx_meta_header *meta = &desc->header;
@@ -901,26 +914,26 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	u32 i;
 
 	slot->skb = skb;
-	slot->hw_key_idx = hw_key_idx;
-	slot->nr_segs = (u8)nr_segs;
-	slot->seg_page_mask = seg_page_mask;
-	slot->rate_stages = plan->rate_stages;
-	memcpy(slot->rate_tries, plan->rate_tries, sizeof(slot->rate_tries));
-	memcpy(slot->seg_dmas, seg_dmas, nr_segs * sizeof(dma_addr_t));
-	memcpy(slot->seg_lens, seg_lens, nr_segs * sizeof(u16));
+	slot->hw_key_idx = frame->hw_key_idx;
+	slot->nr_segs = (u8)map->nr_segs;
+	slot->seg_page_mask = map->seg_page_mask;
+	slot->rate_stages = frame->plan.rate_stages;
+	memcpy(slot->rate_tries, frame->plan.rate_tries, sizeof(slot->rate_tries));
+	memcpy(slot->seg_dmas, map->seg_dmas, map->nr_segs * sizeof(dma_addr_t));
+	memcpy(slot->seg_lens, map->seg_lens, map->nr_segs * sizeof(u16));
 
 	/* Fill pre-allocated 64-byte-aligned extra SG table for overflow segments. */
-	if (nr_segs > SFA28_TX_INLINE_SEGS) {
-		u32 extra_n = nr_segs - SFA28_TX_INLINE_SEGS;
+	if (map->nr_segs > SFA28_TX_INLINE_SEGS) {
+		u32 extra_n = map->nr_segs - SFA28_TX_INLINE_SEGS;
 		size_t ext_sync_len =
 			ALIGN(extra_n * sizeof(struct sfa28_tx_sg_seg), 64U);
 		struct sfa28_tx_sg_seg *ext_va = slot->ext_va;
 
 		for (i = 0; i < extra_n; i++) {
 			ext_va[i].dma_addr =
-				cpu_to_le32((u32)seg_dmas[SFA28_TX_INLINE_SEGS + i]);
+				cpu_to_le32((u32)map->seg_dmas[SFA28_TX_INLINE_SEGS + i]);
 			ext_va[i].len =
-				cpu_to_le16(seg_lens[SFA28_TX_INLINE_SEGS + i]);
+				cpu_to_le16(map->seg_lens[SFA28_TX_INLINE_SEGS + i]);
 			ext_va[i].reserved = 0;
 		}
 		dma_sync_single_for_device(sdev->dev, slot->ext_dma,
@@ -928,10 +941,10 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 		ext_dma = slot->ext_dma;
 	}
 
-	if (sta && sta_idx < SFA28_MAX_PEERS) {
+	if (sta && frame->sta_idx < SFA28_MAX_PEERS) {
 		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
 
-		slot->sta_idx = sta_idx;
+		slot->sta_idx = frame->sta_idx;
 		slot->sta_gen = READ_ONCE(ssta->sta_gen);
 		/* tx_in_flight was already incremented in sfa28_tx_enqueue_one(). */
 		if (txq && txq->sta && txq->tid < IEEE80211_NUM_TIDS) {
@@ -942,8 +955,8 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 			slot->tid = txq->tid;
 			slot->txq_credited = true;
 		} else {
-			slot->tid = (tx_flags & SFA28_TX_FLAG_ASSIGN_QOS_SEQ) ?
-				    tid : sfa28_ceva_ac_to_tid(ceva_ac);
+			slot->tid = (frame->tx_flags & SFA28_TX_FLAG_ASSIGN_QOS_SEQ) ?
+				    frame->tid : sfa28_ceva_ac_to_tid(ceva_ac);
 			slot->txq_credited = false;
 		}
 	} else {
@@ -958,29 +971,29 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 		     (u16)sdev->hw->wiphy->rts_threshold : 0x0FFFU;
 
 	meta->total_len = cpu_to_le16((u16)skb->len);
-	meta->tx_flags = cpu_to_le16(tx_flags);
-	meta->nr_segs = (u8)nr_segs;
+	meta->tx_flags = cpu_to_le16(frame->tx_flags);
+	meta->nr_segs = (u8)map->nr_segs;
 	meta->power_idx = 0;
-	meta->short_retry = (u8)clamp_t(u32, no_ack ? 1U : plan->total_attempts,
+	meta->short_retry = (u8)clamp_t(u32, frame->no_ack ? 1U : frame->plan.total_attempts,
 					1U, 28U);
 	meta->long_retry = meta->short_retry;
-	meta->sta_idx = sta_idx;
+	meta->sta_idx = frame->sta_idx;
 	meta->vif_key_tid =
-		(u8)(((vif_idx & 0x03U) << SFA28_TX_VIF_SHIFT) |
-		     ((key_id & 0x03U) << SFA28_TX_KEY_ID_SHIFT) |
-		     ((tid & 0x0FU) << SFA28_TX_TID_SHIFT));
+		(u8)(((frame->vif_idx & 0x03U) << SFA28_TX_VIF_SHIFT) |
+		     ((frame->key_id & 0x03U) << SFA28_TX_KEY_ID_SHIFT) |
+		     ((frame->tid & 0x0FU) << SFA28_TX_TID_SHIFT));
 	meta->rts_thresh = cpu_to_le16(rts_thresh);
 	meta->ext_segs_dma_addr = cpu_to_le32((u32)ext_dma);
 	for (i = 0; i < 4; i++)
-		meta->rate_steps[i] = cpu_to_le32(plan->rate_steps[i]);
-	for (i = 0; i < min_t(u32, nr_segs, SFA28_TX_INLINE_SEGS); i++) {
-		desc->segs[i].dma_addr = cpu_to_le32((u32)seg_dmas[i]);
-		desc->segs[i].len = cpu_to_le16(seg_lens[i]);
+		meta->rate_steps[i] = cpu_to_le32(frame->plan.rate_steps[i]);
+	for (i = 0; i < min_t(u32, map->nr_segs, SFA28_TX_INLINE_SEGS); i++) {
+		desc->segs[i].dma_addr = cpu_to_le32((u32)map->seg_dmas[i]);
+		desc->segs[i].len = cpu_to_le16(map->seg_lens[i]);
 		desc->segs[i].reserved = 0;
 	}
 
 	dma_sync_single_for_device(sdev->dev, slot->meta_dma,
-				   nr_segs <= SFA28_TX_FIRST_LINE_SEGS ? 64 : sizeof(*desc),
+				   map->nr_segs <= SFA28_TX_FIRST_LINE_SEGS ? 64 : sizeof(*desc),
 				   DMA_TO_DEVICE);
 
 	sfa28_iram_wr32(sdev, off + offsetof(struct sfa28_tx_sub_desc, meta_dma_addr),
@@ -994,16 +1007,16 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	ring->sub_prod = sub_idx + 1;
 
 	if (!txq && ring->in_flight >= SFA28_TX_RING_SIZE)
-		sfa28_tx_stop_linux_q_locked(sdev, ring, stop_linux_ac);
+		sfa28_tx_stop_linux_q_locked(sdev, ring, frame->stop_linux_ac);
 
 	ring->submitted++;
-	if (tx_flags & SFA28_TX_FLAG_CCMP)
+	if (frame->tx_flags & SFA28_TX_FLAG_CCMP)
 		ring->encrypted++;
-	if (tx_flags & SFA28_TX_FLAG_CAB)
+	if (frame->tx_flags & SFA28_TX_FLAG_CAB)
 		ring->cab_submitted++;
 	if (ext_dma)
 		ring->prof_ext_segs++;
-	if (linearized)
+	if (frame->linearized)
 		ring->prof_linearized++;
 	ring->bytes += skb->len;
 }
@@ -1013,6 +1026,145 @@ enum sfa28_tx_result {
 	SFA28_TX_PARKED,
 	SFA28_TX_DROPPED,
 };
+
+/* Prepare outside the AC lock. Failure leaves no mapped segments. */
+static bool sfa28_tx_prepare(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
+			     struct sk_buff *skb, struct ieee80211_vif *vif,
+			     struct ieee80211_key_conf *hw_key,
+			     struct sfa28_tx_prepared *frame)
+{
+	struct sfa28_tx_state *tx = &sdev->tx;
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	const struct ieee80211_hdr *hdr;
+	bool no_cck, nested_frags = false;
+	u32 hdrlen, total_segs;
+	__le16 fc;
+
+	frame->sta_idx = SFA28_STA_IDX_NONE;
+	frame->vif_idx = SFA28_VIF_IDX_NONE;
+	frame->hw_key_idx = SFA28_KEY_IDX_NONE;
+	frame->key_id = 0;
+	frame->tid = 0;
+	frame->linearized = false;
+
+	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
+	    READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed))
+		return false;
+
+	if (skb->len < 10U || skb->len > sdev->max_tx_mpdu_len) {
+		atomic_inc(&tx->host_tx_drops_invalid);
+		return false;
+	}
+
+	/* Ensure 802.11 header (FC, addr1, and full QoS header if present) is linear. */
+	if (skb_headlen(skb) < 10U && !pskb_may_pull(skb, 10U)) {
+		atomic_inc(&tx->host_tx_drops_invalid);
+		return false;
+	}
+	hdr = (const struct ieee80211_hdr *)skb->data;
+	fc = hdr->frame_control;
+	hdrlen = ieee80211_hdrlen(fc);
+	if (skb->len >= hdrlen && skb_headlen(skb) < hdrlen &&
+	    !pskb_may_pull(skb, hdrlen)) {
+		atomic_inc(&tx->host_tx_drops_invalid);
+		return false;
+	}
+
+	/* Linearize only when SG fragments across head + frag_list exceed 20. */
+	total_segs = sfa28_tx_count_skb_segs(skb, &nested_frags);
+	if (unlikely(nested_frags || total_segs > SFA28_TX_MAX_SEGS)) {
+		if (skb_linearize(skb)) {
+			atomic_inc(&tx->host_tx_drops_map);
+			return false;
+		}
+		frame->linearized = true;
+	}
+	hdr = (const struct ieee80211_hdr *)skb->data;
+	fc = hdr->frame_control;
+
+	if (sta) {
+		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
+		u8 cand = READ_ONCE(ssta->sta_idx);
+		u8 idx = READ_ONCE(ssta->vif_idx);
+
+		if (idx < SFA28_MAX_VIFS)
+			frame->vif_idx = idx;
+		if (cand < SFA28_MAX_PEERS)
+			frame->sta_idx = cand;
+	}
+	if (frame->vif_idx >= SFA28_MAX_VIFS && vif) {
+		struct sfa28_vif *svif = sfa28_vif_priv(vif);
+		u8 idx = READ_ONCE(svif->vif_idx);
+
+		if (idx < SFA28_MAX_VIFS)
+			frame->vif_idx = idx;
+	}
+
+	frame->no_ack = !!(info->flags & IEEE80211_TX_CTL_NO_ACK) ||
+		 !!(info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) ||
+		 is_multicast_ether_addr(hdr->addr1);
+	no_cck = !!(info->flags & IEEE80211_TX_CTL_NO_CCK_RATE);
+	sfa28_tx_prepare_rates(sdev, info, frame->no_ack, no_cck, &frame->plan);
+
+	frame->tx_flags = frame->no_ack ? SFA28_TX_FLAG_NO_ACK : 0;
+	if (hw_key && hw_key->cipher == WLAN_CIPHER_SUITE_CCMP) {
+		frame->key_id = (u8)(hw_key->keyidx & 0x03U);
+		frame->hw_key_idx = hw_key->hw_key_idx;
+		if (hw_key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
+			if (frame->sta_idx >= SFA28_MAX_PEERS) {
+				atomic_inc(&tx->host_tx_drops_invalid);
+				return false;
+			}
+			frame->tx_flags |= SFA28_TX_FLAG_CCMP |
+				    SFA28_TX_FLAG_KEY_PAIRWISE;
+		} else {
+			frame->tx_flags |= SFA28_TX_FLAG_CCMP;
+		}
+	}
+	if (frame->plan.has_ht_vht && (info->flags & IEEE80211_TX_CTL_LDPC))
+		frame->tx_flags |= SFA28_TX_FLAG_LDPC;
+	if (frame->plan.has_ht_vht && frame->plan.stbc_ok && (info->flags & IEEE80211_TX_CTL_STBC))
+		frame->tx_flags |= SFA28_TX_FLAG_STBC;
+	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM)
+		frame->tx_flags |= SFA28_TX_FLAG_CAB;
+	else if (info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE)
+		frame->tx_flags |= SFA28_TX_FLAG_PS_RESP;
+	else if (info->flags & IEEE80211_TX_CTL_AMPDU)
+		frame->tx_flags |= SFA28_TX_FLAG_AMPDU;
+
+	if (!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
+	    !(info->control.flags & IEEE80211_TX_CTRL_NO_SEQNO) &&
+	    skb->len >= 24U && !ieee80211_is_ctl(fc)) {
+		if ((info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ) ||
+		    ieee80211_is_qos_nullfunc(fc)) {
+			frame->tx_flags |= SFA28_TX_FLAG_ASSIGN_SEQ;
+			if ((info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT) ||
+			    ieee80211_is_qos_nullfunc(fc))
+				frame->tx_flags |= SFA28_TX_FLAG_FIRST_FRAG;
+		} else if (ieee80211_is_data_qos(fc) &&
+			   !is_multicast_ether_addr(hdr->addr1) &&
+			   frame->sta_idx < SFA28_MAX_PEERS &&
+			   skb->len >= hdrlen) {
+			frame->tid = ieee80211_get_tid((struct ieee80211_hdr *)hdr) &
+			      0x07U;
+			frame->tx_flags |= SFA28_TX_FLAG_ASSIGN_QOS_SEQ;
+			if ((le16_to_cpu(hdr->seq_ctrl) & IEEE80211_SCTL_FRAG) == 0)
+				frame->tx_flags |= SFA28_TX_FLAG_FIRST_FRAG;
+		}
+	}
+
+	/* Map SKB head, paged frags, and A-MSDU frag_list zero-copy (DMA_TO_DEVICE). */
+	if (sfa28_tx_map_sg(sdev, skb, &frame->map)) {
+		atomic_inc(&tx->host_tx_drops_map);
+		sfa28_tx_unmap_sg(sdev, &frame->map);
+		return false;
+	}
+	if (frame->map.nr_segs == 0) {
+		atomic_inc(&tx->host_tx_drops_invalid);
+		return false;
+	}
+	return true;
+}
 
 /*
  * Enqueues one SKB into `ceva_ac`'s IRAM submission ring without ringing the
@@ -1033,141 +1185,16 @@ sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-	const struct ieee80211_hdr *hdr;
 	struct sfa28_tx_ac_ring *ring = &tx->ac[ceva_ac];
-	struct sfa28_tx_rate_plan plan;
-	dma_addr_t seg_dmas[SFA28_TX_MAX_SEGS];
-	u16 seg_lens[SFA28_TX_MAX_SEGS];
-	u32 seg_page_mask = 0;
-	u32 nr_segs = 0;
-	u32 hdrlen, total_segs, sub_idx, off;
-	bool no_ack, no_cck, nested_frags = false, linearized = false;
+	struct sfa28_tx_prepared frame;
+	u32 sub_idx, off;
 	bool flight_counted = false;
-	u16 tx_flags, stop_linux_ac;
-	u8 sta_idx = SFA28_STA_IDX_NONE;
-	u8 vif_idx = SFA28_VIF_IDX_NONE, key_id = 0, tid = 0;
-	u8 hw_key_idx = SFA28_KEY_IDX_NONE;
-	__le16 fc;
 	int slot_id;
 	struct ieee80211_key_conf *hw_key = info->control.hw_key;
 	struct ieee80211_vif *vif = info->control.vif;
 
-	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
-	    READ_ONCE(sdev->closing) || READ_ONCE(sdev->crashed))
+	if (!sfa28_tx_prepare(sdev, sta, skb, vif, hw_key, &frame))
 		goto drop_free;
-
-	if (skb->len < 10U || skb->len > sdev->max_tx_mpdu_len) {
-		atomic_inc(&tx->host_tx_drops_invalid);
-		goto drop_free;
-	}
-
-	/* Ensure 802.11 header (FC, addr1, and full QoS header if present) is linear. */
-	if (skb_headlen(skb) < 10U && !pskb_may_pull(skb, 10U)) {
-		atomic_inc(&tx->host_tx_drops_invalid);
-		goto drop_free;
-	}
-	hdr = (const struct ieee80211_hdr *)skb->data;
-	fc = hdr->frame_control;
-	hdrlen = ieee80211_hdrlen(fc);
-	if (skb->len >= hdrlen && skb_headlen(skb) < hdrlen &&
-	    !pskb_may_pull(skb, hdrlen)) {
-		atomic_inc(&tx->host_tx_drops_invalid);
-		goto drop_free;
-	}
-
-	/* Linearize only when SG fragments across head + frag_list exceed 20. */
-	total_segs = sfa28_tx_count_skb_segs(skb, &nested_frags);
-	if (unlikely(nested_frags || total_segs > SFA28_TX_MAX_SEGS)) {
-		if (skb_linearize(skb)) {
-			atomic_inc(&tx->host_tx_drops_map);
-			goto drop_free;
-		}
-		linearized = true;
-	}
-	hdr = (const struct ieee80211_hdr *)skb->data;
-	fc = hdr->frame_control;
-
-	if (sta) {
-		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
-		u8 cand = READ_ONCE(ssta->sta_idx);
-		u8 idx = READ_ONCE(ssta->vif_idx);
-
-		if (idx < SFA28_MAX_VIFS)
-			vif_idx = idx;
-		if (cand < SFA28_MAX_PEERS)
-			sta_idx = cand;
-	}
-	if (vif_idx >= SFA28_MAX_VIFS && vif) {
-		struct sfa28_vif *svif = sfa28_vif_priv(vif);
-		u8 idx = READ_ONCE(svif->vif_idx);
-
-		if (idx < SFA28_MAX_VIFS)
-			vif_idx = idx;
-	}
-
-	no_ack = !!(info->flags & IEEE80211_TX_CTL_NO_ACK) ||
-		 !!(info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM) ||
-		 is_multicast_ether_addr(hdr->addr1);
-	no_cck = !!(info->flags & IEEE80211_TX_CTL_NO_CCK_RATE);
-	sfa28_tx_prepare_rates(sdev, info, no_ack, no_cck, &plan);
-
-	tx_flags = no_ack ? SFA28_TX_FLAG_NO_ACK : 0;
-	if (hw_key && hw_key->cipher == WLAN_CIPHER_SUITE_CCMP) {
-		key_id = (u8)(hw_key->keyidx & 0x03U);
-		hw_key_idx = hw_key->hw_key_idx;
-		if (hw_key->flags & IEEE80211_KEY_FLAG_PAIRWISE) {
-			if (sta_idx >= SFA28_MAX_PEERS) {
-				atomic_inc(&tx->host_tx_drops_invalid);
-				goto drop_free;
-			}
-			tx_flags |= SFA28_TX_FLAG_CCMP |
-				    SFA28_TX_FLAG_KEY_PAIRWISE;
-		} else {
-			tx_flags |= SFA28_TX_FLAG_CCMP;
-		}
-	}
-	if (plan.has_ht_vht && (info->flags & IEEE80211_TX_CTL_LDPC))
-		tx_flags |= SFA28_TX_FLAG_LDPC;
-	if (plan.has_ht_vht && plan.stbc_ok && (info->flags & IEEE80211_TX_CTL_STBC))
-		tx_flags |= SFA28_TX_FLAG_STBC;
-	if (info->flags & IEEE80211_TX_CTL_SEND_AFTER_DTIM)
-		tx_flags |= SFA28_TX_FLAG_CAB;
-	else if (info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE)
-		tx_flags |= SFA28_TX_FLAG_PS_RESP;
-	else if (info->flags & IEEE80211_TX_CTL_AMPDU)
-		tx_flags |= SFA28_TX_FLAG_AMPDU;
-
-	if (!(info->flags & IEEE80211_TX_CTL_INJECTED) &&
-	    !(info->control.flags & IEEE80211_TX_CTRL_NO_SEQNO) &&
-	    skb->len >= 24U && !ieee80211_is_ctl(fc)) {
-		if ((info->flags & IEEE80211_TX_CTL_ASSIGN_SEQ) ||
-		    ieee80211_is_qos_nullfunc(fc)) {
-			tx_flags |= SFA28_TX_FLAG_ASSIGN_SEQ;
-			if ((info->flags & IEEE80211_TX_CTL_FIRST_FRAGMENT) ||
-			    ieee80211_is_qos_nullfunc(fc))
-				tx_flags |= SFA28_TX_FLAG_FIRST_FRAG;
-		} else if (ieee80211_is_data_qos(fc) &&
-			   !is_multicast_ether_addr(hdr->addr1) &&
-			   sta_idx < SFA28_MAX_PEERS &&
-			   skb->len >= hdrlen) {
-			tid = ieee80211_get_tid((struct ieee80211_hdr *)hdr) &
-			      0x07U;
-			tx_flags |= SFA28_TX_FLAG_ASSIGN_QOS_SEQ;
-			if ((le16_to_cpu(hdr->seq_ctrl) & IEEE80211_SCTL_FRAG) == 0)
-				tx_flags |= SFA28_TX_FLAG_FIRST_FRAG;
-		}
-	}
-
-	/* Map SKB head, paged frags, and A-MSDU frag_list zero-copy (DMA_TO_DEVICE). */
-	if (sfa28_tx_map_sg(sdev, skb, seg_dmas, seg_lens, &seg_page_mask,
-			    &nr_segs)) {
-		atomic_inc(&tx->host_tx_drops_map);
-		goto err_unmap_segs;
-	}
-	if (nr_segs == 0) {
-		atomic_inc(&tx->host_tx_drops_invalid);
-		goto drop_free;
-	}
 
 	spin_lock_bh(&ring->lock);
 	if (!READ_ONCE(tx->accepting) || !READ_ONCE(tx->running) ||
@@ -1181,34 +1208,34 @@ sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	 * A concurrent enqueue either owns a visible slot or drops here, even
 	 * if it started mapping before DISABLE_KEY and the slot was reused.
 	 */
-	if (sta_idx < SFA28_MAX_PEERS &&
-	    unlikely(rcu_access_pointer(sdev->peers[sta_idx]) != sta))
+	if (frame.sta_idx < SFA28_MAX_PEERS &&
+	    unlikely(rcu_access_pointer(sdev->peers[frame.sta_idx]) != sta))
 		goto stale;
-	if ((tx_flags & SFA28_TX_FLAG_CAB) &&
-	    (!vif || vif_idx >= SFA28_MAX_VIFS ||
-	     rcu_dereference(sdev->vifs[vif_idx]) != vif))
+	if ((frame.tx_flags & SFA28_TX_FLAG_CAB) &&
+	    (!vif || frame.vif_idx >= SFA28_MAX_VIFS ||
+	     rcu_dereference(sdev->vifs[frame.vif_idx]) != vif))
 		goto stale;
-	if (tx_flags & SFA28_TX_FLAG_CCMP) {
+	if (frame.tx_flags & SFA28_TX_FLAG_CCMP) {
 		const struct sfa28_sta *ssta;
 		const struct ieee80211_key_conf *current_key;
 
-		if (tx_flags & SFA28_TX_FLAG_KEY_PAIRWISE) {
+		if (frame.tx_flags & SFA28_TX_FLAG_KEY_PAIRWISE) {
 			ssta = (const struct sfa28_sta *)sta->drv_priv;
 			current_key = READ_ONCE(ssta->ptk_conf);
 		} else {
 			struct sfa28_vif *svif;
 
-			if (!vif || vif_idx >= SFA28_MAX_VIFS ||
-			    rcu_dereference(sdev->vifs[vif_idx]) != vif)
+			if (!vif || frame.vif_idx >= SFA28_MAX_VIFS ||
+			    rcu_dereference(sdev->vifs[frame.vif_idx]) != vif)
 				goto stale;
 			svif = sfa28_vif_priv(vif);
-			current_key = READ_ONCE(svif->gtk_conf[key_id]);
+			current_key = READ_ONCE(svif->gtk_conf[frame.key_id]);
 		}
 		if (unlikely(current_key != hw_key))
 			goto stale;
 	}
 
-	if (sta && sta_idx < SFA28_MAX_PEERS) {
+	if (sta && frame.sta_idx < SFA28_MAX_PEERS) {
 		struct sfa28_sta *ssta = (struct sfa28_sta *)sta->drv_priv;
 
 		atomic_inc(&ssta->tx_in_flight);
@@ -1219,7 +1246,7 @@ sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		 */
 		smp_mb__after_atomic();
 		if (txq && txq->sta && txq->tid < IEEE80211_NUM_TIDS &&
-		    !(tx_flags & SFA28_TX_FLAG_PS_RESP) &&
+		    !(frame.tx_flags & SFA28_TX_FLAG_PS_RESP) &&
 		    unlikely(sfa28_sta_ps_paused(ssta)) &&
 		    atomic_cmpxchg(&ssta->tx_in_flight, 1, 0) == 1) {
 			/*
@@ -1244,8 +1271,7 @@ sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 			if (was_empty)
 				ieee80211_sta_set_buffered(sta, txq->tid, true);
 			spin_unlock_bh(&ring->lock);
-			sfa28_tx_unmap_sg(sdev, seg_dmas, seg_lens,
-					  seg_page_mask, nr_segs);
+			sfa28_tx_unmap_sg(sdev, &frame.map);
 			sfa28_tx_ps_drain_done(sdev, sta);
 			/*
 			 * Pair with ps_sleeping=false + smp_mb() in sleep_exit:
@@ -1262,7 +1288,7 @@ sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 
 	sub_idx = ring->sub_prod;
 	off = tx_sub_slot_off(ceva_ac, sub_idx);
-	stop_linux_ac = (tx_flags & (SFA28_TX_FLAG_CAB | SFA28_TX_FLAG_PS_RESP)) ?
+	frame.stop_linux_ac = (frame.tx_flags & (SFA28_TX_FLAG_CAB | SFA28_TX_FLAG_PS_RESP)) ?
 			min_t(u16, skb_get_queue_mapping(skb),
 			      SFA28_TX_AC_COUNT - 1) :
 			sfa28_ceva_to_linux_ac(ceva_ac);
@@ -1270,39 +1296,33 @@ sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 	    (sfa28_iram_rd32(sdev, off + offsetof(struct sfa28_tx_sub_desc, ctrl)) &
 	     SFA28_TX_SUB_OWN_FW)) {
 		if (!txq)
-			sfa28_tx_stop_linux_q_locked(sdev, ring, stop_linux_ac);
-		spin_unlock_bh(&ring->lock);
-		if (flight_counted &&
-		    atomic_dec_and_test(&((struct sfa28_sta *)sta->drv_priv)->tx_in_flight))
-			sfa28_tx_ps_drain_done(sdev, sta);
-		atomic_inc(&tx->host_tx_drops_full);
-		goto err_unmap_segs;
+			sfa28_tx_stop_linux_q_locked(sdev, ring, frame.stop_linux_ac);
+		goto full;
 	}
 
 	slot_id = sfa28_tx_alloc_slot_locked(ring);
-	if (unlikely(slot_id < 0)) {
-		spin_unlock_bh(&ring->lock);
-		if (flight_counted &&
-		    atomic_dec_and_test(&((struct sfa28_sta *)sta->drv_priv)->tx_in_flight))
-			sfa28_tx_ps_drain_done(sdev, sta);
-		atomic_inc(&tx->host_tx_drops_full);
-		goto err_unmap_segs;
-	}
+	if (unlikely(slot_id < 0))
+		goto full;
 
+	if (frame.vif_idx >= SFA28_MAX_VIFS)
+		frame.vif_idx = 0;
 	sfa28_tx_commit_slot_locked(sdev, ring, ceva_ac, sub_idx, off,
-				    (u32)slot_id, sta, skb, txq, &plan, seg_dmas,
-				    seg_lens, seg_page_mask, nr_segs, tx_flags,
-				    no_ack, linearized, stop_linux_ac, sta_idx,
-				    vif_idx < SFA28_MAX_VIFS ? vif_idx : 0U,
-				    key_id, tid, hw_key_idx);
+				    (u32)slot_id, sta, skb, txq, &frame);
 	spin_unlock_bh(&ring->lock);
 	return SFA28_TX_SUBMITTED;
 
+full:
+	spin_unlock_bh(&ring->lock);
+	if (flight_counted &&
+	    atomic_dec_and_test(&((struct sfa28_sta *)sta->drv_priv)->tx_in_flight))
+		sfa28_tx_ps_drain_done(sdev, sta);
+	atomic_inc(&tx->host_tx_drops_full);
+	goto err_unmap_segs;
 stale:
 	spin_unlock_bh(&ring->lock);
 	atomic_inc(&tx->host_tx_drops_invalid);
 err_unmap_segs:
-	sfa28_tx_unmap_sg(sdev, seg_dmas, seg_lens, seg_page_mask, nr_segs);
+	sfa28_tx_unmap_sg(sdev, &frame.map);
 drop_free:
 	if (sta && (info->flags & IEEE80211_TX_STATUS_EOSP))
 		ieee80211_sta_eosp(sta);
