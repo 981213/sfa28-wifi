@@ -1008,6 +1008,12 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
 	ring->bytes += skb->len;
 }
 
+enum sfa28_tx_result {
+	SFA28_TX_SUBMITTED,
+	SFA28_TX_PARKED,
+	SFA28_TX_DROPPED,
+};
+
 /*
  * Enqueues one SKB into `ceva_ac`'s IRAM submission ring without ringing the
  * doorbell (caller batches one `sfa28_ipc_trigger_tx` per burst).
@@ -1015,14 +1021,15 @@ static void sfa28_tx_commit_slot_locked(struct sfa28_dev *sdev,
  * When `txq != NULL` and `txq->sta != NULL` with a valid `sta_idx`, debits 1
  * credit from `txq->drv_priv` atomically under `ring->lock`.
  *
- * Returns true if the frame was accepted into IRAM (caller must ring doorbell);
- * returns false if the SKB was dropped and freed.
+ * Consumes the skb in all cases. Only SUBMITTED needs a doorbell.
+ * PARKED leaves the skb in ps_filtered, DROPPED frees it.
  */
-static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
-				 struct ieee80211_sta *sta,
-				 struct sk_buff *skb,
-				 struct ieee80211_txq *txq,
-				 u32 ceva_ac, bool from_filtered)
+static enum sfa28_tx_result
+sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
+		     struct ieee80211_sta *sta,
+		     struct sk_buff *skb,
+		     struct ieee80211_txq *txq,
+		     u32 ceva_ac, bool from_filtered)
 {
 	struct sfa28_tx_state *tx = &sdev->tx;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
@@ -1249,7 +1256,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 			if (!READ_ONCE(ssta->ps_sleeping) &&
 			    !atomic_read(&ssta->ps_blocked))
 				sfa28_tx_wake_sta_filtered(sdev, sta);
-			return false;
+			return SFA28_TX_PARKED;
 		}
 	}
 
@@ -1289,7 +1296,7 @@ static bool sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 				    vif_idx < SFA28_MAX_VIFS ? vif_idx : 0U,
 				    key_id, tid, hw_key_idx);
 	spin_unlock_bh(&ring->lock);
-	return true;
+	return SFA28_TX_SUBMITTED;
 
 stale:
 	spin_unlock_bh(&ring->lock);
@@ -1300,7 +1307,7 @@ drop_free:
 	if (sta && (info->flags & IEEE80211_TX_STATUS_EOSP))
 		ieee80211_sta_eosp(sta);
 	ieee80211_free_txskb(sdev->hw, skb);
-	return false;
+	return SFA28_TX_DROPPED;
 }
 
 void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
@@ -1325,7 +1332,7 @@ void sfa28_tx_submit(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 	}
 
 	rcu_read_lock();
-	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac, false))
+	if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, ceva_ac, false) == SFA28_TX_SUBMITTED)
 		sfa28_ipc_trigger_tx(sdev);
 	rcu_read_unlock();
 }
@@ -1524,7 +1531,7 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 		 * sends SFA28_TX_FLAG_PS_RESP frames as strict-FIFO non-BA
 		 * singletons outside TxBaw, so host TXQ credits are untouched.
 		 */
-		if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, 3U, false)) {
+		if (sfa28_tx_enqueue_one(sdev, sta, skb, NULL, 3U, false) == SFA28_TX_SUBMITTED) {
 			atomic_inc(&sdev->tx.ps_release_frames);
 			pushed = true;
 		}
@@ -1634,7 +1641,7 @@ static void sfa28_txq_drain_filtered_ac(struct sfa28_dev *sdev,
 				if (!skb)
 					break;
 				if (sfa28_tx_enqueue_one(sdev, sta, skb, txq,
-							 ceva_ac, true))
+							 ceva_ac, true) == SFA28_TX_SUBMITTED)
 					(*pushed_total)++;
 				else if (unlikely(sfa28_sta_ps_paused(ssta)))
 					break;
@@ -1780,7 +1787,7 @@ static void sfa28_txq_schedule_from(struct sfa28_dev *sdev, u32 ceva_ac,
 					break;
 			}
 			if (sfa28_tx_enqueue_one(sdev, txq->sta, skb, txq,
-						 ceva_ac, from_filtered)) {
+						 ceva_ac, from_filtered) == SFA28_TX_SUBMITTED) {
 				pushed_total++;
 			} else if (txq->sta &&
 				   unlikely(sfa28_sta_ps_paused((struct sfa28_sta *)txq->sta->drv_priv))) {
