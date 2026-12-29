@@ -12,7 +12,7 @@
 #include <linux/timer.h>
 #include <net/mac80211.h>
 
-#include "sfa28_wifi.h"
+#include "sfa28_rx.h"
 
 #define SFA28_RX_BA_TIMEOUT_MS	100U
 

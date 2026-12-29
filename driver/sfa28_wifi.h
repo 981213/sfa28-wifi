@@ -672,13 +672,6 @@ ssize_t sfa28_cal_write(struct sfa28_dev *sdev, const char __user *ubuf,
 			size_t count);
 
 /* sfa28_sec.c */
-void sfa28_sec_clear_vif_locked(struct sfa28_dev *sdev, struct ieee80211_vif *vif);
-void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev);
-void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
-					 struct ieee80211_sta *sta);
-int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
-		      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
-		      struct ieee80211_key_conf *key);
 void sfa28_sec_dump_keys(struct sfa28_dev *sdev, struct seq_file *s);
 
 /* sfa28_rx.c */
@@ -688,34 +681,18 @@ void sfa28_rx_fini_post_reset(struct sfa28_dev *sdev);
 int sfa28_rx_start(struct sfa28_dev *sdev);
 void sfa28_rx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
 void sfa28_rx_irq_notify(struct sfa28_dev *sdev);
+
 /* sfa28_rx_ba.c */
 int sfa28_rx_ba_start(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		      u8 tid, u16 ssn, u16 win_size);
 void sfa28_rx_ba_stop(struct sfa28_dev *sdev, struct ieee80211_sta *sta,
 		      u8 tid);
 void sfa28_rx_ba_stop_sta(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
-void sfa28_rx_ba_stop_all(struct sfa28_dev *sdev);
-bool sfa28_rx_sync_key_gen_locked(struct sfa28_rx_ring *rx,
-				  struct sfa28_sta *ssta, u8 frame_gen);
-bool sfa28_rx_ccmp_pn_accept_locked(struct sfa28_sta *ssta, u8 tid, u64 pn);
-void sfa28_rx_ba_advance_to_locked(struct sfa28_dev *sdev,
-				   struct ieee80211_sta *pubsta,
-				   struct sfa28_rx_ba_session *ba,
-				   u8 tid, u16 target_sn,
-				   struct list_head *rx_list);
-void sfa28_rx_ba_reorder_locked(struct sfa28_dev *sdev,
-				struct ieee80211_sta *pubsta,
-				struct sfa28_sta *ssta,
-				struct sfa28_rx_ba_session *ba,
-				struct sk_buff *skb, u8 tid, u16 sn,
-				bool is_amsdu_sub, bool is_amsdu_last,
-				bool has_pn, u64 pn,
-				struct list_head *rx_list);
-void sfa28_rx_ba_flush_expired(struct sfa28_dev *sdev,
-			       struct list_head *rx_list);
-void sfa28_rx_ba_timer_fn(struct timer_list *t);
 
-/* sfa28_tx.c */
+/* sfa28_napi.c */
+void sfa28_rx_reset_prof(struct sfa28_dev *sdev);
+
+/* TX data path */
 int sfa28_tx_init(struct sfa28_dev *sdev);
 void sfa28_tx_fini_pre_reset(struct sfa28_dev *sdev);
 void sfa28_tx_fini_post_reset(struct sfa28_dev *sdev);
@@ -723,11 +700,6 @@ int sfa28_tx_start(struct sfa28_dev *sdev);
 void sfa28_tx_quiesce_submit(struct sfa28_dev *sdev);
 void sfa28_tx_resume_submit(struct sfa28_dev *sdev);
 void sfa28_tx_stop(struct sfa28_dev *sdev, bool hw_quiesced);
-static inline bool sfa28_sta_ps_paused(const struct sfa28_sta *ssta)
-{
-	return READ_ONCE(ssta->ps_sleeping) || atomic_read(&ssta->ps_blocked);
-}
-
 void sfa28_tx_ps_sleep_enter(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 void sfa28_tx_ps_sleep_exit(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
 void sfa28_tx_ps_sta_cleanup(struct sfa28_dev *sdev, struct ieee80211_sta *sta);
@@ -741,16 +713,12 @@ void sfa28_tx_release_buffered_frames(struct sfa28_dev *sdev,
 				      enum ieee80211_frame_release_type reason,
 				      bool more_data);
 void sfa28_tx_wake_tx_queue(struct sfa28_dev *sdev, struct ieee80211_txq *txq);
-void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
 void sfa28_tx_reset_prof(struct sfa28_dev *sdev);
-void sfa28_rx_reset_prof(struct sfa28_dev *sdev);
 void sfa28_tx_update_ba_credits(struct sfa28_dev *sdev,
 				struct ieee80211_txq *txq, u16 new_limit,
 				bool ba_active);
 void sfa28_tx_reset_sta_txqs(struct sfa28_dev *sdev,
 			     struct ieee80211_sta *sta);
-int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
-bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 void sfa28_tx_irq_notify(struct sfa28_dev *sdev);
 int sfa28_tx_drain_sta(struct sfa28_dev *sdev, const struct sfa28_sta *sta, int tid);
 int sfa28_tx_drain_key(struct sfa28_dev *sdev, u8 vif_idx,
@@ -760,9 +728,13 @@ void sfa28_tx_retire_failed(struct sfa28_dev *sdev, int err);
 void sfa28_tx_flush(struct sfa28_dev *sdev, bool drop);
 u32 sfa28_tx_beacon_rate_ctrl(struct sfa28_dev *sdev);
 
-/* sfa28_mac80211.c */
+/* sfa28_sta.c */
 void sfa28_sta_dump_peers(struct sfa28_dev *sdev, struct seq_file *s);
+
+/* sfa28_beacon.c */
 void sfa28_mac80211_csa_done(struct sfa28_dev *sdev, u8 vif_mask);
+
+/* sfa28_mac80211.c */
 void sfa28_mac_reset_state_locked(struct sfa28_dev *sdev);
 int sfa28_mac80211_register(struct sfa28_dev *sdev);
 void sfa28_mac80211_unregister(struct sfa28_dev *sdev);

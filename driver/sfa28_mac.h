@@ -40,6 +40,15 @@ int sfa28_ops_set_tim(struct ieee80211_hw *hw,
 		      struct ieee80211_sta *sta, bool set);
 void sfa28_beacon_init(struct sfa28_dev *sdev);
 
+/* sfa28_sec.c */
+void sfa28_sec_clear_vif_locked(struct sfa28_dev *sdev, struct ieee80211_vif *vif);
+void sfa28_sec_clear_all_locked(struct sfa28_dev *sdev);
+void sfa28_sec_flush_deferred_ptk_locked(struct sfa28_dev *sdev,
+					 struct ieee80211_sta *sta);
+int sfa28_sec_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+		      struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+		      struct ieee80211_key_conf *key);
+
 /* sfa28_sta.c */
 void sfa28_sta_init(struct sfa28_dev *sdev);
 void sfa28_sta_reset_peers_locked(struct sfa28_dev *sdev);

@@ -4,6 +4,11 @@
 
 #include "sfa28_wifi.h"
 
+static inline bool sfa28_sta_ps_paused(const struct sfa28_sta *ssta)
+{
+	return READ_ONCE(ssta->ps_sleeping) || atomic_read(&ssta->ps_blocked);
+}
+
 static inline u32 tx_sub_slot_off(u32 ac, u32 idx)
 {
 	u32 slot = idx & (SFA28_TX_RING_SIZE - 1);
@@ -70,5 +75,12 @@ sfa28_tx_enqueue_one(struct sfa28_dev *sdev,
 		     struct ieee80211_txq *txq,
 		     u32 ceva_ac, bool from_filtered);
 void sfa28_tx_wake_tasklet(struct tasklet_struct *t);
+
+/* sfa28_tx_sched.c */
+void sfa28_txq_schedule(struct sfa28_dev *sdev, u32 ceva_ac);
+
+/* sfa28_tx_status.c */
+int sfa28_tx_poll(struct sfa28_dev *sdev, int budget);
+bool sfa28_tx_has_ready_slot(struct sfa28_dev *sdev);
 
 #endif

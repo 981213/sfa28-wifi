@@ -13,6 +13,7 @@
 #include <net/mac80211.h>
 
 #include "sfa28_rx.h"
+#include "sfa28_tx.h"
 
 static inline u32 sfa28_napi_bucket(int count)
 {
