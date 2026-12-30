@@ -24,6 +24,6 @@ make -C <KERNEL_DIR> M=$PWD/driver ARCH=mips CROSS_COMPILE=<CROSS_COMPILE> modul
 
 ## License
 
-- Driver source code in [`driver/`](driver) is licensed under **GPL-2.0-only** ([`LICENSE`](LICENSE)).
+- Driver source code in [`driver/`](driver) is licensed under **GPL-2.0-only** ([`LICENSE`](LICENSE)), except [`driver/sfa28_abi.h`](driver/sfa28_abi.h) which is **MIT**.
 - [`blobs/`](blobs) contains Siflower-redistributed RF/PHY firmware blobs.
 - Prebuilt M6251 firmware archives (`sfa28-wifi-fw-*.tar.xz`) in GitHub Releases are binary-only and may be freely used and redistributed unmodified; see `THIRD_PARTY_NOTICES.txt` inside the archive for bundled notices.
