@@ -489,6 +489,13 @@ int sfa28_rf_clk_recalibrate_locked(struct sfa28_rf *rf)
 	if (ret)
 		goto out_apply;
 
+	arg = rf->xo_config & 0xff;
+	ret = sfa28_rf_cmd_locked(rf, SFA28_RF_CMD_CLK_SET_XO,
+				  &arg, 1, NULL, 0,
+				  SFA28_RF_CMD_TIMEOUT_US);
+	if (ret)
+		goto out_apply;
+
 	ret = sfa28_rf_activate_and_verify_locked(rf);
 	if (ret)
 		goto out_apply;
