@@ -153,14 +153,20 @@ void sfa28_rf_apply_gain_tables_locked(struct sfa28_rf *rf)
 
 	lockdep_assert_held(&rf->cmd_lock);
 
+	/*
+	 * Built-in shifted TX gain presets belong to V4 dual-antenna calibration
+	 * (NEW_TXCMD_API_VER = 1 with BASE_GAIN). Legacy V2/V3/XO calibration
+	 * tables (dual_cal == false) are calibrated directly against the native
+	 * rf_default_reg.bin tables unless a board explicitly overrides them in DT.
+	 */
 	if (rf->has_dt_hb_gain)
 		hb_tbl = rf->dt_hb_gain;
-	else if (rf->ext_pa_hb)
+	else if (rf->dual_cal && rf->ext_pa_hb)
 		hb_tbl = sfa28_rf_hb_gain_expa;
 
 	if (rf->has_dt_lb_gain)
 		lb_tbl = rf->dt_lb_gain;
-	else if (rf->ext_pa_lb)
+	else if (rf->dual_cal && rf->ext_pa_lb)
 		lb_tbl = sfa28_rf_lb_gain_expa;
 	else if (rf->dual_cal)
 		lb_tbl = sfa28_rf_lb_gain_ipa;

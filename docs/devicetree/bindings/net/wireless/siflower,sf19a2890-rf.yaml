@@ -28,14 +28,16 @@ description: |
 
   Built-in Gain Presets vs. Optional Overrides
   --------------------------------------------
-  The driver ships Catena's standard silicon-level TX gain LUT presets for
-  internal-PA and external-PA modes (and snapshots the native iPA tables from
-  `rf_default_reg.bin` at load time). Most boards only need to declare the
-  per-band PA mode and, for EXPA bands, the board-specific FEM pin truth table
-  (`siflower,{lb,hb}-fem-ctrl` and optional `siflower,hb-fem-rx-step2`).
-  Optional `siflower,{hb,lb}-tx-gain-table`, `siflower,lb-dbb-gain-table`,
-  and `siflower,{lb,hb}-base-gain` properties are provided only for boards
-  that deviate from the standard Catena presets.
+  The driver ships Catena's standard silicon-level TX gain LUT presets for V4
+  dual-antenna calibration (`dual_cal` mode, both iPA and EXPA) and snapshots
+  the native silicon tables from `rf_default_reg.bin` at load time. Boards with
+  legacy V2/V3/XO calibration tables keep the native `rf_default_reg.bin` tables
+  by default (matching Siflower's SDK behavior). Most boards only need to
+  declare the per-band PA mode and, for EXPA bands, the board-specific FEM pin
+  truth table (`siflower,{lb,hb}-fem-ctrl` and optional
+  `siflower,hb-fem-rx-step2`). Optional `siflower,{hb,lb}-tx-gain-table`,
+  `siflower,lb-dbb-gain-table`, and `siflower,{lb,hb}-base-gain` properties are
+  provided only for boards that deviate from the standard Catena presets.
 
   Building a Board DT from Siflower Vendor Firmware
   -------------------------------------------------
@@ -99,8 +101,10 @@ description: |
   6. Map the `factory` SPI NOR partition via `nvmem-cells`
      Find the `factory` partition offset in the stock DTB/partition table:
        - `calibration` cell: offset `0x800`, length `0xd36` (V4 dual-antenna
-         table, header `"V4"`) or `0x69d` (legacy V2/V3/XO table). Bytes `[2..3]`
-         hold the little-endian XO crystal capacitor value.
+         table, header `"V4"`) or `0x69d` (legacy V2/V3/XO single-antenna
+         table; a `0xd36`-byte cell carrying a `"V2"`/`"V3"`/`"XO"` header is
+         also accepted). Bytes `[2..3]` hold the little-endian XO crystal
+         capacitor value.
        - `cooling-temperature` cell (optional): offset `0xae`, length `0x2`.
 
   7. Vendor files NOT placed in Devicetree
