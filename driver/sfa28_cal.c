@@ -67,11 +67,6 @@ static int sfa28_cal_freq_to_chan_idx(u32 band, u16 freq)
 	return -EINVAL;
 }
 
-static u8 sfa28_cal_base_gain(struct sfa28_dev *sdev)
-{
-	return sdev->rf_base_gain;
-}
-
 static int sfa28_cal_parse_blob_locked(struct sfa28_dev *sdev,
 				       const u8 *blob, size_t len,
 				       enum sfa28_cal_source src)
@@ -125,7 +120,6 @@ static int sfa28_cal_parse_blob_locked(struct sfa28_dev *sdev,
 	memset(cal, 0, sizeof(*cal));
 	cal->source = src;
 	cal->dual_ant = is_v4;
-	cal->values_are_offsets = (max_gain <= 15U);
 	cal->xo_config = (u16)blob[2] | ((u16)blob[3] << 8);
 	cal->n_chans = (u8)n_chans;
 	cal->n_rates = (u8)n_rates;
@@ -136,11 +130,9 @@ static int sfa28_cal_parse_blob_locked(struct sfa28_dev *sdev,
 	}
 
 	dev_info(sdev->dev,
-		 "%s: loaded %s TX power cal (%c%c, %u ch x %u rates, %s, xo=0x%04x)\n",
+		 "%s: loaded %s TX power cal (%c%c, %u ch x %u rates, xo=0x%04x)\n",
 		 sdev->cfg->name, sfa28_cal_src_name(src), blob[0], blob[1],
-		 cal->n_chans, cal->n_rates,
-		 cal->values_are_offsets ? "4b-offset" : "5b-abs",
-		 cal->xo_config);
+		 cal->n_chans, cal->n_rates, cal->xo_config);
 	return 0;
 }
 
@@ -188,22 +180,22 @@ static int sfa28_cal_load_nvmem_locked(struct sfa28_dev *sdev)
 	return ret;
 }
 
+/*
+ * All Siflower calibration table versions (V4, V2/V3, XO) store 5-bit absolute
+ * Catena gain indices (0..31) in bits [4:0]. Firmware applies the V4 BASE_GAIN
+ * subtraction when dual_cal is active and uses the raw 5-bit index directly
+ * in legacy V2/V3/XO (NEW_TXCMD_API_VER = 0) mode.
+ */
 static void sfa28_cal_build_chan_table(struct sfa28_dev *sdev, int ch_idx,
 				       struct sfa28_chan_tx_power_table *tbl)
 {
 	struct sfa28_cal_state *cal = &sdev->cal;
-	u8 add = cal->values_are_offsets ? sfa28_cal_base_gain(sdev) : 0U;
 	size_t r;
 
 	memset(tbl, 0, sizeof(*tbl));
 	for (r = 0; r < cal->n_rates && r < SFA28_TX_PWR_TABLE_SLOTS; r++) {
-		u8 raw0 = cal->ant0[ch_idx][r];
-		u8 raw1 = cal->ant1[ch_idx][r];
-		u8 g0 = min_t(u8, (raw0 & 0x1FU) + add, 31U);
-		u8 g1 = min_t(u8, (raw1 & 0x1FU) + add, 31U);
-
-		tbl->ant0[r] = (raw0 & 0xE0U) | g0;
-		tbl->ant1[r] = (raw1 & 0xE0U) | g1;
+		tbl->ant0[r] = cal->ant0[ch_idx][r];
+		tbl->ant1[r] = cal->ant1[ch_idx][r];
 	}
 }
 

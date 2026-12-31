@@ -405,7 +405,6 @@ enum sfa28_cal_source {
 struct sfa28_cal_state {
 	enum sfa28_cal_source source;
 	bool dual_ant;
-	bool values_are_offsets;
 	u16 xo_config;
 	u8 n_chans;
 	u8 n_rates;
